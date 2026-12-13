@@ -18,9 +18,10 @@ TESTING_MACRO_PLUGIN := /Library/Developer/CommandLineTools/usr/lib/swift/host/p
 SWIFT_TEST_PLUGIN_FLAGS := $(if $(wildcard $(TESTING_MACRO_PLUGIN)),-Xswiftc -load-plugin-library -Xswiftc $(TESTING_MACRO_PLUGIN),)
 SWIFT_FLAGS := $(SWIFT_EXTRA_FLAGS) -Xswiftc -module-cache-path -Xswiftc $(SWIFT_MODCACHE)
 APP_BUNDLE := dist/EnclaveSSHQueue.app
+APP_INSTALL_DIR ?= $(HOME)/Applications
 PREFIX ?= $(HOME)/.local
 
-.PHONY: build release test app install uninstall lint clean
+.PHONY: build release test app install-app autostart install uninstall lint clean
 
 build:
 	mkdir -p $(SWIFT_MODCACHE)
@@ -57,7 +58,16 @@ app: release
 		'</dict>' \
 		'</plist>' > $(APP_BUNDLE)/Contents/Info.plist
 	codesign --force --sign - $(APP_BUNDLE)
-	@echo "생성 완료: $(APP_BUNDLE) (실행: open $(APP_BUNDLE) --args serve --open-window)"
+	@echo "생성 완료: $(APP_BUNDLE) (실행: open $(APP_BUNDLE))"
+
+install-app: app
+	mkdir -p $(APP_INSTALL_DIR)
+	rm -rf "$(APP_INSTALL_DIR)/EnclaveSSHQueue.app"
+	cp -R $(APP_BUNDLE) "$(APP_INSTALL_DIR)/EnclaveSSHQueue.app"
+	@echo "앱 설치 완료: $(APP_INSTALL_DIR)/EnclaveSSHQueue.app"
+
+autostart: install-app
+	"$(APP_INSTALL_DIR)/EnclaveSSHQueue.app/Contents/MacOS/enclave-ssh-queue" autostart install
 
 install: release
 	mkdir -p $(PREFIX)/bin

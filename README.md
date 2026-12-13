@@ -64,13 +64,27 @@ enclave-ssh-queue keygen --name github-auth
 # 출력된 ecdsa-sha2-nistp256 AAAA... 한 줄을 GitHub Settings -> SSH and GPG keys에 등록
 ```
 
-### 3. 메뉴바 앱 실행 및 SSH 연결
+### 3. 상주 macOS `.app` 프로그램 설치 및 로그인 시 자동 실행 (권장)
+
+터미널 창을 닫아도 Secretive처럼 항상 우측 상단 메뉴바에 켜져 있게 하려면 `.app` 번들로 설치하고 `LaunchAgent` 자동 실행을 등록합니다.
 
 ```bash
-# 메뉴바 대기열 앱 + 유닉스 도메인 소켓 서버 실행
-enclave-ssh-queue serve --open-window
+make autostart
+# -> ~/Applications/EnclaveSSHQueue.app 설치 + ~/Library/LaunchAgents/com.coralstay.enclave-ssh-queue.plist 등록 및 즉시 기동
+# 해제: ~/Applications/EnclaveSSHQueue.app/Contents/MacOS/enclave-ssh-queue autostart uninstall
+```
 
-# (선택) ~/.ssh/config 설정 조각 확인
+*(단발 테스트만 하고 싶을 때는 터미널에서 `enclave-ssh-queue serve --open-window`로 바로 실행할 수 있습니다.)*
+
+### 4. 실제 `git push` / `ssh`에 연결하기
+
+메뉴바 아이콘이 켜져 있더라도, `~/.ssh/config`가 기존 Secretive 소켓을 가리키고 있으면 `git push`는 계속 기존 에이전트로 갑니다. 아래 설정을 적용해야 `enclave-ssh-queue` 대기열로 들어옵니다.
+
+```bash
+# 1) 생성한 공개키 파일 저장
+enclave-ssh-queue export-pub github-auth > ~/.ssh/enclave_ssh_queue_github-auth.pub
+
+# 2) ~/.ssh/config 에 넣을 Host github.com 설정 조각 확인
 enclave-ssh-queue ssh-config --name github-auth
 ```
 
@@ -91,6 +105,7 @@ ssh -T git@github.com
 | 명령 | 설명 |
 | :--- | :--- |
 | `enclave-ssh-queue serve [--open-window]` | macOS 메뉴바 대기열 UI와 SSH 에이전트 소켓 서버 기동 |
+| `enclave-ssh-queue autostart <install\|uninstall\|status>` | macOS 로그인 시 자동 실행(`LaunchAgent` · `KeepAlive`) 등록·해제·상태 확인 |
 | `enclave-ssh-queue keygen --name <이름> [--no-biometry]` | Apple Secure Enclave P-256 키 생성 및 OpenSSH 공개키 출력 |
 | `enclave-ssh-queue keys [--json]` | 관리 중인 키 목록과 `SHA256:` 지문 조회 |
 | `enclave-ssh-queue export-pub <이름>` | 지정한 키의 OpenSSH `.pub` 한 줄 출력 |

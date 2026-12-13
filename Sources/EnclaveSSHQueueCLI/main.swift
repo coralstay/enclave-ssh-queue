@@ -40,6 +40,7 @@ private func printHelp() {
 
     서브커맨드:
       serve        메뉴바 대기열 UI와 유닉스 도메인 소켓 SSH 에이전트를 실행합니다.
+      autostart    macOS 로그인 시 자동 실행(LaunchAgent)을 설치·해제·조회합니다.
       keygen       Apple Secure Enclave P-256 키를 생성하고 OpenSSH 공개키를 출력합니다.
       keys         관리 중인 Secure Enclave 키 목록을 출력합니다.
       export-pub   지정한 키의 OpenSSH 공개키(.pub) 한 줄을 출력합니다.
@@ -57,6 +58,11 @@ private func printHelp() {
     serve 옵션:
       --open-window        시작 직후 메뉴바 대기열 팝오버를 자동으로 엽니다.
 
+    autostart 사용법:
+      enclave-ssh-queue autostart install    로그인 시 자동 실행(KeepAlive) 등록 및 즉시 기동
+      enclave-ssh-queue autostart uninstall  자동 실행 해제 및 중지
+      enclave-ssh-queue autostart status     LaunchAgent 등록 및 실행 상태 확인
+
     keygen 옵션:
       --name <이름>        키 이름 (필수, 예: github-auth)
       --no-biometry        Touch ID 없이 클릭 승인 전용 Secure Enclave 키로 생성
@@ -65,10 +71,15 @@ private func printHelp() {
 }
 
 private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
-    if rawArgs.isEmpty {
+    let filteredArgs = rawArgs.filter { !$0.hasPrefix("-psn_") }
+    if filteredArgs.isEmpty {
+        // When launched by Finder/Spotlight/Login Items from a .app bundle with no arguments, start menu bar mode.
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            return .success(CLIArgs(command: "serve", positional: [], options: [:], flags: []))
+        }
         return .success(CLIArgs(command: "help", positional: [], options: [:], flags: []))
     }
-    let first = rawArgs[0]
+    let first = filteredArgs[0]
     if first == "-h" || first == "--help" {
         return .success(CLIArgs(command: "help", positional: [], options: [:], flags: []))
     }
@@ -87,13 +98,13 @@ private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
     var flags: Set<String> = []
 
     var index = 1
-    while index < rawArgs.count {
-        let token = rawArgs[index]
+    while index < filteredArgs.count {
+        let token = filteredArgs[index]
         if valueOptions.contains(token) {
-            guard index + 1 < rawArgs.count else {
+            guard index + 1 < filteredArgs.count else {
                 return .failure(CLIParseError(message: "옵션 \(token)에 값이 필요합니다."))
             }
-            options[token] = rawArgs[index + 1]
+            options[token] = filteredArgs[index + 1]
             index += 2
         } else if boolFlags.contains(token) {
             flags.insert(token)
@@ -188,6 +199,107 @@ private func probeAgentSocket(socketPath: String) -> (running: Bool, identityCou
     }
 }
 
+private let launchAgentLabel = "com.coralstay.enclave-ssh-queue"
+
+private func launchAgentPlistURL() -> URL {
+    URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        .appendingPathComponent("\(launchAgentLabel).plist")
+}
+
+private func runLaunchctl(_ arguments: [String]) -> Int32 {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    proc.arguments = arguments
+    proc.standardOutput = Pipe()
+    proc.standardError = Pipe()
+    do {
+        try proc.run()
+        proc.waitUntilExit()
+        return proc.terminationStatus
+    } catch {
+        return -1
+    }
+}
+
+private func handleAutostart(args: CLIArgs, socketURL: URL) throws -> Int32 {
+    guard let action = args.positional.first else {
+        fputs("오류: autostart 서브명령을 지정하세요 (install | uninstall | status).\n", stderr)
+        return 2
+    }
+
+    let plistURL = launchAgentPlistURL()
+    let domainTarget = "gui/\(getuid())"
+    let serviceTarget = "\(domainTarget)/\(launchAgentLabel)"
+
+    switch action {
+    case "install":
+        let executablePath = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+        var programArgs = [executablePath, "serve"]
+        if let customDir = args.options["--data-dir"] {
+            programArgs.append(contentsOf: ["--data-dir", (customDir as NSString).expandingTildeInPath])
+        }
+        if let customSock = args.options["--socket"] {
+            programArgs.append(contentsOf: ["--socket", (customSock as NSString).expandingTildeInPath])
+        }
+
+        let logsDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: plistURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let logFile = logsDir.appendingPathComponent("enclave-ssh-queue.log").path
+
+        let plistDict: [String: Any] = [
+            "Label": launchAgentLabel,
+            "ProgramArguments": programArgs,
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "ProcessType": "Interactive",
+            "StandardOutPath": logFile,
+            "StandardErrorPath": logFile,
+        ]
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: plistDict,
+            format: .xml,
+            options: 0
+        )
+        try plistData.write(to: plistURL, options: .atomic)
+
+        _ = runLaunchctl(["bootout", serviceTarget])
+        let bootRC = runLaunchctl(["bootstrap", domainTarget, plistURL.path])
+        if bootRC != 0 {
+            fputs("경고: launchctl bootstrap 반환 코드 \(bootRC) — 로그인 세션에서 수동 확인이 필요할 수 있습니다.\n", stderr)
+        }
+        print("자동 실행 등록 완료: \(plistURL.path)")
+        print("실행 바이너리: \(executablePath)")
+        print("로그 파일: \(logFile)")
+        return 0
+
+    case "uninstall":
+        _ = runLaunchctl(["bootout", serviceTarget])
+        if FileManager.default.fileExists(atPath: plistURL.path) {
+            try FileManager.default.removeItem(at: plistURL)
+        }
+        print("자동 실행 해제 완료: \(plistURL.path)")
+        return 0
+
+    case "status":
+        let installed = FileManager.default.fileExists(atPath: plistURL.path)
+        let loaded = runLaunchctl(["print", serviceTarget]) == 0
+        let probe = probeAgentSocket(socketPath: socketURL.path)
+        print("LaunchAgent 파일: \(installed ? "등록됨 (\(plistURL.path))" : "미등록")")
+        print("launchd 서비스: \(loaded ? "로드됨" : "미로드")")
+        print("소켓 상태: \(probe.running ? "실행 중 (공개키 \(probe.identityCount)개)" : "중지됨")")
+        return (installed && probe.running) ? 0 : 1
+
+    default:
+        fputs("오류: 알 수 없는 autostart 명령입니다: \(action) (install | uninstall | status)\n", stderr)
+        return 2
+    }
+}
+
 private func runCLI() -> Int32 {
     let rawArgs = Array(CommandLine.arguments.dropFirst())
     let args: CLIArgs
@@ -219,6 +331,9 @@ private func runCLI() -> Int32 {
                 MenuBarAgentRunner.run(keyStore: store, socketURL: socketURL, openOnStart: openWindow)
             }
             return 0
+
+        case "autostart":
+            return try handleAutostart(args: args, socketURL: socketURL)
 
         case "keygen":
             guard let name = args.options["--name"], !name.isEmpty else {
