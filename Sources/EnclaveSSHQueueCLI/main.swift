@@ -1,0 +1,341 @@
+// ---
+// title: main
+// description: enclave-ssh-queue 명령줄 인터페이스 진입점 (serve · keygen · keys · export-pub · delete-key · status · ssh-config)
+// authors: [coralstay]
+// license: AGPL-3.0-only
+// status: draft
+// created_date: '2026-12-14'
+// updated_date: '2026-12-14'
+// ---
+// [왜] GUI 메뉴바 데몬 실행(serve)과 Secure Enclave 키 생성·조회·상태 점검·SSH 설정 생성을
+//   표준 POSIX/GNU CLI 계약(--help, --version, 종료 코드, --json)에 맞춰 단일 바이너리로 제공해야 한다.
+// [동작] 명령줄 인자를 파싱해 각 서브커맨드를 실행하고, serve 호출 시 MenuBarAgentRunner로 앱을 기동한다.
+// [확인] cli-audit --strict 검사, --help/--version 및 각 서브커맨드 실행으로 검증한다.
+// [한계] keygen은 Apple Secure Enclave 하드웨어가 활성화된 호스트 macOS 환경에서만 성공한다.
+
+import AppKit
+import Darwin
+import EnclaveSSHQueueCore
+import Foundation
+
+private let appVersion = "0.1.0"
+
+private struct CLIParseError: Error {
+    let message: String
+}
+
+private struct CLIArgs {
+    let command: String
+    let positional: [String]
+    let options: [String: String]
+    let flags: Set<String>
+}
+
+private func printHelp() {
+    let text = """
+    enclave-ssh-queue \(appVersion) — Apple Secure Enclave SSH 에이전트 (Touch ID 1회 잠금 해제 · 마우스 클릭 승인 대기열)
+
+    사용법:
+      enclave-ssh-queue <서브커맨드> [옵션]
+
+    서브커맨드:
+      serve        메뉴바 대기열 UI와 유닉스 도메인 소켓 SSH 에이전트를 실행합니다.
+      keygen       Apple Secure Enclave P-256 키를 생성하고 OpenSSH 공개키를 출력합니다.
+      keys         관리 중인 Secure Enclave 키 목록을 출력합니다.
+      export-pub   지정한 키의 OpenSSH 공개키(.pub) 한 줄을 출력합니다.
+      delete-key   지정한 키를 로컬 저장소에서 삭제합니다.
+      status       에이전트 소켓 동작 여부와 노출 중인 공개키 개수를 점검합니다.
+      ssh-config   ~/.ssh/config에 추가할 Host github.com 설정 조각을 출력합니다.
+
+    공통 옵션:
+      --data-dir <경로>    키·소켓 기본 디렉터리 지정 (기본: ~/Library/Application Support/enclave-ssh-queue)
+      --socket <경로>      SSH 에이전트 소켓 경로 지정 (기본: <data-dir>/agent.sock)
+      --json               기계 판독용 JSON 출력 (keys, status)
+      -h, --help           도움말 출력
+      -V, --version        버전 출력
+
+    serve 옵션:
+      --open-window        시작 직후 메뉴바 대기열 팝오버를 자동으로 엽니다.
+
+    keygen 옵션:
+      --name <이름>        키 이름 (필수, 예: github-auth)
+      --no-biometry        Touch ID 없이 클릭 승인 전용 Secure Enclave 키로 생성
+    """
+    print(text)
+}
+
+private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
+    if rawArgs.isEmpty {
+        return .success(CLIArgs(command: "help", positional: [], options: [:], flags: []))
+    }
+    let first = rawArgs[0]
+    if first == "-h" || first == "--help" {
+        return .success(CLIArgs(command: "help", positional: [], options: [:], flags: []))
+    }
+    if first == "-V" || first == "--version" {
+        return .success(CLIArgs(command: "version", positional: [], options: [:], flags: []))
+    }
+    if first.hasPrefix("-") {
+        return .failure(CLIParseError(message: "알 수 없는 옵션입니다: \(first) (--help 참조)"))
+    }
+
+    let valueOptions: Set<String> = ["--data-dir", "--socket", "--name"]
+    let boolFlags: Set<String> = ["--json", "--no-biometry", "--open-window", "-h", "--help"]
+
+    var positional: [String] = []
+    var options: [String: String] = [:]
+    var flags: Set<String> = []
+
+    var index = 1
+    while index < rawArgs.count {
+        let token = rawArgs[index]
+        if valueOptions.contains(token) {
+            guard index + 1 < rawArgs.count else {
+                return .failure(CLIParseError(message: "옵션 \(token)에 값이 필요합니다."))
+            }
+            options[token] = rawArgs[index + 1]
+            index += 2
+        } else if boolFlags.contains(token) {
+            flags.insert(token)
+            index += 1
+        } else if token.hasPrefix("-") {
+            return .failure(CLIParseError(message: "알 수 없는 옵션입니다: \(token) (--help 참조)"))
+        } else {
+            positional.append(token)
+            index += 1
+        }
+    }
+
+    return .success(CLIArgs(command: first, positional: positional, options: options, flags: flags))
+}
+
+private func resolvePaths(_ args: CLIArgs) -> (dataDir: URL, socketURL: URL) {
+    let dataDir: URL
+    if let customDir = args.options["--data-dir"] {
+        dataDir = URL(fileURLWithPath: (customDir as NSString).expandingTildeInPath, isDirectory: true)
+    } else {
+        dataDir = SecureEnclaveKeyStore.defaultBaseDirectory()
+    }
+    let socketURL: URL
+    if let customSock = args.options["--socket"] {
+        socketURL = URL(fileURLWithPath: (customSock as NSString).expandingTildeInPath)
+    } else {
+        socketURL = dataDir.appendingPathComponent("agent.sock")
+    }
+    return (dataDir, socketURL)
+}
+
+private func probeAgentSocket(socketPath: String) -> (running: Bool, identityCount: Int, error: String?) {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else {
+        return (false, 0, "socket 생성 실패")
+    }
+    defer { close(fd) }
+
+    var addr = sockaddr_un()
+    addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(socketPath.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+    guard pathBytes.count <= maxLen else {
+        return (false, 0, "소켓 경로 길이 초과")
+    }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: UInt8.self, capacity: pathBytes.count + 1) { dst in
+            for (i, b) in pathBytes.enumerated() { dst[i] = b }
+            dst[pathBytes.count] = 0
+        }
+    }
+
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard rc == 0 else {
+        return (false, 0, nil)
+    }
+
+    guard let reqFrame = try? SSHAgentFrameBuffer.encodeFrame(Data([SSHAgentOpcode.requestIdentities.rawValue])) else {
+        return (true, 0, "요청 인코딩 실패")
+    }
+    let sent = reqFrame.withUnsafeBytes { raw in
+        write(fd, raw.baseAddress, raw.count)
+    }
+    guard sent == reqFrame.count else {
+        return (true, 0, "요청 전송 실패")
+    }
+
+    var buf = SSHAgentFrameBuffer()
+    var chunk = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = read(fd, &chunk, chunk.count)
+        if n <= 0 { return (true, 0, "응답 읽기 실패") }
+        do {
+            try buf.append(Data(chunk.prefix(n)))
+            if let frame = try buf.nextFrame() {
+                var reader = SSHBufferReader(frame)
+                let opcode = try reader.readUInt8()
+                guard opcode == SSHAgentOpcode.identitiesAnswer.rawValue else {
+                    return (true, 0, "예상치 못한 응답 코드: \(opcode)")
+                }
+                let count = Int(try reader.readUInt32())
+                return (true, count, nil)
+            }
+        } catch {
+            return (true, 0, "응답 파싱 실패: \(error)")
+        }
+    }
+}
+
+private func runCLI() -> Int32 {
+    let rawArgs = Array(CommandLine.arguments.dropFirst())
+    let args: CLIArgs
+    switch parseArgs(rawArgs) {
+    case let .success(parsed):
+        args = parsed
+    case let .failure(parseError):
+        fputs("오류: \(parseError.message)\n", stderr)
+        return 2
+    }
+
+    if args.flags.contains("-h") || args.flags.contains("--help") || args.command == "help" {
+        printHelp()
+        return 0
+    }
+    if args.command == "version" {
+        print("enclave-ssh-queue \(appVersion)")
+        return 0
+    }
+
+    let (dataDir, socketURL) = resolvePaths(args)
+
+    do {
+        switch args.command {
+        case "serve":
+            let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
+            let openWindow = args.flags.contains("--open-window")
+            MainActor.assumeIsolated {
+                MenuBarAgentRunner.run(keyStore: store, socketURL: socketURL, openOnStart: openWindow)
+            }
+            return 0
+
+        case "keygen":
+            guard let name = args.options["--name"], !name.isEmpty else {
+                fputs("오류: keygen에는 --name <키이름> 옵션이 필요합니다.\n", stderr)
+                return 2
+            }
+            let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
+            let requiresBiometry = !args.flags.contains("--no-biometry")
+            let created = try store.createKey(name: name, requiresBiometry: requiresBiometry)
+            print(created.publicKeyOpenSSH)
+            fputs("생성 완료: \(created.name) (\(created.fingerprint)) · Touch ID: \(requiresBiometry ? "필수" : "클릭 전용")\n", stderr)
+            return 0
+
+        case "keys":
+            let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
+            let items = store.listKeys()
+            if args.flags.contains("--json") {
+                struct KeyDTO: Encodable {
+                    let id: String
+                    let name: String
+                    let fingerprint: String
+                    let requires_biometry: Bool
+                    let public_key_openssh: String
+                }
+                let dto = items.map {
+                    KeyDTO(
+                        id: $0.id.uuidString,
+                        name: $0.name,
+                        fingerprint: $0.fingerprint,
+                        requires_biometry: $0.requiresBiometry,
+                        public_key_openssh: $0.publicKeyOpenSSH
+                    )
+                }
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(dto)
+                print(String(decoding: data, as: UTF8.self))
+            } else if items.isEmpty {
+                print("등록된 키가 없습니다. 'enclave-ssh-queue keygen --name github-auth'로 생성하세요.")
+            } else {
+                for key in items {
+                    let mode = key.requiresBiometry ? "touch-id" : "click-only"
+                    print("\(key.name)\t\(mode)\t\(key.fingerprint)")
+                }
+            }
+            return 0
+
+        case "export-pub":
+            guard let name = args.positional.first else {
+                fputs("오류: 공개키를 출력할 키 이름을 지정하세요.\n", stderr)
+                return 2
+            }
+            let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
+            guard let matched = store.listKeys().first(where: { $0.name == name }) else {
+                fputs("오류: 키를 찾을 수 없습니다: \(name)\n", stderr)
+                return 1
+            }
+            print(matched.publicKeyOpenSSH)
+            return 0
+
+        case "delete-key":
+            guard let target = args.positional.first else {
+                fputs("오류: 삭제할 키 이름 또는 UUID를 지정하세요.\n", stderr)
+                return 2
+            }
+            let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
+            let removed = try store.deleteKey(nameOrID: target)
+            print("삭제 완료: \(removed.name) (\(removed.fingerprint))")
+            return 0
+
+        case "status":
+            let probe = probeAgentSocket(socketPath: socketURL.path)
+            if args.flags.contains("--json") {
+                struct StatusDTO: Encodable {
+                    let running: Bool
+                    let socket_path: String
+                    let identity_count: Int
+                    let error: String?
+                }
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(
+                    StatusDTO(
+                        running: probe.running,
+                        socket_path: socketURL.path,
+                        identity_count: probe.identityCount,
+                        error: probe.error
+                    )
+                )
+                print(String(decoding: data, as: UTF8.self))
+            } else if probe.running {
+                print("실행 중: \(socketURL.path) (노출 공개키 \(probe.identityCount)개)")
+            } else {
+                print("중지됨: \(socketURL.path)")
+            }
+            return probe.running ? 0 : 1
+
+        case "ssh-config":
+            let keyName = args.options["--name"] ?? "github-auth"
+            print("""
+            # enclave-ssh-queue (Secure Enclave + 클릭 승인 대기열)
+            Host github.com
+              User git
+              IdentityAgent "\(socketURL.path)"
+              IdentityFile ~/.ssh/enclave_ssh_queue_\(keyName).pub
+              IdentitiesOnly yes
+            """)
+            return 0
+
+        default:
+            fputs("오류: 알 수 없는 서브커맨드입니다: \(args.command) (--help 참조)\n", stderr)
+            return 2
+        }
+    } catch {
+        fputs("오류: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
+}
+
+exit(runCLI())

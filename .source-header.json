@@ -1,0 +1,1 @@
+{"include": ["Sources/**", "Tests/**", "Makefile", "README.md"], "exclude": [".build/**", "dist/**", "Package.swift"]}

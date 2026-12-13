@@ -1,0 +1,42 @@
+# ---
+# title: ci
+# description: macOS GitHub Actions 지속적 통합 워크플로 (Swift 빌드·단위/OpenSSH 종단간 테스트·릴리스 빌드)
+# authors: [coralstay]
+# license: AGPL-3.0-only
+# status: draft
+# created_date: '2026-12-14'
+# updated_date: '2026-12-14'
+# ---
+# [왜] 푸시와 풀 리퀘스트마다 macOS 러너에서 Swift 6 컴파일과 실제 OpenSSH 바이너리 상호운용 테스트 회귀를 자동 차단한다.
+# [동작] macos-15 러너에서 swift test 및 swift build -c release를 실행하고 CLI --help/--version 계약을 점검한다.
+# [확인] ~/githubs/bin/actionlint 정적 검증 및 GitHub Actions 실행으로 확인한다.
+# [한계] GitHub 호스팅 가상 macOS 러너에는 Secure Enclave 물리 칩이 없으므로 하드웨어 키 생성은 로컬 Mac에서 별도 실측한다.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run unit and OpenSSH end-to-end tests
+        run: swift test
+
+      - name: Build release binary and verify CLI contract
+        run: |
+          swift build -c release
+          .build/release/enclave-ssh-queue --version
+          .build/release/enclave-ssh-queue --help > /dev/null
