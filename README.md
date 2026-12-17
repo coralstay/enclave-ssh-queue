@@ -65,7 +65,19 @@ flowchart LR
 
 ## 빠른 시작
 
-### 1. 빌드 및 테스트 (macOS 14+, Apple Silicon / T2, Xcode Command Line Tools)
+### 1. Homebrew Tap으로 설치 (Apple Silicon, macOS 14+)
+
+```bash
+brew tap coralstay/tap
+brew install --cask --no-quarantine coralstay/tap/enclave-ssh-queue
+```
+
+> 배포 아카이브의 GitHub Actions 빌드 출처 증명은 아래 명령으로 검증할 수 있습니다:
+> ```bash
+> gh attestation verify EnclaveSSHQueue-0.2.0-macos-arm64.zip --repo coralstay/enclave-ssh-queue
+> ```
+
+### 2. 소스 빌드 및 테스트 (macOS 14+, Apple Silicon / T2, Xcode Command Line Tools)
 
 ```bash
 make test      # 단위 테스트 + SQLite3 아웃박스 + 실제 ssh-add / ssh-keygen -Y sign/verify 종단간 테스트
@@ -74,7 +86,7 @@ make install   # ~/.local/bin/enclave-ssh-queue 설치
 make autostart # ~/Applications/EnclaveSSHQueue.app 설치(강화 런타임 서명) + LaunchAgent 등록 및 즉시 기동
 ```
 
-### 2. 역할별 Secure Enclave 키 생성 예시
+### 3. 역할별 Secure Enclave 키 생성 예시
 
 ```bash
 # 사람 인증 키: Touch ID 토글 ON + 마우스 클릭 승인

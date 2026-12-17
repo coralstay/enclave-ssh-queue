@@ -1,0 +1,241 @@
+# ---
+# title: release
+# description: macOS 태그 기반 2단계 자동 릴리스 워크플로 (테스트 · 강화 런타임 앱 패키징 · SHA-256 · SPDX SBOM · 빌드 출처 증명 · GitHub Release · Homebrew Tap 동기화)
+# authors: [coralstay]
+# license: AGPL-3.0-only
+# status: draft
+# created_date: '2026-12-17'
+# updated_date: '2026-12-17'
+# ---
+# [왜] v* 태그 푸시만으로 테스트·릴리스 빌드·강화 런타임 서명·무결성 해시·빌드 출처 증명·GitHub Release 발행과 Homebrew Tap 갱신을 무인화한다.
+# [동작] macos-15 러너에서 swift test·make app·ditto 압축·SPDX SBOM·SHA256SUMS·actions/attest-build-provenance@v2·gh release·선택적 homebrew-tap 갱신을 수행한다.
+# [확인] actionlint·source-header lint 정적 검사와 GitHub Actions workflow_dispatch(tag=v0.2.0) 실실행으로 검증한다.
+# [한계] Apple Developer ID 공증(notarytool)은 유료 인증서 연동 전까지 미적용이며, 물리 Secure Enclave 칩 검증은 로컬 Mac에서 별도 수행한다.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '릴리스 대상 태그 이름 (예: v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Resolve release tag and version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid release tag format: $TAG"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Show toolchain versions
+        run: |
+          swift --version
+          sw_vers
+
+      - name: Run unit and OpenSSH end-to-end tests
+        run: swift test
+
+      - name: Build release binary and Hardened Runtime .app bundle
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          make app
+          codesign --verify --deep --strict --verbose=2 dist/EnclaveSSHQueue.app
+          BUILT_VERSION="$(.build/release/enclave-ssh-queue --version | awk '{print $2}')"
+          if [ "$BUILT_VERSION" != "$VERSION" ]; then
+            echo "::error::Binary version ($BUILT_VERSION) does not match tag version ($VERSION)"
+            exit 1
+          fi
+          .build/release/enclave-ssh-queue --help > /dev/null
+
+      - name: Package macOS arm64 archive, SPDX SBOM, and SHA256SUMS
+        id: pkg
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          ARCHIVE="EnclaveSSHQueue-${VERSION}-macos-arm64.zip"
+          SBOM="enclave-ssh-queue-${VERSION}.spdx.json"
+          COMMIT_SHA="$(git rev-parse HEAD)"
+
+          rm -f "dist/${ARCHIVE}" "dist/${SBOM}" dist/SHA256SUMS.txt
+          ditto -c -k --sequesterRsrc --keepParent dist/EnclaveSSHQueue.app "dist/${ARCHIVE}"
+
+          ZIP_SHA256="$(shasum -a 256 "dist/${ARCHIVE}" | awk '{print $1}')"
+          export ARCHIVE SBOM COMMIT_SHA ZIP_SHA256
+
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          archive = os.environ["ARCHIVE"]
+          sbom_name = os.environ["SBOM"]
+          commit_sha = os.environ["COMMIT_SHA"]
+          zip_sha256 = os.environ["ZIP_SHA256"]
+          created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          sbom = {
+              "spdxVersion": "SPDX-2.3",
+              "dataLicense": "CC0-1.0",
+              "SPDXID": "SPDXRef-DOCUMENT",
+              "name": f"enclave-ssh-queue-{version}",
+              "documentNamespace": f"https://github.com/{repo}/releases/tag/{tag}#spdx",
+              "creationInfo": {
+                  "created": created,
+                  "creators": ["Tool: enclave-ssh-queue-release-workflow"],
+              },
+              "packages": [
+                  {
+                      "SPDXID": "SPDXRef-Package-enclave-ssh-queue",
+                      "name": "enclave-ssh-queue",
+                      "versionInfo": version,
+                      "downloadLocation": f"https://github.com/{repo}/releases/download/{tag}/{archive}",
+                      "filesAnalyzed": False,
+                      "licenseConcluded": "AGPL-3.0-only",
+                      "licenseDeclared": "AGPL-3.0-only",
+                      "copyrightText": "Copyright (c) coralstay",
+                      "externalRefs": [
+                          {
+                              "referenceCategory": "PACKAGE-MANAGER",
+                              "referenceType": "purl",
+                              "referenceLocator": f"pkg:swift/github.com/{repo}@{version}",
+                          }
+                      ],
+                      "checksums": [
+                          {
+                              "algorithm": "SHA256",
+                              "checksumValue": zip_sha256,
+                          }
+                      ],
+                      "comment": f"Zero third-party Swift package dependencies; links macOS system frameworks (CryptoKit, LocalAuthentication, Security, AppKit, SwiftUI, SQLite3). Built from commit {commit_sha}.",
+                  }
+              ],
+              "relationships": [
+                  {
+                      "spdxElementId": "SPDXRef-DOCUMENT",
+                      "relationshipType": "DESCRIBES",
+                      "relatedSpdxElement": "SPDXRef-Package-enclave-ssh-queue",
+                  }
+              ],
+          }
+          Path("dist", sbom_name).write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          (
+            cd dist
+            shasum -a 256 "${ARCHIVE}" "${SBOM}" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+          {
+            echo "archive=${ARCHIVE}"
+            echo "sbom=${SBOM}"
+            echo "sha256=${ZIP_SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate GitHub build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/EnclaveSSHQueue-*-macos-arm64.zip
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCHIVE: ${{ steps.pkg.outputs.archive }}
+          SBOM: ${{ steps.pkg.outputs.sbom }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "dist/${ARCHIVE}" \
+              "dist/${SBOM}" \
+              dist/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "dist/${ARCHIVE}" \
+              "dist/${SBOM}" \
+              dist/SHA256SUMS.txt \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
+      - name: Sync Homebrew Tap Cask (when HOMEBREW_TAP_TOKEN secret is set)
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            {
+              echo "### Homebrew Tap 동기화 안내"
+              echo "- \`HOMEBREW_TAP_TOKEN\` 비밀 변수가 설정되지 않아 \`coralstay/homebrew-tap\` 자동 푸시를 건너뛰었습니다."
+              echo "- 대상 버전: \`${VERSION}\`"
+              echo "- 대상 SHA-256: \`${SHA256}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/coralstay/homebrew-tap.git" /tmp/homebrew-tap
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          sha256 = os.environ["SHA256"]
+          cask = Path("/tmp/homebrew-tap/Casks/enclave-ssh-queue.rb")
+          text = cask.read_text(encoding="utf-8")
+          text = re.sub(r'^(\s*version\s+)"[^"]+"', rf'\1"{version}"', text, count=1, flags=re.M)
+          text = re.sub(r'^(\s*sha256\s+)"[^"]+"', rf'\1"{sha256}"', text, count=1, flags=re.M)
+          cask.write_text(text, encoding="utf-8")
+          PY
+
+          git -C /tmp/homebrew-tap config user.name "github-actions[bot]"
+          git -C /tmp/homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git -C /tmp/homebrew-tap diff --quiet; then
+            echo "Homebrew Tap Cask is already up to date."
+          else
+            git -C /tmp/homebrew-tap commit -am "chore(cask): bump enclave-ssh-queue to ${VERSION}"
+            git -C /tmp/homebrew-tap push origin main
+          fi
