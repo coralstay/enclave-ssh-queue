@@ -69,10 +69,13 @@ flowchart LR
 
 ```bash
 brew tap coralstay/tap
-brew install --cask --no-quarantine coralstay/tap/enclave-ssh-queue
+brew trust --cask coralstay/tap/enclave-ssh-queue
+brew install --cask coralstay/tap/enclave-ssh-queue
+xattr -dr com.apple.quarantine /Applications/EnclaveSSHQueue.app
+/Applications/EnclaveSSHQueue.app/Contents/MacOS/enclave-ssh-queue autostart install
 ```
 
-> 배포 아카이브의 GitHub Actions 빌드 출처 증명은 아래 명령으로 검증할 수 있습니다:
+> 배포 아카이브의 GitHub Actions 빌드 출처 증명(`SLSA v1`)은 아래 명령으로 검증할 수 있습니다:
 > ```bash
 > gh attestation verify EnclaveSSHQueue-0.2.0-macos-arm64.zip --repo coralstay/enclave-ssh-queue
 > ```
@@ -130,9 +133,16 @@ enclave-ssh-queue keygen --name ai-claude-code --policy auto-sign
 
 ---
 
-## 변경 이력
+## 설계 · 운영 · 보안 문서 (`docs/`)
 
-자세한 릴리스 이력은 [`CHANGELOG.md`](./CHANGELOG.md)를 참고하세요.
+- **전체 문서 색인**: [`docs/README.md`](./docs/README.md)
+- **아키텍처**: [`docs/architecture/ARCHITECTURE.md`](./docs/architecture/ARCHITECTURE.md)
+- **트랜잭션 아웃박스 및 동시성 설계**: [`docs/architecture/OUTBOX_AND_CONCURRENCY_DESIGN.md`](./docs/architecture/OUTBOX_AND_CONCURRENCY_DESIGN.md)
+- **OpenSSH 프로토콜 및 명령줄 인터페이스**: [`docs/architecture/SSH_AGENT_PROTOCOL_AND_CLI.md`](./docs/architecture/SSH_AGENT_PROTOCOL_AND_CLI.md)
+- **2단계 릴리스 및 Homebrew Tap 가이드**: [`docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md`](./docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md)
+- **4종 키 이전 가이드 및 장애 런북**: [`docs/operations/MIGRATION_AND_RUNBOOK.md`](./docs/operations/MIGRATION_AND_RUNBOOK.md)
+- **STRIDE 위협 모델 및 보안 감사**: [`docs/security/THREAT_MODEL_AND_AUDIT.md`](./docs/security/THREAT_MODEL_AND_AUDIT.md) · [`SECURITY.md`](./SECURITY.md)
+- **기여 가이드 · 변경 이력**: [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`CHANGELOG.md`](./CHANGELOG.md)
 
 ## 라이선스
 
