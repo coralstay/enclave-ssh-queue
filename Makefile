@@ -21,7 +21,7 @@ APP_BUNDLE := dist/EnclaveSSHQueue.app
 APP_INSTALL_DIR ?= $(HOME)/Applications
 PREFIX ?= $(HOME)/.local
 
-.PHONY: build release test app install-app autostart install uninstall lint clean
+.PHONY: build release test app install-app autostart install uninstall lint smoke-host clean
 
 build:
 	mkdir -p $(SWIFT_MODCACHE)
@@ -35,6 +35,8 @@ release:
 
 test:
 	mkdir -p $(SWIFT_MODCACHE)
+	SWIFTPM_MODULECACHE_OVERRIDE=$(SWIFT_MODCACHE) CLANG_MODULE_CACHE_PATH=$(SWIFT_MODCACHE) \
+		swift build $(SWIFT_FLAGS)
 	SWIFTPM_MODULECACHE_OVERRIDE=$(SWIFT_MODCACHE) CLANG_MODULE_CACHE_PATH=$(SWIFT_MODCACHE) \
 		swift test $(SWIFT_FLAGS) $(SWIFT_TEST_PLUGIN_FLAGS)
 
@@ -50,8 +52,8 @@ app: release
 		'  <key>CFBundleName</key><string>EnclaveSSHQueue</string>' \
 		'  <key>CFBundleDisplayName</key><string>Enclave SSH Queue</string>' \
 		'  <key>CFBundleIdentifier</key><string>com.coralstay.enclave-ssh-queue</string>' \
-		'  <key>CFBundleVersion</key><string>0.4.0</string>' \
-		'  <key>CFBundleShortVersionString</key><string>0.4.0</string>' \
+		'  <key>CFBundleVersion</key><string>0.5.0</string>' \
+		'  <key>CFBundleShortVersionString</key><string>0.5.0</string>' \
 		'  <key>CFBundleExecutable</key><string>enclave-ssh-queue</string>' \
 		'  <key>CFBundlePackageType</key><string>APPL</string>' \
 		'  <key>LSUIElement</key><true/>' \
@@ -80,6 +82,9 @@ uninstall:
 
 lint:
 	source-header lint --strict .
+
+smoke-host:
+	python3 scripts/smoke_host.py
 
 clean:
 	rm -rf .build dist

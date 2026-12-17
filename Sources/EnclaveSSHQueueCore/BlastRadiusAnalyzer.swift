@@ -72,12 +72,28 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
         self.truncated = truncated
     }
 
+    public static let defaultLargeModifiedFileThreshold = 8
+    public static let defaultLargeReferencingFileThreshold = 15
+
     public var isEmpty: Bool {
         modifiedFiles.isEmpty
     }
 
     public var totalAffectedCount: Int {
         Set(modifiedFiles).union(referencingFiles).count
+    }
+
+    /// Soft-budget large-change indicator so reviewers spot oversized changes immediately.
+    public func isLargeChange(
+        maxModifiedFiles: Int = BlastRadiusReport.defaultLargeModifiedFileThreshold,
+        maxReferencingFiles: Int = BlastRadiusReport.defaultLargeReferencingFileThreshold
+    ) -> Bool {
+        modifiedFiles.count > maxModifiedFiles || referencingFiles.count > maxReferencingFiles
+    }
+
+    public var warningLabel: String? {
+        guard isLargeChange() else { return nil }
+        return "대규모 변경 주의 (수정 \(modifiedFiles.count) · 1-depth \(referencingFiles.count))"
     }
 
     /// Compact label embedded directly inside the approval button (e.g., "수정 2 · 함수 4 · 1-depth 6").
@@ -97,6 +113,13 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
         let fnPart = modifiedSymbols.isEmpty ? "" : "(함수 \(modifiedSymbols.count)개)"
         return "\(scope)수정 \(modifiedFiles.count)개\(fnPart) → 1-depth 참조 \(referencingFiles.count)\(suffix)개 (총 \(totalAffectedCount)\(suffix)개)"
     }
+}
+
+public enum BlastScope: String, Sendable {
+    case auto
+    case staged
+    case unpushed
+    case head
 }
 
 public enum BlastRadiusAnalyzer {
@@ -141,7 +164,8 @@ public enum BlastRadiusAnalyzer {
     public static func analyze(
         workingDirectory: String,
         commandSummary: String = "",
-        isCommitSigning: Bool = false
+        isCommitSigning: Bool = false,
+        scope: BlastScope = .auto
     ) -> BlastRadiusReport {
         guard !workingDirectory.isEmpty else { return BlastRadiusReport() }
         let expanded = (workingDirectory as NSString).expandingTildeInPath
@@ -150,7 +174,8 @@ public enum BlastRadiusAnalyzer {
         let (scopeLabel, rawModified, diffText) = collectModifiedFilesAndDiff(
             repoRoot: repoRoot,
             commandSummary: commandSummary,
-            isCommitSigning: isCommitSigning
+            isCommitSigning: isCommitSigning,
+            scope: scope
         )
         let filteredModified = Array(
             Set(rawModified.filter { !$0.isEmpty && !isIgnoredPath($0) })
@@ -542,8 +567,47 @@ public enum BlastRadiusAnalyzer {
     private static func collectModifiedFilesAndDiff(
         repoRoot: String,
         commandSummary: String,
-        isCommitSigning: Bool
+        isCommitSigning: Bool,
+        scope: BlastScope = .auto
     ) -> (scopeLabel: String, files: [String], diffText: String) {
+        if scope == .staged {
+            if let staged = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--cached", "--name-only"]) {
+                let list = splitLines(staged)
+                if !list.isEmpty {
+                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--cached", "-U0"]) ?? ""
+                    return ("커밋 스테이지", list, diff)
+                }
+            }
+            return ("커밋 스테이지", [], "")
+        }
+        if scope == .head {
+            if let headFiles = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--pretty=", "--name-only", "HEAD"]) {
+                let list = splitLines(headFiles)
+                if !list.isEmpty {
+                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--format=", "-U0", "HEAD"]) ?? ""
+                    return ("최신 커밋", list, diff)
+                }
+            }
+            return ("최신 커밋", [], "")
+        }
+        if scope == .unpushed {
+            if let unpushed = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--name-only", "@{u}..HEAD"]) {
+                let list = splitLines(unpushed)
+                if !list.isEmpty {
+                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "-U0", "@{u}..HEAD"]) ?? ""
+                    return ("미푸시 커밋", list, diff)
+                }
+            }
+            if let vsMain = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--name-only", "origin/main..HEAD"]) {
+                let list = splitLines(vsMain)
+                if !list.isEmpty {
+                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "-U0", "origin/main..HEAD"]) ?? ""
+                    return ("브랜치 변경", list, diff)
+                }
+            }
+            return ("미푸시 커밋", [], "")
+        }
+
         let lowerCmd = commandSummary.lowercased()
         let wantsStaged = isCommitSigning || lowerCmd.contains("commit")
 
@@ -631,10 +695,12 @@ public enum BlastRadiusAnalyzer {
             return nil
         }
 
-        // Drain stdout concurrently so diffs >64 KiB never deadlock the macOS pipe buffer.
+        // Drain stdout concurrently on a dedicated high-priority reader thread so diffs >64 KiB
+        // never deadlock the macOS pipe buffer AND never starve behind .utility background work.
         let box = LockedDataBox()
         let readDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .utility).async {
+        let readerQueue = DispatchQueue(label: "com.coralstay.enclave-ssh-queue.git-pipe-reader", qos: .userInitiated)
+        readerQueue.async {
             box.set(outPipe.fileHandleForReading.readDataToEndOfFile())
             readDone.signal()
         }
@@ -648,8 +714,9 @@ public enum BlastRadiusAnalyzer {
             proc.waitUntilExit()
             return nil
         }
+        proc.waitUntilExit()
         guard proc.terminationStatus == 0 else { return nil }
-        _ = readDone.wait(timeout: .now() + 0.5)
+        guard readDone.wait(timeout: .now() + 2.0) == .success else { return nil }
         return String(decoding: box.get(), as: UTF8.self)
     }
 }

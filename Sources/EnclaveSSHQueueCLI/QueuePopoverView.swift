@@ -653,20 +653,28 @@ struct QueuePopoverView: View {
             .padding(.top, 4)
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "burst.fill")
+                Image(systemName: report.isLargeChange() ? "exclamationmark.triangle.fill" : "burst.fill")
                     .font(.caption2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(report.isLargeChange() ? .red : .orange)
                 Text("폭발 반경(1-depth): \(report.summaryLine)")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if report.isLargeChange() {
+                    Text("대규모 주의")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.red.opacity(0.14)))
+                }
             }
         }
         .padding(6)
         .background(
             RoundedRectangle(cornerRadius: 6)
-                .fill(Color.orange.opacity(0.08))
+                .fill(report.isLargeChange() ? Color.red.opacity(0.08) : Color.orange.opacity(0.08))
         )
     }
 

@@ -46,7 +46,7 @@ jobs:
           else
             TAG="$REF_NAME"
           fi
-          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+          if ! grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' <<< "$TAG"; then
             echo "::error::Invalid release tag format: $TAG"
             exit 1
           fi
@@ -66,8 +66,10 @@ jobs:
           swift --version
           sw_vers
 
-      - name: Run unit and OpenSSH end-to-end tests
-        run: swift test
+      - name: Run unit, policy, stress, and compiled binary end-to-end tests
+        run: |
+          swift build
+          swift test
 
       - name: Build release binary and Hardened Runtime .app bundle
         env:

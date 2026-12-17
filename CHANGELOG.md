@@ -16,6 +16,24 @@ updated_date: '2026-12-17'
 
 # Changelog
 
+## v0.5.0 (2026-12-17)
+
+### 주요 추가 기능
+- **순수 정책 엔진 분리 (`QueueActionPolicy`)**:
+  - `QueueViewModel`의 버튼 활성·차단 규칙(토글 `OFF` 시 승인·거절·일괄 승인·일괄 거절 전면 차단 + 읽기 전용 `[리프레시]`만 허용, Touch ID 인증 중 창 닫힘 보호, 화면 잠금 시 즉시 잠금)을 `EnclaveSSHQueueCore`의 순수 정책 모듈로 분리해 AppKit 없이 전수 단위 테스트를 고정했습니다.
+- **커밋·푸시 전 1-depth 폭발 반경 사전 점검 명령 (`enclave-ssh-queue blast`) 및 대규모 변경 주의 배지**:
+  - `enclave-ssh-queue blast [--repo <경로>] [--staged | --unpushed | --head] [--max-files N] [--max-refs M] [--fail-on-large] [--json]`으로 커밋·푸시 전 1-depth 폭발 반경과 소프트 예산 초과(종료 코드 `3`)를 자동 점검할 수 있습니다.
+  - 수정 파일 8개 초과 또는 1-depth 참조 15개 초과 시 아웃박스 카드에 `대규모 주의` 시각 경고를 표시합니다.
+- **4계층 테스트 피라미드 완성 및 호스트 물리 하드웨어 스모크 (`make smoke-host`, `scripts/smoke_host.py`)**:
+  - **1~2계층**: `QueueActionPolicy` 전 상태 조합, 다국어(Swift·Python·TypeScript·Go·Rust·Java·Kotlin) 1-depth 대 2/3-depth 차단, `120 KiB` 대용량 diff 파이프 비교착 회귀, 10중 동시 요청 `approveAll`/개별 승인 경합(중복 서명 `0`건), 30초 게이트 티켓 만료 회수, 동시 연결 상한(Fail-Closed) 테스트 추가.
+  - **3계층**: 실제 컴파일된 `enclave-ssh-queue ssh-gate` 바이너리가 `gate.sock` 승인 후 POSIX `execv`로 동일 `PID`를 승계해 `agent.sock` 서명까지 1회 클릭 완주하는 2-프로세스 종단간 테스트, 거절·`-V` 우회·데몬 중지 폴백·명령줄 계약(`blast`, `outbox`, `status`, 잘못된 옵션 종료 코드 `2`) 테스트 추가.
+  - **4계층**: `make smoke-host`(`scripts/smoke_host.py`)로 호스트 macOS의 실제 소켓 2종·게이트 설정·신원 18항목·코드 서명·헤더 린트·명령줄 감사를 1회 명령으로 일괄 점검합니다.
+
+### 검증
+- `swift build && swift test` 1~3계층 전 항목 **26/26 통과** + 호스트 macOS `make smoke-host` **8/8 통과**.
+
+---
+
 ## v0.4.0 (2026-12-17)
 
 ### 주요 추가 기능

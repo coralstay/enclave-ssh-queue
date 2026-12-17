@@ -18,7 +18,7 @@ import Darwin
 import EnclaveSSHQueueCore
 import Foundation
 
-private let appVersion = "0.4.0"
+private let appVersion = "0.5.0"
 
 private struct CLIParseError: Error {
     let message: String
@@ -43,6 +43,7 @@ private func printHelp() {
       autostart    macOS 로그인 시 자동 실행(LaunchAgent)을 설치·해제·조회합니다.
       gate         Git 연결 전 승인 대기 게이트(core.sshCommand = enclave-ssh-queue ssh-gate)를 설치·해제·점검합니다.
       ssh-gate     core.sshCommand 내부 진입점 (연결 전 승인 대기 후 동일 PID로 /usr/bin/ssh 실행).
+      blast        Git 수정 파일·수정 함수 및 1-depth 참조 파일(폭발 반경)을 사전 점검합니다.
       identity     사람·기계(AI) GitHub 인증·서명 키 세트 전 생애주기를 선언적으로 관리합니다.
       keygen       Apple Secure Enclave P-256 키를 생성하고 OpenSSH 공개키를 출력합니다.
       keys         관리 중인 Secure Enclave 키 목록과 승인 정책을 출력합니다.
@@ -71,6 +72,9 @@ private func printHelp() {
       enclave-ssh-queue gate install         git config --global core.sshCommand에 ssh-gate 자동 등록
       enclave-ssh-queue gate uninstall       git config --global --unset core.sshCommand 해제
       enclave-ssh-queue gate status          gate.sock 실행 여부 및 core.sshCommand 설정 상태 확인
+
+    blast 사용법 (커밋·푸시 전 1-depth 폭발 반경 사전 점검):
+      enclave-ssh-queue blast [--repo <경로>] [--staged | --unpushed | --head] [--max-files N] [--max-refs M] [--fail-on-large] [--json]
 
     identity 사용법:
       enclave-ssh-queue identity init [--agents a,b] [--human-signing-policy toggle-click|biometry-timed] [--human-signers-file <경로>] [--force]
@@ -117,10 +121,12 @@ private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
     let valueOptions: Set<String> = [
         "--data-dir", "--socket", "--name", "--policy", "--limit",
         "--config", "--agents", "--human-signing-policy", "--human-signers-file",
+        "--repo", "--max-files", "--max-refs",
     ]
     let boolFlags: Set<String> = [
         "--json", "--no-biometry", "--open-window", "--pending",
         "--dry-run", "--force", "--register-github", "-h", "--help",
+        "--staged", "--unpushed", "--head", "--fail-on-large",
     ]
 
     var positional: [String] = []
@@ -604,6 +610,83 @@ private func handleGateConfig(args: CLIArgs, gateURL: URL) throws -> Int32 {
     }
 }
 
+private func handleBlast(args: CLIArgs) throws -> Int32 {
+    let repoPath = args.options["--repo"] ?? FileManager.default.currentDirectoryPath
+    let scope: BlastScope
+    if args.flags.contains("--staged") {
+        scope = .staged
+    } else if args.flags.contains("--unpushed") {
+        scope = .unpushed
+    } else if args.flags.contains("--head") {
+        scope = .head
+    } else {
+        scope = .auto
+    }
+    let maxFiles = args.options["--max-files"].flatMap(Int.init) ?? BlastRadiusReport.defaultLargeModifiedFileThreshold
+    let maxRefs = args.options["--max-refs"].flatMap(Int.init) ?? BlastRadiusReport.defaultLargeReferencingFileThreshold
+    let report = BlastRadiusAnalyzer.analyze(workingDirectory: repoPath, scope: scope)
+    let isLarge = report.isLargeChange(maxModifiedFiles: maxFiles, maxReferencingFiles: maxRefs)
+
+    if args.flags.contains("--json") {
+        struct BlastDTO: Encodable {
+            let repo_root: String
+            let scope: String
+            let summary: String
+            let button_badge: String
+            let large_change: Bool
+            let max_modified_files: Int
+            let max_referencing_files: Int
+            let modified_files: [String]
+            let modified_symbols: [String]
+            let referencing_files: [String]
+            let impacts: [BlastRadiusFileImpact]
+            let truncated: Bool
+        }
+        let dto = BlastDTO(
+            repo_root: report.repoRoot,
+            scope: report.scopeLabel,
+            summary: report.summaryLine,
+            button_badge: report.buttonBadge,
+            large_change: isLarge,
+            max_modified_files: maxFiles,
+            max_referencing_files: maxRefs,
+            modified_files: report.modifiedFiles,
+            modified_symbols: report.modifiedSymbols,
+            referencing_files: report.referencingFiles,
+            impacts: report.impacts,
+            truncated: report.truncated
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(dto)
+        print(String(decoding: data, as: UTF8.self))
+    } else if report.isEmpty {
+        print("수정된 추적 파일이 없습니다 (\(repoPath)).")
+    } else {
+        print(report.summaryLine)
+        if isLarge {
+            print("경고: 대규모 변경 임계치 초과 (수정 \(report.modifiedFiles.count)/\(maxFiles), 1-depth 참조 \(report.referencingFiles.count)/\(maxRefs))")
+        }
+        for impact in report.impacts {
+            let syms = impact.modifiedSymbols.isEmpty ? "" : " [\(impact.modifiedSymbols.joined(separator: ", "))]"
+            print("M \(impact.modifiedFile)\(syms)")
+            if impact.references.isEmpty {
+                print("  ↳ 1-depth 참조 파일 없음")
+            } else {
+                for ref in impact.references {
+                    let matched = ref.matchedSymbols.isEmpty ? "" : " (\(ref.matchedSymbols.joined(separator: ", ")))"
+                    print("  ↳ \(ref.file)\(matched)")
+                }
+            }
+        }
+    }
+
+    if args.flags.contains("--fail-on-large") && isLarge {
+        return 3
+    }
+    return 0
+}
+
 private func runCLI() -> Int32 {
     let rawArgs = Array(CommandLine.arguments.dropFirst())
     let args: CLIArgs
@@ -644,6 +727,9 @@ private func runCLI() -> Int32 {
 
         case "gate":
             return try handleGateConfig(args: args, gateURL: PreConnectGateServer.siblingGateSocketURL(forAgentSocketURL: socketURL))
+
+        case "blast":
+            return try handleBlast(args: args)
 
         case "identity":
             return try handleIdentity(args: args, dataDir: dataDir, socketURL: socketURL)

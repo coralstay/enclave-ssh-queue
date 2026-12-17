@@ -623,32 +623,37 @@ public actor ApprovalQueueCoordinator {
         )
 
         // Single-use PID-bound handoff from an already-approved `ssh-gate` request (exact same PID via execv).
+        // Re-check `gateGrants` AFTER `await unlockSession.validToken()` to prevent actor-reentrancy index staleness.
         if key.approvalPolicy.requiresUnlockedSession,
            peer.pid > 1,
-           let grantIndex = gateGrants.firstIndex(where: { $0.boundPID == peer.pid && $0.expiresAt > now }),
+           gateGrants.contains(where: { $0.boundPID == peer.pid && $0.expiresAt > now }),
            let authToken = await unlockSession.validToken()
         {
-            let grant = gateGrants.remove(at: grantIndex)
-            do {
-                let signatureBlob = try await performHardwareSignOffActor(
-                    keyId: key.id,
-                    payload: payload,
-                    authToken: authToken
-                )
-                let doneAt = clock()
-                _ = try? outboxStore?.completeApproved(id: grant.originRequest.id, at: doneAt)
-                markResolved(requestID)
-                recordHistory(from: grant.originRequest, outcome: .approved, at: doneAt)
-                await notifyObservers()
-                return .signResponse(signatureBlob: signatureBlob)
-            } catch {
-                let failAt = clock()
-                let msg = error.localizedDescription
-                _ = try? outboxStore?.completeFailed(id: grant.originRequest.id, reason: msg, at: failAt)
-                markResolved(requestID)
-                recordHistory(from: grant.originRequest, outcome: .signingFailed(msg), at: failAt)
-                await notifyObservers()
-                return .failure
+            let postAwaitNow = clock()
+            sweepExpiredGateGrants(at: postAwaitNow)
+            if let freshGrantIndex = gateGrants.firstIndex(where: { $0.boundPID == peer.pid && $0.expiresAt > postAwaitNow }) {
+                let grant = gateGrants.remove(at: freshGrantIndex)
+                do {
+                    let signatureBlob = try await performHardwareSignOffActor(
+                        keyId: key.id,
+                        payload: payload,
+                        authToken: authToken
+                    )
+                    let doneAt = clock()
+                    _ = try? outboxStore?.completeApproved(id: grant.originRequest.id, at: doneAt)
+                    markResolved(requestID)
+                    recordHistory(from: grant.originRequest, outcome: .approved, at: doneAt)
+                    await notifyObservers()
+                    return .signResponse(signatureBlob: signatureBlob)
+                } catch {
+                    let failAt = clock()
+                    let msg = error.localizedDescription
+                    _ = try? outboxStore?.completeFailed(id: grant.originRequest.id, reason: msg, at: failAt)
+                    markResolved(requestID)
+                    recordHistory(from: grant.originRequest, outcome: .signingFailed(msg), at: failAt)
+                    await notifyObservers()
+                    return .failure
+                }
             }
         }
 
@@ -751,19 +756,26 @@ public actor ApprovalQueueCoordinator {
 
     public func approve(requestID: UUID) async -> Result<Void, ApprovalError> {
         sweepExpiredGateGrants(at: clock())
-        guard let index = queue.firstIndex(where: { $0.request.id == requestID }) else {
+        guard let initialIndex = queue.firstIndex(where: { $0.request.id == requestID }) else {
             return .failure(.requestNotFound(requestID))
         }
-        let entry = queue[index]
+        let requiresUnlock = queue[initialIndex].request.approvalPolicy.requiresUnlockedSession
 
         var token: (any AuthSessionToken)?
-        if entry.request.approvalPolicy.requiresUnlockedSession {
+        if requiresUnlock {
             guard let valid = await unlockSession.validToken() else {
                 await notifyObservers()
                 return .failure(.sessionLocked)
             }
             token = valid
         }
+
+        // Re-lookup AFTER actor reentrancy suspension (`await unlockSession.validToken()`):
+        // another concurrent `approve` / `approveAll` / disconnect may have mutated `queue` while suspended.
+        guard let index = queue.firstIndex(where: { $0.request.id == requestID }) else {
+            return .failure(.requestNotFound(requestID))
+        }
+        let entry = queue[index]
 
         // Atomic outbox claim (ENQUEUED -> SIGNING) + remove from pending before suspending for hardware I/O.
         let claimTime = clock()

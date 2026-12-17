@@ -90,15 +90,13 @@ final class QueueViewModel: ObservableObject {
     }
 
     func handlePopoverClosed() {
-        // Never auto-lock while Touch ID sheet is stealing focus during authentication.
-        guard !unlockState.isAuthenticating else { return }
-        if lockOnClose && unlockState.isUnlocked {
+        if QueueActionPolicy.shouldAutoLockOnPopoverClose(unlockState: unlockState, lockOnClose: lockOnClose) {
             disableToggle(reasonToast: "창이 닫혀 승인 토글을 OFF로 전환했습니다.")
         }
     }
 
     func handleScreenLockedOrSlept() {
-        if lockOnScreenLock && (unlockState.isUnlocked || unlockState.isAuthenticating) {
+        if QueueActionPolicy.shouldAutoLockOnScreenEvent(unlockState: unlockState, lockOnScreenLock: lockOnScreenLock) {
             disableToggle(reasonToast: "화면 잠금 감지로 승인 토글을 자동 OFF 했습니다.")
         }
     }
@@ -125,16 +123,13 @@ final class QueueViewModel: ObservableObject {
     }
 
     var isActionEnabled: Bool {
-        unlockState.isUnlocked && !unlockState.isAuthenticating
+        QueueActionPolicy.evaluate(action: .approve, unlockState: unlockState, isRefreshing: isRefreshing).isAllowed
     }
-
-    private static let toggleOffGuidance =
-        "Touch ID 승인 토글이 OFF 상태입니다. 승인·거절하려면 먼저 상단 'Touch ID로 켜기'로 토글을 켜 주세요."
 
     func approve(requestID: UUID) {
         errorBanner = nil
-        guard isActionEnabled else {
-            errorBanner = Self.toggleOffGuidance
+        if let blocked = QueueActionPolicy.evaluate(action: .approve, unlockState: unlockState).blockedReason {
+            errorBanner = blocked
             return
         }
         Task {
@@ -143,7 +138,7 @@ final class QueueViewModel: ObservableObject {
             case .success:
                 showToast("서명 요청을 승인했습니다.")
             case .failure(.sessionLocked):
-                errorBanner = Self.toggleOffGuidance
+                errorBanner = QueueActionPolicy.toggleOffGuidance
             case let .failure(.signingFailed(detail)):
                 errorBanner = "서명 실패: \(detail)"
             case .failure(.requestNotFound):
@@ -154,8 +149,8 @@ final class QueueViewModel: ObservableObject {
 
     func reject(requestID: UUID) {
         errorBanner = nil
-        guard isActionEnabled else {
-            errorBanner = Self.toggleOffGuidance
+        if let blocked = QueueActionPolicy.evaluate(action: .reject, unlockState: unlockState).blockedReason {
+            errorBanner = blocked
             return
         }
         Task {
@@ -166,14 +161,14 @@ final class QueueViewModel: ObservableObject {
 
     func approveAll() {
         errorBanner = nil
-        guard isActionEnabled else {
-            errorBanner = Self.toggleOffGuidance
+        if let blocked = QueueActionPolicy.evaluate(action: .approveAll, unlockState: unlockState).blockedReason {
+            errorBanner = blocked
             return
         }
         Task {
             let result = await coordinator.approveAll()
             if result.locked {
-                errorBanner = Self.toggleOffGuidance
+                errorBanner = QueueActionPolicy.toggleOffGuidance
             } else if result.failed > 0 {
                 errorBanner = "승인 \(result.approved)건, 실패 \(result.failed)건"
             } else if result.approved > 0 {
@@ -184,8 +179,8 @@ final class QueueViewModel: ObservableObject {
 
     func rejectAll() {
         errorBanner = nil
-        guard isActionEnabled else {
-            errorBanner = Self.toggleOffGuidance
+        if let blocked = QueueActionPolicy.evaluate(action: .rejectAll, unlockState: unlockState).blockedReason {
+            errorBanner = blocked
             return
         }
         Task {

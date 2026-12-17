@@ -79,16 +79,17 @@ xattr -dr com.apple.quarantine /Applications/EnclaveSSHQueue.app
 
 > 배포 아카이브의 GitHub Actions 빌드 출처 증명(`SLSA v1`)은 아래 명령으로 검증할 수 있습니다:
 > ```bash
-> gh attestation verify EnclaveSSHQueue-0.4.0-macos-arm64.zip --repo coralstay/enclave-ssh-queue
+> gh attestation verify EnclaveSSHQueue-0.5.0-macos-arm64.zip --repo coralstay/enclave-ssh-queue
 > ```
 
 ### 2. 소스 빌드 및 테스트 (macOS 14+, Apple Silicon / T2, Xcode Command Line Tools)
 
 ```bash
-make test      # 단위 테스트 + SQLite3 아웃박스 + 실제 ssh-add / ssh-keygen -Y sign/verify 종단간 테스트
-make release   # 릴리스 바이너리 빌드 (.build/release/enclave-ssh-queue)
-make install   # ~/.local/bin/enclave-ssh-queue 설치
-make autostart # ~/Applications/EnclaveSSHQueue.app 설치(강화 런타임 서명) + LaunchAgent 등록 및 즉시 기동
+make test       # 1~3계층: 순수 정책 · 다국어/대용량 폭발 반경 · 10중 동시성 · 실제 바이너리 ssh-gate execv · OpenSSH 종단간 26개 테스트
+make smoke-host # 4계층: 호스트 macOS 실소켓(agent.sock/gate.sock)·신원 18항목·코드 서명·린트·명령줄 감사 일괄 스모크
+make release    # 릴리스 바이너리 빌드 (.build/release/enclave-ssh-queue)
+make install    # ~/.local/bin/enclave-ssh-queue 설치
+make autostart  # ~/Applications/EnclaveSSHQueue.app 설치(강화 런타임 서명) + LaunchAgent 등록 및 즉시 기동
 ```
 
 ### 3. 사람·기계(AI) GitHub 키 세트 일괄 구성 (`identity` 모듈)
