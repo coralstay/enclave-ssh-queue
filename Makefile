@@ -50,8 +50,8 @@ app: release
 		'  <key>CFBundleName</key><string>EnclaveSSHQueue</string>' \
 		'  <key>CFBundleDisplayName</key><string>Enclave SSH Queue</string>' \
 		'  <key>CFBundleIdentifier</key><string>com.coralstay.enclave-ssh-queue</string>' \
-		'  <key>CFBundleVersion</key><string>0.2.0</string>' \
-		'  <key>CFBundleShortVersionString</key><string>0.2.0</string>' \
+		'  <key>CFBundleVersion</key><string>0.3.0</string>' \
+		'  <key>CFBundleShortVersionString</key><string>0.3.0</string>' \
 		'  <key>CFBundleExecutable</key><string>enclave-ssh-queue</string>' \
 		'  <key>CFBundlePackageType</key><string>APPL</string>' \
 		'  <key>LSUIElement</key><true/>' \

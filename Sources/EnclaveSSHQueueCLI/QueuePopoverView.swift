@@ -13,6 +13,7 @@
 // [확인] swift build 컴파일 및 호스트 macOS 메뉴바 실행 시 토글·카드 메타데이터·클릭 승인으로 검증한다.
 // [한계] macOS 14 이상 SwiftUI 데스크톱 레이아웃 전용이다.
 
+import AppKit
 import EnclaveSSHQueueCore
 import SwiftUI
 
@@ -101,7 +102,7 @@ struct QueuePopoverView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("요청은 팝업 없이 아웃박스에 쌓입니다. Touch ID 1회로 켜고 클릭 승인하세요.")
+                        Text("토글이 OFF 상태라 승인·거절이 잠겨 있습니다. 먼저 'Touch ID로 켜기'로 토글을 켜 주세요.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -189,17 +190,36 @@ struct QueuePopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(!viewModel.isActionEnabled)
+                    .help(viewModel.isActionEnabled ? "대기 중인 모든 요청을 거절합니다." : "Touch ID 승인 토글이 OFF 상태입니다. 먼저 위 'Touch ID로 켜기'로 토글을 켜 주세요.")
 
                     Button("모두 승인") {
                         viewModel.approveAll()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(!canApproveAll)
+                    .disabled(!viewModel.isActionEnabled)
+                    .help(viewModel.isActionEnabled ? "대기 중인 모든 요청을 승인합니다." : "Touch ID 승인 토글이 OFF 상태입니다. 먼저 위 'Touch ID로 켜기'로 토글을 켜 주세요.")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 Divider()
+
+                if !viewModel.unlockState.isUnlocked {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.fill")
+                            .foregroundStyle(.orange)
+                        Text("Touch ID 승인 토글이 OFF 상태입니다. 승인·거절하려면 먼저 위 'Touch ID로 켜기'로 토글을 켜 주세요.")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.14))
+                    Divider()
+                }
             }
 
             if viewModel.pending.isEmpty {
@@ -234,7 +254,7 @@ struct QueuePopoverView: View {
 
     private func pendingRequestRow(_ item: PendingSignRequest) -> some View {
         let elapsed = max(0, Int(viewModel.now.timeIntervalSince(item.createdAt)))
-        let canApprove = !item.approvalPolicy.requiresUnlockedSession || viewModel.unlockState.isUnlocked
+        let actionsEnabled = viewModel.isActionEnabled
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -257,29 +277,68 @@ struct QueuePopoverView: View {
                     .foregroundStyle(elapsed >= 30 ? .orange : .secondary)
             }
 
-            // 1. 요청 개요 (저장소 + 명령)
+            // 1. 요청 사유 (세션 LLM 한 줄 요약 / 최신 커밋)
+            if !item.reasonSummary.isEmpty {
+                metadataLine(icon: "text.bubble", label: "사유", value: item.reasonSummary)
+            }
+            // 2. 요청 개요 (저장소 + 명령)
             metadataLine(icon: "doc.text", label: "개요", value: item.overviewLine)
-            // 2. 세션 ID
+            // 3. 세션 ID
             metadataLine(icon: "person.badge.key", label: "세션", value: item.sessionID.isEmpty ? "미확인" : item.sessionID, monospaced: true)
-            // 3. 터미널 창 이름
+            // 4. 터미널 창 이름
             metadataLine(icon: "macwindow", label: "창", value: item.terminalWindow.isEmpty ? "미확인" : item.terminalWindow)
-            // 4. 피어 프로세스
+            // 5. 피어 프로세스
             metadataLine(icon: "terminal", label: "프로세스", value: item.peer.displayLabel, muted: true)
 
-            HStack {
+            // 6. 수정 파일 및 폭발 반경 (참조하는 모든 파일 추적)
+            if !item.blastRadius.isEmpty {
+                blastRadiusDisclosure(item.blastRadius)
+            }
+
+            HStack(spacing: 6) {
+                if let primaryURL = validExternalURL(item.contextLinkURL) {
+                    Button {
+                        NSWorkspace.shared.open(primaryURL)
+                    } label: {
+                        Label(linkButtonTitle(for: primaryURL), systemImage: "link")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.link)
+                    .help(item.contextLinkURL)
+                }
+                if let sessURL = validExternalURL(item.sessionLinkURL), item.sessionLinkURL != item.contextLinkURL {
+                    Button {
+                        NSWorkspace.shared.open(sessURL)
+                    } label: {
+                        Label("세션 로그", systemImage: "doc.text.magnifyingglass")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.link)
+                    .help(item.sessionLinkURL)
+                }
                 Spacer()
                 Button("거절") {
                     viewModel.reject(requestID: item.id)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(!actionsEnabled)
+                .help(actionsEnabled ? "이 서명 요청을 거절합니다." : "Touch ID 승인 토글이 OFF 상태입니다. 먼저 위 'Touch ID로 켜기'로 토글을 켜 주세요.")
 
-                Button("승인") {
+                Button {
                     viewModel.approve(requestID: item.id)
+                } label: {
+                    let badge = item.blastRadius.buttonBadge
+                    Text(badge.isEmpty ? "승인" : "승인 (\(badge))")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(!canApprove)
+                .disabled(!actionsEnabled)
+                .help(
+                    actionsEnabled
+                        ? blastRadiusTooltip(item.blastRadius)
+                        : "Touch ID 승인 토글이 OFF 상태입니다. 먼저 위 'Touch ID로 켜기'로 토글을 켜 주세요.\n\n" + blastRadiusTooltip(item.blastRadius)
+                )
             }
         }
         .padding(10)
@@ -433,11 +492,23 @@ struct QueuePopoverView: View {
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.tertiary)
                                 }
-                                if !entry.overviewText.isEmpty {
+                                if !entry.reasonSummary.isEmpty {
+                                    Text(entry.reasonSummary)
+                                        .font(.caption2)
+                                        .lineLimit(2)
+                                        .truncationMode(.tail)
+                                } else if !entry.overviewText.isEmpty {
                                     Text(entry.overviewText)
                                         .font(.caption2)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                }
+                                if !entry.blastRadiusSummary.isEmpty {
+                                    Text("폭발 반경: \(entry.blastRadiusSummary)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                 }
                                 HStack(spacing: 8) {
                                     if !entry.sessionID.isEmpty {
@@ -451,6 +522,17 @@ struct QueuePopoverView: View {
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                    if let url = validExternalURL(entry.contextLinkURL) {
+                                        Button {
+                                            NSWorkspace.shared.open(url)
+                                        } label: {
+                                            Label(linkButtonTitle(for: url), systemImage: "link")
+                                                .font(.caption2)
+                                        }
+                                        .buttonStyle(.link)
+                                        .help(entry.contextLinkURL)
                                     }
                                 }
                             }
@@ -502,10 +584,99 @@ struct QueuePopoverView: View {
         )
     }
 
-    private var canApproveAll: Bool {
-        guard !viewModel.pending.isEmpty else { return false }
-        let anyLockedKey = viewModel.pending.contains { $0.approvalPolicy.requiresUnlockedSession }
-        return !anyLockedKey || viewModel.unlockState.isUnlocked
+    private func blastRadiusDisclosure(_ report: BlastRadiusReport) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(report.impacts.prefix(10), id: \.modifiedFile) { impact in
+                    VStack(alignment: .leading, spacing: 2) {
+                        blastFileLinkRow(repoRoot: report.repoRoot, relativePath: impact.modifiedFile, prefix: "M", detail: impact.modifiedSymbols.isEmpty ? "" : "[\(impact.modifiedSymbols.prefix(4).joined(separator: ", "))]")
+                        if impact.references.isEmpty {
+                            Text("    ↳ 1-depth 참조 파일 없음")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            ForEach(impact.references.prefix(8), id: \.file) { ref in
+                                blastFileLinkRow(
+                                    repoRoot: report.repoRoot,
+                                    relativePath: ref.file,
+                                    prefix: "  ↳",
+                                    detail: ref.matchedSymbols.isEmpty ? "" : "(\(ref.matchedSymbols.prefix(3).joined(separator: ", ")))"
+                                )
+                            }
+                            if impact.references.count > 8 {
+                                Text("    … 외 1-depth 참조 \(impact.references.count - 8)개")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                }
+                if report.impacts.count > 10 {
+                    Text("… 외 수정 파일 \(report.impacts.count - 10)개")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.top, 4)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "burst.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                Text("폭발 반경(1-depth): \(report.summaryLine)")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(6)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.orange.opacity(0.08))
+        )
+    }
+
+    private func blastFileLinkRow(repoRoot: String, relativePath: String, prefix: String, detail: String = "") -> some View {
+        Button {
+            if !repoRoot.isEmpty {
+                let url = URL(fileURLWithPath: repoRoot).appendingPathComponent(relativePath)
+                NSWorkspace.shared.open(url)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(prefix)
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(prefix == "M" ? Color.accentColor : Color.orange)
+                Text(relativePath)
+                    .font(.caption2.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+        .buttonStyle(.link)
+    }
+
+    private func blastRadiusTooltip(_ report: BlastRadiusReport) -> String {
+        guard !report.isEmpty else { return "이 서명 요청을 승인합니다." }
+        var lines = [report.summaryLine]
+        if !report.modifiedSymbols.isEmpty {
+            lines.append("수정 함수: " + report.modifiedSymbols.prefix(8).joined(separator: ", "))
+        }
+        if !report.modifiedFiles.isEmpty {
+            lines.append("수정 파일: " + report.modifiedFiles.prefix(6).joined(separator: ", "))
+        }
+        if !report.referencingFiles.isEmpty {
+            lines.append("1-depth 참조: " + report.referencingFiles.prefix(8).joined(separator: ", "))
+        }
+        return lines.joined(separator: "\n")
     }
 
     private var unlockedElapsedText: String {
@@ -517,6 +688,22 @@ struct QueuePopoverView: View {
         let mins = secs / 60
         if mins < 60 { return "\(mins)분 전 켜짐" }
         return "\(mins / 60)시간 \(mins % 60)분 전 켜짐"
+    }
+
+    private func validExternalURL(_ raw: String) -> URL? {
+        let safe = PeerProcessInspector.sanitizeLinkURL(raw)
+        guard !safe.isEmpty else { return nil }
+        return URL(string: safe)
+    }
+
+    private func linkButtonTitle(for url: URL) -> String {
+        if url.scheme?.lowercased() == "file" {
+            return "세션 로그"
+        }
+        if url.host?.lowercased().contains("github.com") == true {
+            return "저장소 열기"
+        }
+        return "링크 열기"
     }
 
     private func color(for outcome: DecisionOutcome) -> Color {

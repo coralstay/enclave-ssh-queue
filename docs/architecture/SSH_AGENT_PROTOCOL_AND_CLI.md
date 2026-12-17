@@ -58,9 +58,11 @@ updated_date: '2026-12-17'
 1. **`KERN_PROCARGS2` (`sysctl`, 256 KiB 상한)**: 실행 인자(`argv`)와 환경 변수(`ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_SESSION_ID`, `AI_AGENT`, `ITERM_SESSION_ID`, `ITERM_PROFILE`, `TERM_PROGRAM`, `PWD`) 추출
 2. **`PROC_PIDVNODEPATHINFO`**: 프로세스의 실제 현재 작업 디렉터리(`cwd`) 추출
 3. **`PROC_PIDTBSDINFO`**: 부모 프로세스 식별자(`ppid`)와 제어 터미널 장치(`e_tdev` → `devname()` → `ttysNNN`) 추출
-4. **세션·창 요약 규칙**:
-   - 세션 식별자 우선순위: `ANTIGRAVITY_CONVERSATION_ID` (`agy:<8자>`) → `CLAUDE_SESSION_ID` (`cc:<8자>`) → `ITERM_SESSION_ID` → `tty`
+4. **세션·창·한 줄 사유·클릭 링크 요약 규칙**:
+   - 세션 식별자 우선순위: `ANTIGRAVITY_CONVERSATION_ID` (`agy:<8자>`) → `CLAUDE_SESSION_ID` (`claude:<8자>`) → `ITERM_SESSION_ID` → `tty`
    - 터미널 창 이름: `ITERM_SESSION_ID`의 `wNtNpN` 좌표·프로필·`tty`로 즉시 표기 후, 백그라운드 시간 제한 `osascript`로 실제 `iTerm2` 창·탭 제목을 비동기 보강
+   - **한 줄 승인 사유 (`reasonSummary`)**: `ENCLAVE_SSH_QUEUE_REASON` → 세션 LLM 최근 요청(Antigravity `transcript.jsonl` / Claude Code `.jsonl` 끝부분 512 KiB) + 대상 Git 저장소(`git -C` 포함) 최신 커밋(`.git/logs/HEAD`) → 명령 요약 순으로 구성
+   - **클릭 링크 (`contextLinkURL`, `sessionLinkURL`)**: `ENCLAVE_SSH_QUEUE_LINK` → `.git/config` 원격 GitHub 저장소/브랜치 주소(`https://github.com/<owner>/<repo>/tree/<branch>`) → 세션 로그 `file://` 링크. 허용 스킴(`https`, `http`, `file`) 외 위험 URL은 차단(`Fail-Closed`)
 
 ---
 
@@ -72,11 +74,12 @@ updated_date: '2026-12-17'
 | :--- | :--- | :--- |
 | `enclave-ssh-queue serve` | `[--open-window]` `[--socket <경로>]` | 메뉴바 아웃박스 화면 및 유닉스 도메인 소켓 서버 기동 |
 | `enclave-ssh-queue autostart <install\|uninstall\|status>` | — | `~/Library/LaunchAgents/com.coralstay.enclave-ssh-queue.plist` 등록·해제·상태 확인 |
+| `enclave-ssh-queue identity <init\|apply\|verify\|status>` | `[--config]` `[--agents]` `[--human-signing-policy]` `[--dry-run]` `[--register-github]` `[--json]` | 사람·기계(AI) GitHub 인증·서명 키 세트 선언적 관리 및 분리 불변식 검증 |
 | `enclave-ssh-queue keygen` | `--name <이름>` `[--policy toggle-click\|auto-sign\|biometry-timed]` | Secure Enclave P-256 키 생성 및 OpenSSH `.pub` 출력 |
 | `enclave-ssh-queue keys` | `[--json]` | 관리 중인 키 목록·정책·`SHA256:` 지문 조회 |
-| `enclave-ssh-queue outbox` | `[--limit N]` `[--json]` | `outbox.db` 최근 요청·승인·자동 서명 감사 이력 조회 |
+| `enclave-ssh-queue outbox` | `[--pending]` `[--limit N]` `[--json]` | `outbox.db` 대기 요청·한줄 사유·링크·감사 이력 조회 |
 | `enclave-ssh-queue export-pub <이름>` | — | 지정 키의 OpenSSH `.pub` 한 줄 출력 |
 | `enclave-ssh-queue delete-key <이름\|UUID>` | — | 로컬 키 저장소에서 키 삭제 |
 | `enclave-ssh-queue status` | `[--json]` `[--socket <경로>]` | 소켓 실행 여부 및 노출 공개키 개수 출력(미실행 시 종료 코드 `1`) |
 | `enclave-ssh-queue ssh-config` | `[--name <이름>]` `[--socket <경로>]` | `~/.ssh/config` `Host github.com` 설정 조각 출력 |
-| `enclave-ssh-queue --version` / `--help` | — | 버전(`enclave-ssh-queue 0.2.0`) / 도움말 출력(종료 코드 `0`) |
+| `enclave-ssh-queue --version` / `--help` | — | 버전(`enclave-ssh-queue 0.3.0`) / 도움말 출력(종료 코드 `0`) |

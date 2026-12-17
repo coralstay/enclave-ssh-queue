@@ -123,15 +123,26 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
+    var isActionEnabled: Bool {
+        unlockState.isUnlocked && !unlockState.isAuthenticating
+    }
+
+    private static let toggleOffGuidance =
+        "Touch ID 승인 토글이 OFF 상태입니다. 승인·거절하려면 먼저 상단 'Touch ID로 켜기'로 토글을 켜 주세요."
+
     func approve(requestID: UUID) {
         errorBanner = nil
+        guard isActionEnabled else {
+            errorBanner = Self.toggleOffGuidance
+            return
+        }
         Task {
             let result = await coordinator.approve(requestID: requestID)
             switch result {
             case .success:
                 showToast("서명 요청을 승인했습니다.")
             case .failure(.sessionLocked):
-                errorBanner = "승인 토글이 OFF 상태입니다. 먼저 'Touch ID로 승인 토글 켜기'를 눌러 주세요."
+                errorBanner = Self.toggleOffGuidance
             case let .failure(.signingFailed(detail)):
                 errorBanner = "서명 실패: \(detail)"
             case .failure(.requestNotFound):
@@ -142,6 +153,10 @@ final class QueueViewModel: ObservableObject {
 
     func reject(requestID: UUID) {
         errorBanner = nil
+        guard isActionEnabled else {
+            errorBanner = Self.toggleOffGuidance
+            return
+        }
         Task {
             await coordinator.reject(requestID: requestID)
             showToast("서명 요청을 거절했습니다.")
@@ -150,10 +165,14 @@ final class QueueViewModel: ObservableObject {
 
     func approveAll() {
         errorBanner = nil
+        guard isActionEnabled else {
+            errorBanner = Self.toggleOffGuidance
+            return
+        }
         Task {
             let result = await coordinator.approveAll()
             if result.locked {
-                errorBanner = "승인 토글이 OFF 상태입니다. 먼저 Touch ID로 토글을 켜 주세요."
+                errorBanner = Self.toggleOffGuidance
             } else if result.failed > 0 {
                 errorBanner = "승인 \(result.approved)건, 실패 \(result.failed)건"
             } else if result.approved > 0 {
@@ -164,6 +183,10 @@ final class QueueViewModel: ObservableObject {
 
     func rejectAll() {
         errorBanner = nil
+        guard isActionEnabled else {
+            errorBanner = Self.toggleOffGuidance
+            return
+        }
         Task {
             await coordinator.rejectAll()
             showToast("대기 중인 요청을 모두 거절했습니다.")

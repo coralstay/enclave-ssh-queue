@@ -60,6 +60,11 @@ public struct OutboxRecord: Identifiable, Codable, Equatable, Sendable {
     public let callerKind: String
     public let peerPID: Int32
     public let peerLabel: String
+    public let reasonSummary: String
+    public let contextLinkURL: String
+    public let sessionLinkURL: String
+    public let blastRadiusSummary: String
+    public let blastRadiusJSON: String
     public let createdAt: Date
     public let updatedAt: Date
     public let failureReason: String?
@@ -80,6 +85,11 @@ public struct OutboxRecord: Identifiable, Codable, Equatable, Sendable {
         callerKind: String,
         peerPID: Int32,
         peerLabel: String,
+        reasonSummary: String = "",
+        contextLinkURL: String = "",
+        sessionLinkURL: String = "",
+        blastRadiusSummary: String = "",
+        blastRadiusJSON: String = "",
         createdAt: Date,
         updatedAt: Date,
         failureReason: String? = nil
@@ -99,6 +109,11 @@ public struct OutboxRecord: Identifiable, Codable, Equatable, Sendable {
         self.callerKind = callerKind
         self.peerPID = peerPID
         self.peerLabel = peerLabel
+        self.reasonSummary = reasonSummary
+        self.contextLinkURL = contextLinkURL
+        self.sessionLinkURL = sessionLinkURL
+        self.blastRadiusSummary = blastRadiusSummary
+        self.blastRadiusJSON = blastRadiusJSON
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.failureReason = failureReason
@@ -172,12 +187,18 @@ public final class OutboxStore: @unchecked Sendable {
                 caller_kind TEXT NOT NULL,
                 peer_pid INTEGER NOT NULL,
                 peer_label TEXT NOT NULL,
+                reason_summary TEXT NOT NULL DEFAULT '',
+                context_link_url TEXT NOT NULL DEFAULT '',
+                session_link_url TEXT NOT NULL DEFAULT '',
+                blast_radius_summary TEXT NOT NULL DEFAULT '',
+                blast_radius_json TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
                 failure_reason TEXT
             );
             """
         )
+        try migrateSchemaIfNeeded()
         try execSQL(
             """
             CREATE INDEX IF NOT EXISTS idx_outbox_status_created
@@ -242,8 +263,10 @@ public final class OutboxStore: @unchecked Sendable {
                 id, status, key_id, key_name, key_fingerprint, key_policy,
                 summary_title, summary_detail, command_summary, working_directory,
                 session_id, terminal_window, caller_kind, peer_pid, peer_label,
+                reason_summary, context_link_url, session_link_url,
+                blast_radius_summary, blast_radius_json,
                 created_at, updated_at, failure_reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -265,12 +288,17 @@ public final class OutboxStore: @unchecked Sendable {
             bindText(stmt, 13, record.callerKind)
             sqlite3_bind_int(stmt, 14, record.peerPID)
             bindText(stmt, 15, record.peerLabel)
-            sqlite3_bind_double(stmt, 16, record.createdAt.timeIntervalSince1970)
-            sqlite3_bind_double(stmt, 17, record.updatedAt.timeIntervalSince1970)
+            bindText(stmt, 16, record.reasonSummary)
+            bindText(stmt, 17, record.contextLinkURL)
+            bindText(stmt, 18, record.sessionLinkURL)
+            bindText(stmt, 19, record.blastRadiusSummary)
+            bindText(stmt, 20, record.blastRadiusJSON)
+            sqlite3_bind_double(stmt, 21, record.createdAt.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 22, record.updatedAt.timeIntervalSince1970)
             if let reason = record.failureReason {
-                bindText(stmt, 18, reason)
+                bindText(stmt, 23, reason)
             } else {
-                sqlite3_bind_null(stmt, 18)
+                sqlite3_bind_null(stmt, 23)
             }
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw lastErrorLocked("insert step")
@@ -322,6 +350,26 @@ public final class OutboxStore: @unchecked Sendable {
         }
     }
 
+    public func updateBlastRadius(id: UUID, summary: String, json: String, at now: Date) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try withImmediateTransactionLocked {
+            let sql = "UPDATE outbox_requests SET blast_radius_summary = ?, blast_radius_json = ?, updated_at = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                throw lastErrorLocked("updateBlastRadius prepare")
+            }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, summary)
+            bindText(stmt, 2, json)
+            sqlite3_bind_double(stmt, 3, now.timeIntervalSince1970)
+            bindText(stmt, 4, id.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw lastErrorLocked("updateBlastRadius step")
+            }
+        }
+    }
+
     public func fetchRecord(id: UUID) throws -> OutboxRecord? {
         lock.lock()
         defer { lock.unlock() }
@@ -329,6 +377,8 @@ public final class OutboxStore: @unchecked Sendable {
         SELECT id, status, key_id, key_name, key_fingerprint, key_policy,
                summary_title, summary_detail, command_summary, working_directory,
                session_id, terminal_window, caller_kind, peer_pid, peer_label,
+               reason_summary, context_link_url, session_link_url,
+               blast_radius_summary, blast_radius_json,
                created_at, updated_at, failure_reason
         FROM outbox_requests
         WHERE id = ?
@@ -353,6 +403,8 @@ public final class OutboxStore: @unchecked Sendable {
         SELECT id, status, key_id, key_name, key_fingerprint, key_policy,
                summary_title, summary_detail, command_summary, working_directory,
                session_id, terminal_window, caller_kind, peer_pid, peer_label,
+               reason_summary, context_link_url, session_link_url,
+               blast_radius_summary, blast_radius_json,
                created_at, updated_at, failure_reason
         FROM outbox_requests
         WHERE status NOT IN (?, ?)
@@ -376,6 +428,38 @@ public final class OutboxStore: @unchecked Sendable {
         return rows
     }
 
+    public func fetchPending(limit: Int = 64) throws -> [OutboxRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        let sql = """
+        SELECT id, status, key_id, key_name, key_fingerprint, key_policy,
+               summary_title, summary_detail, command_summary, working_directory,
+               session_id, terminal_window, caller_kind, peer_pid, peer_label,
+               reason_summary, context_link_url, session_link_url,
+               blast_radius_summary, blast_radius_json,
+               created_at, updated_at, failure_reason
+        FROM outbox_requests
+        WHERE status IN (?, ?)
+        ORDER BY created_at ASC
+        LIMIT ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw lastErrorLocked("fetchPending prepare")
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, OutboxStatus.enqueued.rawValue)
+        bindText(stmt, 2, OutboxStatus.signing.rawValue)
+        sqlite3_bind_int(stmt, 3, Int32(max(1, limit)))
+        var rows: [OutboxRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let rec = decodeRow(stmt) {
+                rows.append(rec)
+            }
+        }
+        return rows
+    }
+
     public func fetchRecentAll(limit: Int = 50) throws -> [OutboxRecord] {
         lock.lock()
         defer { lock.unlock() }
@@ -383,6 +467,8 @@ public final class OutboxStore: @unchecked Sendable {
         SELECT id, status, key_id, key_name, key_fingerprint, key_policy,
                summary_title, summary_detail, command_summary, working_directory,
                session_id, terminal_window, caller_kind, peer_pid, peer_label,
+               reason_summary, context_link_url, session_link_url,
+               blast_radius_summary, blast_radius_json,
                created_at, updated_at, failure_reason
         FROM outbox_requests
         ORDER BY updated_at DESC
@@ -494,6 +580,95 @@ public final class OutboxStore: @unchecked Sendable {
         return String(cString: cstr)
     }
 
+    /// Writes atomic 0600 `pending-summary.md` and `pending-summary.json` alongside `outbox.db`
+    /// so any LLM session or terminal hook can immediately read 1-line approval reasons and clickable links.
+    public func writePendingSummarySnapshot(_ pending: [OutboxRecord]) {
+        guard databasePath != ":memory:" else { return }
+        let dir = URL(fileURLWithPath: databasePath).deletingLastPathComponent()
+        let mdURL = dir.appendingPathComponent("pending-summary.md")
+        let jsonURL = dir.appendingPathComponent("pending-summary.json")
+
+        var mdLines: [String] = []
+        if pending.isEmpty {
+            mdLines.append("대기 중인 승인 요청 없음.")
+        } else {
+            mdLines.append("# 승인 대기 아웃박스 (\(pending.count)건)")
+            mdLines.append("")
+            for item in pending {
+                let reason = item.reasonSummary.isEmpty ? item.commandSummary : item.reasonSummary
+                var line = "- [\(item.keyName)] (\(item.sessionID) · \(item.terminalWindow)) \(reason)"
+                if !item.blastRadiusSummary.isEmpty {
+                    line += " · 폭발반경: \(item.blastRadiusSummary)"
+                }
+                if !item.contextLinkURL.isEmpty {
+                    line += " · [링크](\(item.contextLinkURL))"
+                }
+                if !item.sessionLinkURL.isEmpty && item.sessionLinkURL != item.contextLinkURL {
+                    line += " · [세션 로그](\(item.sessionLinkURL))"
+                }
+                mdLines.append(line)
+            }
+        }
+        let mdData = Data((mdLines.joined(separator: "\n") + "\n").utf8)
+        Self.writePrivateSnapshot(data: mdData, to: mdURL)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        if let jsonData = try? encoder.encode(pending) {
+            Self.writePrivateSnapshot(data: jsonData, to: jsonURL)
+        }
+    }
+
+    private static func writePrivateSnapshot(data: Data, to url: URL) {
+        let dir = url.deletingLastPathComponent()
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        let fd = open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        var ok = true
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var off = 0
+            while off < data.count {
+                let n = write(fd, base.advanced(by: off), data.count - off)
+                if n <= 0 { ok = false; break }
+                off += n
+            }
+        }
+        let closed = close(fd)
+        if ok && closed == 0 {
+            _ = chmod(tmp.path, 0o600)
+            if rename(tmp.path, url.path) != 0 {
+                unlink(tmp.path)
+            }
+        } else {
+            unlink(tmp.path)
+        }
+    }
+
+    private func migrateSchemaIfNeeded() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var existingCols: Set<String> = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(outbox_requests);", -1, &stmt, nil) == SQLITE_OK, let stmt {
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                existingCols.insert(colText(stmt, 1))
+            }
+        }
+        let additions: [(String, String)] = [
+            ("reason_summary", "ALTER TABLE outbox_requests ADD COLUMN reason_summary TEXT NOT NULL DEFAULT '';"),
+            ("context_link_url", "ALTER TABLE outbox_requests ADD COLUMN context_link_url TEXT NOT NULL DEFAULT '';"),
+            ("session_link_url", "ALTER TABLE outbox_requests ADD COLUMN session_link_url TEXT NOT NULL DEFAULT '';"),
+            ("blast_radius_summary", "ALTER TABLE outbox_requests ADD COLUMN blast_radius_summary TEXT NOT NULL DEFAULT '';"),
+            ("blast_radius_json", "ALTER TABLE outbox_requests ADD COLUMN blast_radius_json TEXT NOT NULL DEFAULT '';"),
+        ]
+        for (col, ddl) in additions where !existingCols.contains(col) {
+            try execSQLLocked(ddl)
+        }
+    }
+
     private func decodeRow(_ stmt: OpaquePointer) -> OutboxRecord? {
         guard let id = UUID(uuidString: colText(stmt, 0)),
               let status = OutboxStatus(rawValue: colText(stmt, 1)),
@@ -516,9 +691,14 @@ public final class OutboxStore: @unchecked Sendable {
             callerKind: colText(stmt, 12),
             peerPID: sqlite3_column_int(stmt, 13),
             peerLabel: colText(stmt, 14),
-            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 15)),
-            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 16)),
-            failureReason: colOptionalText(stmt, 17)
+            reasonSummary: colText(stmt, 15),
+            contextLinkURL: colText(stmt, 16),
+            sessionLinkURL: colText(stmt, 17),
+            blastRadiusSummary: colText(stmt, 18),
+            blastRadiusJSON: colText(stmt, 19),
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 20)),
+            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 21)),
+            failureReason: colOptionalText(stmt, 22)
         )
     }
 }

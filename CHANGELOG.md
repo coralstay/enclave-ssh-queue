@@ -16,6 +16,26 @@ updated_date: '2026-12-17'
 
 # Changelog
 
+## v0.3.0 (2026-12-17)
+
+### 주요 추가 기능
+- **범용 사람·기계(AI) GitHub 키 관리 모듈 (`IdentityManager`, `enclave-ssh-queue identity`)**:
+  - `identity init | apply | verify | status` 서브커맨드로 사람 키(`human-auth`, `human-signing`)와 기계(AI) 키(`agent-signing`)의 선언적 프로파일(`~/.config/enclave-ssh-queue/identities.json`)을 생성·적용·검증합니다.
+  - 마커 블록 기반 비파괴 갱신으로 기존 `allowed_signers` 과거 키와 `~/.ssh/config` 타 호스트 설정을 보존하며, 반복 실행 시 바이트 멱등성을 보장합니다.
+  - `human-signers` 파일에 `auto-sign` AI 키 지문이 혼입되면 `identity verify`가 실패(`Fail-Closed`)하는 보안 불변식을 강제합니다.
+  - 외부 도구 체인(`dev-toolchain` 등)에 대한 선행 결합을 완전히 제거(결합 `0`)해 독립 신원·서명 모듈로 완결했습니다.
+- **아웃박스 한 줄 승인 사유 요약 · 클릭 링크 · 함수 단위 1-depth 폭발 반경(Blast Radius) 추적 · 토글 `OFF` 잠금 가드**:
+  - 승인 요청 시 `ENCLAVE_SSH_QUEUE_REASON` / `ENCLAVE_SSH_QUEUE_LINK` 환경 변수, Antigravity(`transcript.jsonl`) · Claude Code(`.jsonl`) 세션 로그 끝부분의 최신 요청 문맥, 대상 Git 저장소(`git -C` 포함)의 브랜치·최신 커밋·원격 웹 링크를 자동 추출해 아웃박스 카드에 **한 줄 사유**와 **클릭 링크(`저장소 열기` · `세션 로그`)**를 표시합니다.
+  - **함수 단위 1-depth 폭발 반경 추적 (`BlastRadiusAnalyzer`)**: 미푸시 커밋(`@{u}..HEAD`) 또는 스테이지(`--cached`)의 `git diff -U0` 헝크에서 수정된 파일과 **수정된 함수·타입 심볼**을 추출하고, 그 함수·파일을 직접 참조하는 **1-depth 파일만** 정확히 잘라(2-depth 전이 차단, `*.bak`/바이너리 제외) **승인 버튼(`승인 (수정 N · 함수 F · 1-depth M)`)과 펼치기 1-depth 파일 링크 목록**에 직접 표시합니다.
+  - **토글 `OFF` 엄격 잠금 (`Fail-Closed`) + 안내 배너**: Touch ID 승인 토글이 `OFF`일 때는 `[승인]`·`[거절]`·`[모두 승인]`·`[모두 거절]`을 모두 비활성화하고, 상단 오렌지 안내 배너로 `"Touch ID 승인 토글이 OFF 상태입니다. 승인·거절하려면 먼저 위 'Touch ID로 켜기'로 토글을 켜 주세요."` 메시지를 표시합니다.
+  - 허용 스킴(`https://`, `http://`, `file://`) 외 위험 링크(`javascript:`, `data:` 등)와 경로 탈출 세션 식별자를 차단합니다.
+  - `outbox.db` 스키마를 `v0.2 → v0.3`으로 무손실 자동 마이그레이션(`ALTER TABLE`)하고, 대기 요청 변동마다 `pending-summary.md` · `pending-summary.json`(`0600`)을 원자 갱신해 세션 LLM이나 훅에서도 `enclave-ssh-queue outbox --pending`으로 대기 사유·폭발 반경·링크를 즉시 읽을 수 있습니다.
+
+### 검증
+- 단위 · `IdentityManager` 비파괴 멱등성/AI 혼입 차단 · `BlastRadiusAnalyzer` 함수 단위 1-depth 역추적 및 2-depth 차단 · `v0.2 → v0.3` 스키마 마이그레이션 · 세션 사유/링크 추출 · 실제 `/usr/bin/ssh-add` · `ssh-keygen -Y sign/verify` 종단간 테스트 **16/16 통과**.
+
+---
+
 ## v0.2.0 (2026-12-17)
 
 ### 주요 추가 기능

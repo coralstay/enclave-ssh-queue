@@ -1,0 +1,445 @@
+// ---
+// title: IdentityAndReasonContextTests
+// description: 범용 identity 키 관리 모듈(init·apply·verify·멱등성·AI 혼입 차단)과 아웃박스 한줄 사유·링크·DB 마이그레이션 검증 테스트
+// authors: [coralstay]
+// license: AGPL-3.0-only
+// status: draft
+// created_date: '2026-12-17'
+// updated_date: '2026-12-17'
+// ---
+// [왜] 사람·기계 GitHub 키 관리 모듈의 비파괴 갱신·바이트 멱등성·권한 분리 불변식과,
+//   아웃박스 한줄 사유·클릭 링크(Git·Antigravity·Claude Code)·v0.2→v0.3 스키마 마이그레이션 회귀를 차단한다.
+// [동작] 임시 HOME·가짜 SQLite v0.2 DB·가짜 세션 JSONL·인메모리 P-256 키 저장소로 전 계층을 결정론적으로 검증한다.
+// [확인] swift test 로 전 항목 통과를 확인한다.
+// [한계] 실제 GitHub API(gh ssh-key add) 호출과 Apple Secure Enclave 칩 호출은 호스트 실측 범위다.
+
+import CryptoKit
+import EnclaveSSHQueueCore
+import Foundation
+import SQLite3
+import Testing
+
+private final class InMemoryIdentityKeyStore: IdentityKeyProvisioning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var keys: [ManagedKeyMetadata] = []
+    private var privByID: [UUID: P256.Signing.PrivateKey] = [:]
+
+    func createKey(name: String, approvalPolicy: KeyApprovalPolicy) throws -> ManagedKeyMetadata {
+        lock.lock()
+        defer { lock.unlock() }
+        let priv = P256.Signing.PrivateKey()
+        let blob = try OpenSSHECDSA.encodePublicKeyBlob(x963PublicKey: priv.publicKey.x963Representation)
+        let line = OpenSSHECDSA.formatAuthorizedKeyLine(publicKeyBlob: blob, comment: "\(name)@enclave-ssh-queue")
+        let fp = OpenSSHECDSA.fingerprintSHA256(publicKeyBlob: blob)
+        let meta = ManagedKeyMetadata(
+            id: UUID(),
+            name: name,
+            fingerprint: fp,
+            publicKeyBlob: blob,
+            publicKeyOpenSSH: line,
+            approvalPolicy: approvalPolicy,
+            createdAt: Date()
+        )
+        keys.append(meta)
+        privByID[meta.id] = priv
+        return meta
+    }
+
+    func listIdentities() -> [SSHPublicIdentity] {
+        lock.lock()
+        defer { lock.unlock() }
+        return keys.map { SSHPublicIdentity(keyBlob: $0.publicKeyBlob, comment: "\($0.name)@enclave-ssh-queue") }
+    }
+
+    func listKeys() -> [ManagedKeyMetadata] {
+        lock.lock()
+        defer { lock.unlock() }
+        return keys
+    }
+
+    func lookupKey(publicKeyBlob: Data) -> ManagedKeyMetadata? {
+        lock.lock()
+        defer { lock.unlock() }
+        return keys.first { $0.publicKeyBlob == publicKeyBlob }
+    }
+
+    func sign(keyId: UUID, payload: Data, authToken: (any AuthSessionToken)?) throws -> Data {
+        lock.lock()
+        guard let priv = privByID[keyId] else {
+            lock.unlock()
+            throw KeyStoreError.keyNotFound(keyId.uuidString)
+        }
+        lock.unlock()
+        let sig = try priv.signature(for: payload)
+        return try OpenSSHECDSA.encodeSignatureBlob(rawSignature64Bytes: sig.rawRepresentation)
+    }
+}
+
+@Suite("Identity Lifecycle & Outbox Reason/Link Context")
+struct IdentityAndReasonContextTests {
+    @Test("Identity init, non-destructive apply, byte-idempotency, and human-signers leak guard")
+    func testIdentityLifecycleAndSecurityInvariant() throws {
+        let tmpHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-identity-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpHome) }
+
+        let sshDir = tmpHome.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+
+        // Pre-populate historical allowed_signers and ssh/config outside managed blocks
+        let historicalSigner = "human valid-before=\"20261101\",namespaces=\"git\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLDKEY\n"
+        let allowedURL = sshDir.appendingPathComponent("allowed_signers")
+        try historicalSigner.write(to: allowedURL, atomically: true, encoding: .utf8)
+
+        let existingSSH = "Host my-vm\n  HostName 10.0.0.2\n"
+        let sshConfigURL = sshDir.appendingPathComponent("config")
+        try existingSSH.write(to: sshConfigURL, atomically: true, encoding: .utf8)
+
+        let humanSignersURL = tmpHome.appendingPathComponent(".config/human-signers")
+        let sockURL = tmpHome.appendingPathComponent("agent.sock")
+        let manager = IdentityManager(homeDirectory: tmpHome, socketURL: sockURL)
+        let store = InMemoryIdentityKeyStore()
+
+        // 1) Init declarative profile
+        let profile = IdentityProfile.defaultProfile(
+            humanSigningPolicy: .toggleClick,
+            agentNames: ["ai-antigravity", "ai-claude-code"],
+            humanSignersPath: humanSignersURL.path
+        )
+        _ = try manager.initProfile(profile)
+
+        // Reject human auth/signing with auto-sign (Fail-Closed)
+        let badProfile = IdentityProfile(identities: [
+            IdentitySpec(
+                name: "git-signing",
+                role: .humanSigning,
+                policy: .autoSign,
+                principal: "human",
+                publicKeyFilename: "bad.pub"
+            ),
+        ])
+        #expect(throws: IdentityManagerError.self) {
+            try manager.validateProfile(badProfile)
+        }
+
+        // 2) First apply creates 4 keys, exports .pub, preserves historical lines
+        let fixedNow = Date(timeIntervalSince1970: 1_797_465_600)
+        let firstReport = try manager.apply(keyStore: store, dryRun: false, now: fixedNow)
+        #expect(firstReport.createdKeys.count == 4)
+        #expect(firstReport.existingKeys.isEmpty)
+        #expect(firstReport.warnings.isEmpty)
+
+        let allowedAfter = try String(contentsOf: allowedURL, encoding: .utf8)
+        #expect(allowedAfter.contains("AAAAC3NzaC1lZDI1NTE5AAAAIOLDKEY"))
+        #expect(allowedAfter.contains(IdentityManager.allowedSignersBegin))
+        #expect(allowedAfter.contains("human valid-after="))
+        #expect(allowedAfter.contains("ai-antigravity valid-after="))
+        #expect(allowedAfter.contains("ai-claude-code valid-after="))
+
+        let sshAfter = try String(contentsOf: sshConfigURL, encoding: .utf8)
+        #expect(sshAfter.contains("Host my-vm"))
+        #expect(sshAfter.contains("IdentityAgent \"\(sockURL.path)\""))
+
+        // 3) Verify passes all checks including zero AI leak in human-signers
+        let verifyOK = try manager.verify(keyStore: store)
+        #expect(verifyOK.ok == true)
+        let allPassed = verifyOK.checks.allSatisfy(\.passed)
+        #expect(allPassed)
+
+        // 4) Second apply is strictly byte-idempotent
+        let allowedBytes1 = try Data(contentsOf: allowedURL)
+        let sshBytes1 = try Data(contentsOf: sshConfigURL)
+        let secondReport = try manager.apply(keyStore: store, dryRun: false, now: fixedNow.addingTimeInterval(86_400))
+        #expect(secondReport.createdKeys.isEmpty)
+        #expect(secondReport.existingKeys.count == 4)
+        #expect(secondReport.updatedFiles.isEmpty)
+        #expect(try Data(contentsOf: allowedURL) == allowedBytes1)
+        #expect(try Data(contentsOf: sshConfigURL) == sshBytes1)
+
+        // 5) Injecting an agent fingerprint into human-signers must FAIL verify (Fail-Closed)
+        let aiKey = try #require(store.listKeys().first { $0.name == "ai-antigravity" })
+        let existingHS = try String(contentsOf: humanSignersURL, encoding: .utf8)
+        try (existingHS + aiKey.fingerprint + "\n").write(to: humanSignersURL, atomically: true, encoding: .utf8)
+        let verifyLeaked = try manager.verify(keyStore: store)
+        #expect(verifyLeaked.ok == false)
+        let leakCheck = try #require(verifyLeaked.checks.first { $0.check == "human-signers:no-agent-leak" })
+        #expect(leakCheck.passed == false)
+    }
+
+    @Test("PeerProcessInspector extracts LLM session 1-line reason, GitHub link, and blocks unsafe URL schemes")
+    func testReasonSummaryAndLinksExtraction() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-reason-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // 1) Unsafe URL schemes must be rejected
+        #expect(PeerProcessInspector.sanitizeLinkURL("javascript:alert(1)").isEmpty)
+        #expect(PeerProcessInspector.sanitizeLinkURL("data:text/html,hi").isEmpty)
+        #expect(PeerProcessInspector.sanitizeLinkURL("https://github.com/coralstay/enclave-ssh-queue/tree/main") == "https://github.com/coralstay/enclave-ssh-queue/tree/main")
+        #expect(PeerProcessInspector.remoteToWebURL("git@github.com:coralstay/enclave-ssh-queue.git", branch: "main") == "https://github.com/coralstay/enclave-ssh-queue/tree/main")
+
+        // 2) Fake Git repository metadata (pure file read, zero subprocess)
+        let repoDir = tmp.appendingPathComponent("demo-repo", isDirectory: true)
+        let gitDir = repoDir.appendingPathComponent(".git/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: gitDir, withIntermediateDirectories: true)
+        try "ref: refs/heads/main\n".write(to: repoDir.appendingPathComponent(".git/HEAD"), atomically: true, encoding: .utf8)
+        try "[remote \"origin\"]\n\turl = git@github.com:example-org/demo-repo.git\n"
+            .write(to: repoDir.appendingPathComponent(".git/config"), atomically: true, encoding: .utf8)
+        try "0000 1111 user <u@e> 1700000000 +0000\tcommit: feat: release v0.3.0 identity module\n"
+            .write(to: gitDir.appendingPathComponent("HEAD"), atomically: true, encoding: .utf8)
+
+        let gitCtx = PeerProcessInspector.resolveGitContext(workingDirectory: repoDir.path)
+        #expect(gitCtx.repoLabel == "demo-repo")
+        #expect(gitCtx.branch == "main")
+        #expect(gitCtx.remoteWebURL == "https://github.com/example-org/demo-repo/tree/main")
+        #expect(gitCtx.latestCommitSubject == "feat: release v0.3.0 identity module")
+
+        // 3) Antigravity transcript.jsonl tail extraction + path traversal guard
+        let convID = "abc12345-6789-4000-8000-000000000001"
+        let agyLogDir = tmp.appendingPathComponent(".gemini/antigravity-cli/brain/\(convID)/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: agyLogDir, withIntermediateDirectories: true)
+        let agyLine = """
+        {"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\\nv0.3.0 릴리스 푸시해줘\\n</USER_REQUEST><ADDITIONAL_METADATA>ignore</ADDITIONAL_METADATA>"}
+        """
+        try (agyLine + "\n").write(to: agyLogDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let agyRes = PeerProcessInspector.resolveAntigravitySessionContext(conversationID: convID, homeDirectory: tmp)
+        #expect(agyRes.promptSummary == "v0.3.0 릴리스 푸시해줘")
+        #expect(agyRes.transcriptURL.hasPrefix("file://"))
+        let traversalRes = PeerProcessInspector.resolveAntigravitySessionContext(conversationID: "../../etc/passwd", homeDirectory: tmp)
+        #expect(traversalRes.promptSummary.isEmpty && traversalRes.transcriptURL.isEmpty)
+
+        // 4) Claude Code session .jsonl tail extraction
+        let claudeID = "sess-9999-claude"
+        let claudeDir = tmp.appendingPathComponent(".claude/projects/-tmp-demo", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        let claudeLine = """
+        {"type":"user","message":{"role":"user","content":"테스트 통과 후 origin main으로 푸시"}}
+        """
+        try (claudeLine + "\n").write(to: claudeDir.appendingPathComponent("\(claudeID).jsonl"), atomically: true, encoding: .utf8)
+        let claudeRes = PeerProcessInspector.resolveClaudeSessionContext(sessionID: claudeID, homeDirectory: tmp)
+        #expect(claudeRes.promptSummary == "테스트 통과 후 origin main으로 푸시")
+        #expect(claudeRes.transcriptURL.hasPrefix("file://"))
+
+        // 5) Reason summary composition
+        let combined = PeerProcessInspector.buildReasonSummary(
+            explicitReason: "",
+            llmPrompt: agyRes.promptSummary,
+            gitRepo: gitCtx.repoLabel,
+            gitBranch: gitCtx.branch,
+            gitCommit: gitCtx.latestCommitSubject,
+            commandSummary: "git push origin main"
+        )
+        #expect(combined.contains("v0.3.0 릴리스 푸시해줘"))
+        #expect(combined.contains("feat: release v0.3.0 identity module"))
+    }
+
+    @Test("OutboxStore migrates legacy v0.2 SQLite schema and writes atomic pending-summary snapshot")
+    func testOutboxSchemaMigrationAndPendingSnapshot() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-outbox-mig-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let dbURL = tmp.appendingPathComponent("outbox.db")
+        // Create legacy v0.2 table WITHOUT reason_summary / context_link_url / session_link_url
+        var rawDB: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &rawDB) == SQLITE_OK)
+        let legacySQL = """
+        CREATE TABLE outbox_requests (
+            id TEXT PRIMARY KEY, status TEXT NOT NULL, key_id TEXT NOT NULL, key_name TEXT NOT NULL,
+            key_fingerprint TEXT NOT NULL, key_policy TEXT NOT NULL, summary_title TEXT NOT NULL,
+            summary_detail TEXT NOT NULL, command_summary TEXT NOT NULL, working_directory TEXT NOT NULL,
+            session_id TEXT NOT NULL, terminal_window TEXT NOT NULL, caller_kind TEXT NOT NULL,
+            peer_pid INTEGER NOT NULL, peer_label TEXT NOT NULL, created_at REAL NOT NULL,
+            updated_at REAL NOT NULL, failure_reason TEXT
+        );
+        INSERT INTO outbox_requests VALUES (
+            '\(UUID().uuidString)', 'APPROVED', '\(UUID().uuidString)', 'github-auth', 'SHA256:old',
+            'toggle-click', 'SSH 인증', 'git@github.com', 'git push', '~/repo', 'agy:11111111',
+            'iTerm2', 'Antigravity', 100, 'ssh (PID 100)', 1700000000, 1700000001, NULL
+        );
+        """
+        #expect(sqlite3_exec(rawDB, legacySQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        // Opening with v0.3 OutboxStore auto-migrates and keeps legacy row intact
+        let store = try OutboxStore(databasePath: dbURL.path)
+        let legacyRows = try store.fetchRecentAll(limit: 10)
+        #expect(legacyRows.count == 1)
+        #expect(legacyRows[0].reasonSummary == "")
+
+        // Insert new v0.3 record with reason + links and write pending snapshot
+        let rec = OutboxRecord(
+            id: UUID(),
+            status: .enqueued,
+            keyId: UUID(),
+            keyName: "github-auth",
+            keyFingerprint: "SHA256:new",
+            keyPolicy: .toggleClick,
+            summaryTitle: "SSH 사용자 인증",
+            summaryDetail: "git@github.com",
+            commandSummary: "git push origin main",
+            workingDirectory: "~/githubs/enclave-ssh-queue",
+            sessionID: "agy:4158f7c7",
+            terminalWindow: "iTerm2 창 #1",
+            callerKind: "Antigravity",
+            peerPID: 200,
+            peerLabel: "ssh (PID 200)",
+            reasonSummary: "요청: \"v0.3.0 출시\" · 최신 커밋: feat: identity module",
+            contextLinkURL: "https://github.com/coralstay/enclave-ssh-queue/tree/main",
+            sessionLinkURL: "file:///tmp/transcript.jsonl",
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        try store.insert(rec)
+        let pending = try store.fetchPending(limit: 10)
+        #expect(pending.count == 1)
+        #expect(pending[0].reasonSummary.contains("v0.3.0 출시"))
+        #expect(pending[0].contextLinkURL == "https://github.com/coralstay/enclave-ssh-queue/tree/main")
+        #expect(pending[0].sessionLinkURL == "file:///tmp/transcript.jsonl")
+
+        store.writePendingSummarySnapshot(pending)
+        let md = try String(contentsOf: tmp.appendingPathComponent("pending-summary.md"), encoding: .utf8)
+        #expect(md.contains("v0.3.0 출시"))
+        #expect(md.contains("https://github.com/coralstay/enclave-ssh-queue/tree/main"))
+        #expect(md.contains("file:///tmp/transcript.jsonl"))
+    }
+
+    @Test("BlastRadiusAnalyzer tracks all referencing files, ignores .bak/self, and formats button badge")
+    func testBlastRadiusAnalysisAndPersistence() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-blast-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent("Sources/Core", isDirectory: true), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent("Sources/CLI", isDirectory: true), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent("Tests", isDirectory: true), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        try "public struct LedgerEngine {}\n".write(
+            to: tmp.appendingPathComponent("Sources/Core/LedgerEngine.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "import Core\nlet engine = LedgerEngine()\n".write(
+            to: tmp.appendingPathComponent("Sources/CLI/Runner.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "func testLedger() { _ = LedgerEngine() }\n".write(
+            to: tmp.appendingPathComponent("Tests/LedgerTests.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "let unrelated = LedgerEngineExtended()\n".write(
+            to: tmp.appendingPathComponent("Sources/CLI/Unrelated.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "LedgerEngine backup\n".write(
+            to: tmp.appendingPathComponent("Sources/CLI/Runner.swift.bak"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let candidates = [
+            "Sources/Core/LedgerEngine.swift",
+            "Sources/CLI/Runner.swift",
+            "Tests/LedgerTests.swift",
+            "Sources/CLI/Unrelated.swift",
+            "Sources/CLI/Runner.swift.bak",
+        ]
+        let report = BlastRadiusAnalyzer.computeReferences(
+            repoRoot: tmp.path,
+            scopeLabel: "미푸시 커밋",
+            modifiedFiles: ["Sources/Core/LedgerEngine.swift"],
+            candidateFiles: candidates
+        )
+        #expect(report.modifiedFiles == ["Sources/Core/LedgerEngine.swift"])
+        #expect(report.referencingFiles == ["Sources/CLI/Runner.swift", "Tests/LedgerTests.swift"])
+        #expect(!report.referencingFiles.contains("Sources/CLI/Unrelated.swift"))
+        #expect(!report.referencingFiles.contains("Sources/CLI/Runner.swift.bak"))
+        #expect(report.buttonBadge == "수정 1 · 1-depth 2")
+        #expect(report.summaryLine.contains("1-depth 참조 2개"))
+
+        // Function-level 1-depth test: file A (generic name utils.py) modifies computeSettlementFee(),
+        // file B calls computeSettlementFee() WITHOUT mentioning utils.py -> MUST be caught (1-depth);
+        // file C only calls wrapperInB() -> MUST NOT be included (2-depth strictly cut!).
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent("py", isDirectory: true), withIntermediateDirectories: true)
+        try """
+        def untouchedHelper():
+            return 0
+
+        def computeSettlementFee(amount):
+            return amount * 0.03
+        """.write(to: tmp.appendingPathComponent("py/utils.py"), atomically: true, encoding: .utf8)
+        try """
+        def wrapperInB(v):
+            return computeSettlementFee(v) + 10
+        """.write(to: tmp.appendingPathComponent("py/billing_service.py"), atomically: true, encoding: .utf8)
+        try """
+        def depthTwoController():
+            return wrapperInB(100)
+        """.write(to: tmp.appendingPathComponent("py/depth_two_controller.py"), atomically: true, encoding: .utf8)
+
+        let fakeDiff = """
+        diff --git a/py/utils.py b/py/utils.py
+        --- a/py/utils.py
+        +++ b/py/utils.py
+        @@ -4,1 +4,2 @@ def computeSettlementFee(amount):
+        -    return amount * 0.02
+        +    return amount * 0.03
+        """
+        let extracted = BlastRadiusAnalyzer.extractModifiedSymbols(diffText: fakeDiff, repoRoot: tmp.path)
+        #expect(extracted["py/utils.py"] == ["computeSettlementFee"])
+
+        let fnReport = BlastRadiusAnalyzer.computeReferences(
+            repoRoot: tmp.path,
+            scopeLabel: "미푸시 커밋",
+            modifiedFiles: ["py/utils.py"],
+            modifiedSymbolsByFile: extracted,
+            candidateFiles: ["py/utils.py", "py/billing_service.py", "py/depth_two_controller.py"]
+        )
+        #expect(fnReport.modifiedSymbols == ["computeSettlementFee"])
+        #expect(fnReport.referencingFiles == ["py/billing_service.py"])
+        #expect(!fnReport.referencingFiles.contains("py/depth_two_controller.py"))
+        #expect(fnReport.buttonBadge == "수정 1 · 함수 1 · 1-depth 1")
+        let firstImpact = try #require(fnReport.impacts.first)
+        #expect(firstImpact.references.first?.matchedSymbols == ["computeSettlementFee()"])
+
+        // Verify OutboxStore updateBlastRadius persists summary and JSON cleanly
+        let dbURL = tmp.appendingPathComponent("outbox.db")
+        let store = try OutboxStore(databasePath: dbURL.path)
+        let reqID = UUID()
+        let rec = OutboxRecord(
+            id: reqID,
+            status: .enqueued,
+            keyId: UUID(),
+            keyName: "github-auth",
+            keyFingerprint: "SHA256:test",
+            keyPolicy: .toggleClick,
+            summaryTitle: "SSH 사용자 인증",
+            summaryDetail: "git@github.com",
+            commandSummary: "git push origin main",
+            workingDirectory: tmp.path,
+            sessionID: "agy:12345678",
+            terminalWindow: "iTerm2",
+            callerKind: "Antigravity",
+            peerPID: 101,
+            peerLabel: "ssh (PID 101)",
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        try store.insert(rec)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let jsonStr = String(decoding: try enc.encode(report), as: UTF8.self)
+        try store.updateBlastRadius(id: reqID, summary: report.summaryLine, json: jsonStr, at: Date())
+        let fetched = try #require(try store.fetchRecord(id: reqID))
+        #expect(fetched.blastRadiusSummary == report.summaryLine)
+        #expect(fetched.blastRadiusJSON.contains("Tests/LedgerTests.swift"))
+        let decoded = try JSONDecoder().decode(BlastRadiusReport.self, from: Data(fetched.blastRadiusJSON.utf8))
+        #expect(decoded == report)
+    }
+}

@@ -25,6 +25,9 @@ public struct PeerSessionContext: Equatable, Sendable {
     public let commandSummary: String
     public let itermSessionUUID: String?
     public let ttyName: String
+    public let reasonSummary: String
+    public let contextLinkURL: String
+    public let sessionLinkURL: String
 
     public init(
         callerKind: String = "로컬 프로세스",
@@ -33,7 +36,10 @@ public struct PeerSessionContext: Equatable, Sendable {
         workingDirectory: String = "",
         commandSummary: String = "",
         itermSessionUUID: String? = nil,
-        ttyName: String = ""
+        ttyName: String = "",
+        reasonSummary: String = "",
+        contextLinkURL: String = "",
+        sessionLinkURL: String = ""
     ) {
         self.callerKind = callerKind
         self.sessionID = sessionID
@@ -42,6 +48,9 @@ public struct PeerSessionContext: Equatable, Sendable {
         self.commandSummary = commandSummary
         self.itermSessionUUID = itermSessionUUID
         self.ttyName = ttyName
+        self.reasonSummary = reasonSummary
+        self.contextLinkURL = contextLinkURL
+        self.sessionLinkURL = sessionLinkURL
     }
 }
 
@@ -240,6 +249,7 @@ public enum PeerProcessInspector {
         var mergedEnv: [String: String] = [:]
         var bestCommand = ""
         var bestCWD = ""
+        var gitDashCPath = ""
         var bestTTY = ""
         var ancestorNames: [String] = []
 
@@ -271,6 +281,9 @@ public enum PeerProcessInspector {
                 for (k, v) in env where mergedEnv[k] == nil {
                     mergedEnv[k] = v
                 }
+                if gitDashCPath.isEmpty, let extractedRepo = extractGitDashCPath(argv: argv) {
+                    gitDashCPath = extractedRepo
+                }
                 if bestCommand.isEmpty || isHigherPriorityCommand(candidateName: name, currentBest: bestCommand) {
                     let summarized = summarizeCommand(argv: argv, fallbackName: name)
                     if !summarized.isEmpty {
@@ -286,7 +299,21 @@ public enum PeerProcessInspector {
         if bestCWD.isEmpty, let pwd = mergedEnv["PWD"] {
             bestCWD = pwd
         }
-        let shortCWD = shortenHomePath(bestCWD)
+        let effectiveRepoCWD: String
+        if !gitDashCPath.isEmpty {
+            if gitDashCPath.hasPrefix("/") {
+                effectiveRepoCWD = gitDashCPath
+            } else if !bestCWD.isEmpty {
+                effectiveRepoCWD = URL(fileURLWithPath: bestCWD)
+                    .appendingPathComponent(gitDashCPath)
+                    .standardizedFileURL.path
+            } else {
+                effectiveRepoCWD = gitDashCPath
+            }
+        } else {
+            effectiveRepoCWD = bestCWD
+        }
+        let shortCWD = shortenHomePath(effectiveRepoCWD)
 
         // Identify caller kind (Antigravity / Claude Code / Human terminal)
         let callerKind: String
@@ -304,11 +331,14 @@ public enum PeerProcessInspector {
         let itermRaw = mergedEnv["ITERM_SESSION_ID"] ?? mergedEnv["TERM_SESSION_ID"] ?? ""
         let (itermCoord, itermUUID) = parseITermSessionID(itermRaw)
 
+        let agyConversationID = mergedEnv["ANTIGRAVITY_CONVERSATION_ID"] ?? ""
+        let claudeSessionID = mergedEnv["CLAUDE_SESSION_ID"] ?? ""
+
         let sessionID: String
-        if let agyID = mergedEnv["ANTIGRAVITY_CONVERSATION_ID"], !agyID.isEmpty {
-            sessionID = "agy:\(agyID.prefix(8))"
-        } else if let claudeID = mergedEnv["CLAUDE_SESSION_ID"], !claudeID.isEmpty {
-            sessionID = "claude:\(claudeID.prefix(8))"
+        if !agyConversationID.isEmpty {
+            sessionID = "agy:\(agyConversationID.prefix(8))"
+        } else if !claudeSessionID.isEmpty {
+            sessionID = "claude:\(claudeSessionID.prefix(8))"
         } else if let itermUUID, !itermUUID.isEmpty {
             let prefix = itermRaw.split(separator: ":").first.map(String.init) ?? "iterm"
             sessionID = "\(prefix):\(itermUUID.prefix(8))"
@@ -346,6 +376,44 @@ public enum PeerProcessInspector {
         }
         let terminalWindow = termParts.joined(separator: " ")
 
+        // Resolve 1-line approval reason summary + clickable repository/session links (pure local file I/O, <2ms).
+        let homeURL = FileManager.default.homeDirectoryForCurrentUser
+        let gitCtx = resolveGitContext(workingDirectory: effectiveRepoCWD)
+        var llmPrompt = ""
+        var sessionLinkURL = ""
+        if !agyConversationID.isEmpty {
+            let agy = resolveAntigravitySessionContext(conversationID: agyConversationID, homeDirectory: homeURL)
+            llmPrompt = agy.promptSummary
+            sessionLinkURL = agy.transcriptURL
+        } else if !claudeSessionID.isEmpty {
+            let claude = resolveClaudeSessionContext(
+                sessionID: claudeSessionID,
+                workingDirectory: effectiveRepoCWD,
+                homeDirectory: homeURL
+            )
+            llmPrompt = claude.promptSummary
+            sessionLinkURL = claude.transcriptURL
+        }
+
+        let explicitReason = (mergedEnv["ENCLAVE_SSH_QUEUE_REASON"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitLink = sanitizeLinkURL(mergedEnv["ENCLAVE_SSH_QUEUE_LINK"] ?? "")
+        let reasonSummary = buildReasonSummary(
+            explicitReason: explicitReason,
+            llmPrompt: llmPrompt,
+            gitRepo: gitCtx.repoLabel,
+            gitBranch: gitCtx.branch,
+            gitCommit: gitCtx.latestCommitSubject,
+            commandSummary: bestCommand
+        )
+        let contextLinkURL: String
+        if !explicitLink.isEmpty {
+            contextLinkURL = explicitLink
+        } else if !gitCtx.remoteWebURL.isEmpty {
+            contextLinkURL = gitCtx.remoteWebURL
+        } else {
+            contextLinkURL = sessionLinkURL
+        }
+
         return PeerSessionContext(
             callerKind: callerKind,
             sessionID: sessionID,
@@ -353,8 +421,356 @@ public enum PeerProcessInspector {
             workingDirectory: shortCWD,
             commandSummary: bestCommand,
             itermSessionUUID: itermUUID,
-            ttyName: bestTTY
+            ttyName: bestTTY,
+            reasonSummary: reasonSummary,
+            contextLinkURL: contextLinkURL,
+            sessionLinkURL: sessionLinkURL
         )
+    }
+
+    // MARK: - Reason Summary & Clickable Context Links (Pure Testable Helpers)
+
+    public struct GitRepoContext: Equatable, Sendable {
+        public let repoLabel: String
+        public let branch: String
+        public let remoteWebURL: String
+        public let latestCommitSubject: String
+    }
+
+    /// Validates that a URL uses an allowlisted safe scheme (`https`, `http`, `file`) and has no control chars.
+    public static func sanitizeLinkURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("\n"),
+              !trimmed.contains("\r"),
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              ["https", "http", "file"].contains(scheme)
+        else { return "" }
+        return trimmed
+    }
+
+    /// Converts common Git SSH/HTTPS remote URLs into a safe browsable HTTPS URL.
+    public static func remoteToWebURL(_ remoteURL: String, branch: String = "") -> String {
+        let trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var base = ""
+        if trimmed.hasPrefix("git@"), let colon = trimmed.firstIndex(of: ":") {
+            let host = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 4)..<colon])
+            var path = String(trimmed[trimmed.index(after: colon)...])
+            if path.hasSuffix(".git") { path = String(path.dropLast(4)) }
+            if !host.isEmpty && !path.isEmpty {
+                base = "https://\(host)/\(path)"
+            }
+        } else if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
+            base = trimmed.hasSuffix(".git") ? String(trimmed.dropLast(4)) : trimmed
+        } else if trimmed.hasPrefix("ssh://git@") {
+            let rest = String(trimmed.dropFirst("ssh://git@".count))
+            base = "https://" + (rest.hasSuffix(".git") ? String(rest.dropLast(4)) : rest)
+        }
+        guard !base.isEmpty else { return "" }
+        let safeBase = sanitizeLinkURL(base)
+        guard !safeBase.isEmpty else { return "" }
+        if !branch.isEmpty && !branch.contains(" ") && !branch.contains("..") {
+            return "\(safeBase)/tree/\(branch)"
+        }
+        return safeBase
+    }
+
+    /// Reads `.git/HEAD`, `.git/config`, and `.git/logs/HEAD` tail with zero subprocesses.
+    public static func resolveGitContext(workingDirectory: String) -> GitRepoContext {
+        guard !workingDirectory.isEmpty else {
+            return GitRepoContext(repoLabel: "", branch: "", remoteWebURL: "", latestCommitSubject: "")
+        }
+        guard let (repoRoot, gitDir) = locateGitDirectory(startingAt: URL(fileURLWithPath: workingDirectory)) else {
+            return GitRepoContext(repoLabel: "", branch: "", remoteWebURL: "", latestCommitSubject: "")
+        }
+        let repoLabel = repoRoot.lastPathComponent
+
+        var branch = ""
+        if let headText = try? String(contentsOf: gitDir.appendingPathComponent("HEAD"), encoding: .utf8) {
+            let line = headText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("ref: refs/heads/") {
+                branch = String(line.dropFirst("ref: refs/heads/".count))
+            } else if line.count >= 7 {
+                branch = String(line.prefix(7))
+            }
+        }
+
+        // For linked worktrees, config lives in commondir if present.
+        let configDir: URL
+        if let commonRel = try? String(contentsOf: gitDir.appendingPathComponent("commondir"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !commonRel.isEmpty
+        {
+            configDir = gitDir.appendingPathComponent(commonRel).standardizedFileURL
+        } else {
+            configDir = gitDir
+        }
+
+        var remoteWebURL = ""
+        if let cfgText = try? String(contentsOf: configDir.appendingPathComponent("config"), encoding: .utf8) {
+            let originURL = parseOriginRemoteURL(gitConfigText: cfgText)
+            remoteWebURL = remoteToWebURL(originURL, branch: branch)
+        }
+
+        let latestCommit = parseLatestCommitFromReflog(
+            reflogURL: gitDir.appendingPathComponent("logs/HEAD")
+        )
+        return GitRepoContext(
+            repoLabel: repoLabel,
+            branch: branch,
+            remoteWebURL: remoteWebURL,
+            latestCommitSubject: latestCommit
+        )
+    }
+
+    /// Extracts the most recent explicit user request from Antigravity's `transcript.jsonl` tail.
+    public static func resolveAntigravitySessionContext(
+        conversationID: String,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> (promptSummary: String, transcriptURL: String) {
+        guard isSafeSessionToken(conversationID) else { return ("", "") }
+        let logURL = homeDirectory
+            .appendingPathComponent(".gemini/antigravity-cli/brain", isDirectory: true)
+            .appendingPathComponent(conversationID, isDirectory: true)
+            .appendingPathComponent(".system_generated/logs/transcript.jsonl")
+        guard FileManager.default.fileExists(atPath: logURL.path) else { return ("", "") }
+        let fileLink = logURL.absoluteString
+        let tail = readTailUTF8(url: logURL, maxBytes: 524_288)
+        for line in tail.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
+            guard line.contains("\"USER_INPUT\""),
+                  let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["type"] as? String) == "USER_INPUT",
+                  (obj["source"] as? String) == "USER_EXPLICIT",
+                  let rawContent = obj["content"] as? String
+            else { continue }
+            let cleaned = cleanOneLinePrompt(rawContent)
+            if !cleaned.isEmpty {
+                return (cleaned, fileLink)
+            }
+        }
+        return ("", fileLink)
+    }
+
+    /// Extracts the most recent user message from Claude Code's session `.jsonl` tail.
+    public static func resolveClaudeSessionContext(
+        sessionID: String,
+        workingDirectory: String = "",
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> (promptSummary: String, transcriptURL: String) {
+        guard isSafeSessionToken(sessionID) else { return ("", "") }
+        let projectsRoot = homeDirectory.appendingPathComponent(".claude/projects", isDirectory: true)
+        var candidateURL: URL?
+
+        if !workingDirectory.isEmpty {
+            let encoded = workingDirectory
+                .replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: "_", with: "-")
+            let direct = projectsRoot
+                .appendingPathComponent(encoded, isDirectory: true)
+                .appendingPathComponent("\(sessionID).jsonl")
+            if FileManager.default.fileExists(atPath: direct.path) {
+                candidateURL = direct
+            }
+        }
+        if candidateURL == nil,
+           let dirs = try? FileManager.default.contentsOfDirectory(
+               at: projectsRoot,
+               includingPropertiesForKeys: nil,
+               options: [.skipsHiddenFiles]
+           )
+        {
+            for dir in dirs.prefix(64) {
+                let probe = dir.appendingPathComponent("\(sessionID).jsonl")
+                if FileManager.default.fileExists(atPath: probe.path) {
+                    candidateURL = probe
+                    break
+                }
+            }
+        }
+        guard let logURL = candidateURL else { return ("", "") }
+        let fileLink = logURL.absoluteString
+        let tail = readTailUTF8(url: logURL, maxBytes: 524_288)
+        for line in tail.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
+            guard line.contains("\"user\""),
+                  let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["type"] as? String) == "user",
+                  let msg = obj["message"] as? [String: Any]
+            else { continue }
+            var text = ""
+            if let str = msg["content"] as? String {
+                text = str
+            } else if let blocks = msg["content"] as? [[String: Any]] {
+                text = blocks.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }
+                    .joined(separator: " ")
+            }
+            let cleaned = cleanOneLinePrompt(text)
+            if !cleaned.isEmpty {
+                return (cleaned, fileLink)
+            }
+        }
+        return ("", fileLink)
+    }
+
+    public static func buildReasonSummary(
+        explicitReason: String,
+        llmPrompt: String,
+        gitRepo: String,
+        gitBranch: String,
+        gitCommit: String,
+        commandSummary: String
+    ) -> String {
+        if !explicitReason.isEmpty {
+            return clipOneLine(explicitReason, maxLength: 140)
+        }
+        let repoPart: String
+        if !gitRepo.isEmpty && !gitBranch.isEmpty {
+            repoPart = "\(gitRepo) (\(gitBranch))"
+        } else {
+            repoPart = gitRepo
+        }
+        if !llmPrompt.isEmpty {
+            if !gitCommit.isEmpty {
+                return clipOneLine("요청: \"\(llmPrompt)\" · 최신 커밋: \(gitCommit)", maxLength: 140)
+            }
+            if !repoPart.isEmpty {
+                return clipOneLine("요청: \"\(llmPrompt)\" · \(repoPart)", maxLength: 140)
+            }
+            return clipOneLine("요청: \"\(llmPrompt)\"", maxLength: 140)
+        }
+        if !gitCommit.isEmpty {
+            let prefix = repoPart.isEmpty ? "" : "\(repoPart) · "
+            return clipOneLine("\(prefix)최신 커밋: \(gitCommit)", maxLength: 140)
+        }
+        if !repoPart.isEmpty && !commandSummary.isEmpty {
+            return clipOneLine("\(repoPart) · \(commandSummary)", maxLength: 140)
+        }
+        return clipOneLine(commandSummary, maxLength: 140)
+    }
+
+    private static func extractGitDashCPath(argv: [String]) -> String? {
+        guard !argv.isEmpty, URL(fileURLWithPath: argv[0]).lastPathComponent == "git" else { return nil }
+        var i = 1
+        while i + 1 < argv.count {
+            if argv[i] == "-C" {
+                return argv[i + 1]
+            }
+            if argv[i] == "-c" || argv[i] == "--git-dir" || argv[i] == "--work-tree" {
+                i += 2
+                continue
+            }
+            if !argv[i].hasPrefix("-") {
+                break
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func locateGitDirectory(startingAt dir: URL) -> (repoRoot: URL, gitDir: URL)? {
+        var current = dir.standardizedFileURL
+        for _ in 0 ..< 12 {
+            let dotGit = current.appendingPathComponent(".git")
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: dotGit.path, isDirectory: &isDir) {
+                if isDir.boolValue {
+                    return (current, dotGit)
+                }
+                if let text = try? String(contentsOf: dotGit, encoding: .utf8) {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.hasPrefix("gitdir:") {
+                        let rawPath = trimmed.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+                        let resolved = rawPath.hasPrefix("/")
+                            ? URL(fileURLWithPath: rawPath)
+                            : current.appendingPathComponent(rawPath).standardizedFileURL
+                        return (current, resolved)
+                    }
+                }
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
+        }
+        return nil
+    }
+
+    private static func parseOriginRemoteURL(gitConfigText: String) -> String {
+        var inOrigin = false
+        for rawLine in gitConfigText.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") {
+                inOrigin = (line == "[remote \"origin\"]")
+                continue
+            }
+            if inOrigin, line.hasPrefix("url") {
+                if let eq = line.firstIndex(of: "=") {
+                    return String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+        return ""
+    }
+
+    private static func parseLatestCommitFromReflog(reflogURL: URL) -> String {
+        guard FileManager.default.fileExists(atPath: reflogURL.path) else { return "" }
+        let tail = readTailUTF8(url: reflogURL, maxBytes: 8_192)
+        for line in tail.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
+            if let tab = line.firstIndex(of: "\t") {
+                var msg = String(line[line.index(after: tab)...]).trimmingCharacters(in: .whitespaces)
+                for prefix in ["commit (initial): ", "commit (amend): ", "commit: "] {
+                    if msg.hasPrefix(prefix) {
+                        msg = String(msg.dropFirst(prefix.count))
+                        return clipOneLine(msg, maxLength: 72)
+                    }
+                }
+            }
+        }
+        return ""
+    }
+
+    private static func readTailUTF8(url: URL, maxBytes: UInt64) -> String {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? handle.close() }
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        let offset = fileSize > maxBytes ? (fileSize - maxBytes) : 0
+        try? handle.seek(toOffset: offset)
+        let data = handle.readDataToEndOfFile()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func isSafeSessionToken(_ token: String) -> Bool {
+        !token.isEmpty && token.count <= 128 &&
+            token.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil &&
+            !token.contains("..")
+    }
+
+    private static func cleanOneLinePrompt(_ raw: String) -> String {
+        var text = raw
+        text = text.replacingOccurrences(of: "<USER_REQUEST>", with: "")
+        text = text.replacingOccurrences(of: "</USER_REQUEST>", with: "")
+        // Drop any trailing metadata tags if present.
+        if let metaRange = text.range(of: "<ADDITIONAL_METADATA>") {
+            text = String(text[..<metaRange.lowerBound])
+        }
+        let collapsed = text
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .split(separator: " ", omittingEmptySubsequences: true)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return clipOneLine(collapsed, maxLength: 72)
+    }
+
+    private static func clipOneLine(_ text: String, maxLength: Int) -> String {
+        let single = text
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard single.count > maxLength else { return single }
+        return String(single.prefix(max(1, maxLength - 1))) + "…"
     }
 
     private static func isHigherPriorityCommand(candidateName: String, currentBest: String) -> Bool {

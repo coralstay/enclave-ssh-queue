@@ -18,7 +18,7 @@ import Darwin
 import EnclaveSSHQueueCore
 import Foundation
 
-private let appVersion = "0.2.0"
+private let appVersion = "0.3.0"
 
 private struct CLIParseError: Error {
     let message: String
@@ -41,9 +41,10 @@ private func printHelp() {
     서브커맨드:
       serve        메뉴바 아웃박스 UI와 유닉스 도메인 소켓 SSH 에이전트를 실행합니다.
       autostart    macOS 로그인 시 자동 실행(LaunchAgent)을 설치·해제·조회합니다.
+      identity     사람·기계(AI) GitHub 인증·서명 키 세트 전 생애주기를 선언적으로 관리합니다.
       keygen       Apple Secure Enclave P-256 키를 생성하고 OpenSSH 공개키를 출력합니다.
       keys         관리 중인 Secure Enclave 키 목록과 승인 정책을 출력합니다.
-      outbox       영속 트랜잭션 아웃박스(outbox.db) 최근 서명 요청·감사 이력을 조회합니다.
+      outbox       영속 트랜잭션 아웃박스(outbox.db) 서명 요청·한줄 사유·링크 감사 이력을 조회합니다.
       export-pub   지정한 키의 OpenSSH 공개키(.pub) 한 줄을 출력합니다.
       delete-key   지정한 키를 로컬 저장소에서 삭제합니다.
       status       에이전트 소켓 동작 여부와 노출 중인 공개키 개수를 점검합니다.
@@ -52,7 +53,7 @@ private func printHelp() {
     공통 옵션:
       --data-dir <경로>    키·소켓·아웃박스 기본 디렉터리 (기본: ~/Library/Application Support/enclave-ssh-queue)
       --socket <경로>      SSH 에이전트 소켓 경로 지정 (기본: <data-dir>/agent.sock)
-      --json               기계 판독용 JSON 출력 (keys, outbox, status)
+      --json               기계 판독용 JSON 출력 (keys, outbox, status, identity)
       -h, --help           도움말 출력
       -V, --version        버전 출력
 
@@ -64,6 +65,13 @@ private func printHelp() {
       enclave-ssh-queue autostart uninstall  자동 실행 해제 및 중지
       enclave-ssh-queue autostart status     LaunchAgent 등록 및 실행 상태 확인
 
+    identity 사용법:
+      enclave-ssh-queue identity init [--agents a,b] [--human-signing-policy toggle-click|biometry-timed] [--human-signers-file <경로>] [--force]
+      enclave-ssh-queue identity apply [--dry-run] [--register-github]
+      enclave-ssh-queue identity verify [--json]
+      enclave-ssh-queue identity status [--json]
+      (--config <경로>로 기본 ~/.config/enclave-ssh-queue/identities.json 위치 변경 가능)
+
     keygen 옵션:
       --name <이름>        키 이름 (필수, 예: github-auth, git-signing, ai-antigravity)
       --policy <정책>      승인 정책: toggle-click (기본, 사람 키) | auto-sign (AI 키) | biometry-timed (5분 하드웨어 제한)
@@ -71,6 +79,7 @@ private func printHelp() {
 
     outbox 옵션:
       --limit <개수>       조회할 최근 레코드 개수 (기본: 20)
+      --pending            현재 승인 대기(ENQUEUED/SIGNING) 중인 요청만 한줄 사유·링크와 함께 출력
     """
     print(text)
 }
@@ -94,8 +103,14 @@ private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
         return .failure(CLIParseError(message: "알 수 없는 옵션입니다: \(first) (--help 참조)"))
     }
 
-    let valueOptions: Set<String> = ["--data-dir", "--socket", "--name", "--policy", "--limit"]
-    let boolFlags: Set<String> = ["--json", "--no-biometry", "--open-window", "-h", "--help"]
+    let valueOptions: Set<String> = [
+        "--data-dir", "--socket", "--name", "--policy", "--limit",
+        "--config", "--agents", "--human-signing-policy", "--human-signers-file",
+    ]
+    let boolFlags: Set<String> = [
+        "--json", "--no-biometry", "--open-window", "--pending",
+        "--dry-run", "--force", "--register-github", "-h", "--help",
+    ]
 
     var positional: [String] = []
     var options: [String: String] = [:]
@@ -304,6 +319,158 @@ private func handleAutostart(args: CLIArgs, socketURL: URL) throws -> Int32 {
     }
 }
 
+private func registerKeysOnGitHubIfMissing(
+    profile: IdentityProfile,
+    manager: IdentityManager,
+    keyStore: SecureEnclaveKeyStore
+) {
+    let ghPath = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"].first {
+        FileManager.default.isExecutableFile(atPath: $0)
+    }
+    guard let gh = ghPath else {
+        fputs("경고: gh 명령을 찾을 수 없어 GitHub 자동 키 등록을 건너뜁니다.\n", stderr)
+        return
+    }
+    let existingProc = Process()
+    existingProc.executableURL = URL(fileURLWithPath: gh)
+    existingProc.arguments = ["ssh-key", "list"]
+    let outPipe = Pipe()
+    existingProc.standardOutput = outPipe
+    existingProc.standardError = Pipe()
+    var existingText = ""
+    if (try? existingProc.run()) != nil {
+        existingProc.waitUntilExit()
+        existingText = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+
+    let sshDir = manager.resolvePath(profile.sshDirectory)
+    let byName = Dictionary(uniqueKeysWithValues: keyStore.listKeys().map { ($0.name, $0) })
+    for spec in profile.identities {
+        guard let meta = byName[spec.name] else { continue }
+        let parts = meta.publicKeyOpenSSH.split(separator: " ")
+        let suffix = parts.count >= 2 ? String(parts[1].suffix(8)) : ""
+        if !suffix.isEmpty && existingText.contains(suffix) {
+            print("GitHub 이미 등록됨: \(spec.name)")
+            continue
+        }
+        let pubPath = sshDir.appendingPathComponent(spec.publicKeyFilename).path
+        let keyType = spec.role == .humanAuth ? "authentication" : "signing"
+        let title = "\(spec.name) (enclave-ssh-queue)"
+        let addProc = Process()
+        addProc.executableURL = URL(fileURLWithPath: gh)
+        addProc.arguments = ["ssh-key", "add", pubPath, "--type", keyType, "--title", title]
+        if (try? addProc.run()) != nil {
+            addProc.waitUntilExit()
+            if addProc.terminationStatus == 0 {
+                print("GitHub 키 등록 완료: \(spec.name) (\(keyType))")
+            } else {
+                fputs("경고: GitHub 키 등록 실패 (\(spec.name), exit \(addProc.terminationStatus))\n", stderr)
+            }
+        }
+    }
+}
+
+private func handleIdentity(args: CLIArgs, dataDir: URL, socketURL: URL) throws -> Int32 {
+    guard let action = args.positional.first else {
+        fputs("오류: identity 서브명령을 지정하세요 (init | apply | verify | status).\n", stderr)
+        return 2
+    }
+
+    let profileURL: URL? = args.options["--config"].map {
+        URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)
+    }
+    let manager = IdentityManager(profileURL: profileURL, socketURL: socketURL)
+
+    switch action {
+    case "init":
+        let humanSigningPolicy: KeyApprovalPolicy
+        if let rawPol = args.options["--human-signing-policy"] {
+            guard let parsed = KeyApprovalPolicy(rawValue: rawPol), parsed != .autoSign else {
+                fputs("오류: --human-signing-policy는 toggle-click 또는 biometry-timed만 허용됩니다.\n", stderr)
+                return 2
+            }
+            humanSigningPolicy = parsed
+        } else {
+            humanSigningPolicy = .toggleClick
+        }
+        let agents: [String]
+        if let rawAgents = args.options["--agents"] {
+            agents = rawAgents.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+        } else {
+            agents = ["ai-antigravity", "ai-claude-code"]
+        }
+        let profile = IdentityProfile.defaultProfile(
+            humanSigningPolicy: humanSigningPolicy,
+            agentNames: agents,
+            humanSignersPath: args.options["--human-signers-file"]
+        )
+        let saved = try manager.initProfile(profile, force: args.flags.contains("--force"))
+        print("신원 프로파일 생성 완료: \(saved.path)")
+        print("다음 단계: enclave-ssh-queue identity apply --dry-run")
+        return 0
+
+    case "apply":
+        let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
+        let dryRun = args.flags.contains("--dry-run")
+        let report = try manager.apply(keyStore: store, dryRun: dryRun)
+        if !dryRun && args.flags.contains("--register-github") {
+            let profile = try manager.loadProfile()
+            registerKeysOnGitHubIfMissing(profile: profile, manager: manager, keyStore: store)
+        }
+        if args.flags.contains("--json") {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(report)
+            print(String(decoding: data, as: UTF8.self))
+        } else {
+            let prefix = dryRun ? "[미리보기] " : ""
+            print("\(prefix)신규 생성 키: \(report.createdKeys.isEmpty ? "없음" : report.createdKeys.joined(separator: ", "))")
+            print("\(prefix)기존 유지 키: \(report.existingKeys.isEmpty ? "없음" : report.existingKeys.joined(separator: ", "))")
+            print("\(prefix)갱신 파일 \(report.updatedFiles.count)건 · 변경 없음 \(report.unchangedFiles.count)건")
+            for w in report.warnings {
+                fputs("경고: \(w)\n", stderr)
+            }
+        }
+        return 0
+
+    case "status":
+        let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
+        let rows = try manager.status(keyStore: store)
+        if args.flags.contains("--json") {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(rows)
+            print(String(decoding: data, as: UTF8.self))
+        } else {
+            for r in rows {
+                let st = (r.presentInStore && r.pubFileMatches && r.allowedSignersSynced) ? "OK" : "NEEDS_APPLY"
+                print("\(st)\t\(r.name)\t\(r.role.rawValue)\t\(r.policy.rawValue)\t\(r.fingerprintSHA256 ?? "-")")
+            }
+        }
+        return 0
+
+    case "verify":
+        let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
+        let report = try manager.verify(keyStore: store)
+        if args.flags.contains("--json") {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(report)
+            print(String(decoding: data, as: UTF8.self))
+        } else {
+            for item in report.checks {
+                print("[\(item.passed ? "PASS" : "FAIL")] \(item.check): \(item.detail)")
+            }
+            print(report.ok ? "결과: ALL PASS (\(report.checks.count)건)" : "결과: FAILED")
+        }
+        return report.ok ? 0 : 1
+
+    default:
+        fputs("오류: 알 수 없는 identity 명령입니다: \(action) (init | apply | verify | status)\n", stderr)
+        return 2
+    }
+}
+
 private func runCLI() -> Int32 {
     let rawArgs = Array(CommandLine.arguments.dropFirst())
     let args: CLIArgs
@@ -338,6 +505,9 @@ private func runCLI() -> Int32 {
 
         case "autostart":
             return try handleAutostart(args: args, socketURL: socketURL)
+
+        case "identity":
+            return try handleIdentity(args: args, dataDir: dataDir, socketURL: socketURL)
 
         case "keygen":
             guard let name = args.options["--name"], !name.isEmpty else {
@@ -397,9 +567,12 @@ private func runCLI() -> Int32 {
 
         case "outbox":
             let limit = args.options["--limit"].flatMap(Int.init) ?? 20
+            let pendingOnly = args.flags.contains("--pending")
             let dbURL = OutboxStore.defaultDatabaseURL(baseDirectory: dataDir)
             let outbox = try OutboxStore(databasePath: dbURL.path)
-            let records = try outbox.fetchRecentAll(limit: limit)
+            let records = pendingOnly
+                ? try outbox.fetchPending(limit: limit)
+                : try outbox.fetchRecentAll(limit: limit)
             if args.flags.contains("--json") {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -407,13 +580,17 @@ private func runCLI() -> Int32 {
                 let data = try encoder.encode(records)
                 print(String(decoding: data, as: UTF8.self))
             } else if records.isEmpty {
-                print("아웃박스 기록이 비어 있습니다 (\(dbURL.path)).")
+                print(pendingOnly ? "대기 중인 승인 요청이 없습니다." : "아웃박스 기록이 비어 있습니다 (\(dbURL.path)).")
             } else {
                 let fmt = ISO8601DateFormatter()
                 for rec in records {
                     let ts = fmt.string(from: rec.updatedAt)
-                    let cmd = rec.commandSummary.isEmpty ? rec.summaryTitle : rec.commandSummary
-                    print("\(ts)\t\(rec.status.rawValue)\t\(rec.keyName)\t\(rec.sessionID)\t\(rec.terminalWindow)\t\(cmd)")
+                    let reason = !rec.reasonSummary.isEmpty
+                        ? rec.reasonSummary
+                        : (rec.commandSummary.isEmpty ? rec.summaryTitle : rec.commandSummary)
+                    let linkPart = rec.contextLinkURL.isEmpty ? "" : "\t\(rec.contextLinkURL)"
+                    let blastPart = rec.blastRadiusSummary.isEmpty ? "" : "\t[\(rec.blastRadiusSummary)]"
+                    print("\(ts)\t\(rec.status.rawValue)\t\(rec.keyName)\t\(rec.sessionID)\t\(rec.terminalWindow)\t\(reason)\(blastPart)\(linkPart)")
                 }
             }
             return 0

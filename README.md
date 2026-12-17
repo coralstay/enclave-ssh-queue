@@ -26,9 +26,9 @@ updated_date: '2026-12-17'
 - macOS `Secure Enclave` 기반 SSH 에이전트에서 여러 세션·터미널이 동시에 서명을 요청하면 Touch ID 창이 겹치거나 취소되면서 대기 상태가 교착될 수 있고, 5분(300초)마다 반복 인증해야 하는 불편이 있습니다.
 - `enclave-ssh-queue`는 다음 원칙으로 이 문제를 구조적으로 해결합니다:
   1. **자동 팝업 0건 · 영속 트랜잭션 아웃박스**: 사람 키 요청이 들어오면 Touch ID를 자동으로 띄우지 않고 `outbox.db`(`SQLite3` 선행 쓰기 로그, 권한 `0600`)에 `ENQUEUED` 상태로 원자 적재하며 메뉴바 배지로 알립니다.
-  2. **Touch ID 1회 ON/OFF 토글 → 마우스 클릭 승인**: 메뉴바 팝오버에서 Touch ID 1회로 승인 토글을 `ON`으로 켜 두면 사용자가 직접 `OFF`로 끄거나 macOS 자리 비움 이벤트(화면 잠금·화면 보호기·디스플레이 절전·시스템 잠자기·빠른 사용자 전환)가 발생할 때까지 유지됩니다. 토글이 `ON`이어도 요청은 자동 통과하지 않으며 **마우스 클릭 `[승인]` 시에만** `ENQUEUED → SIGNING` 원자 단일 점유 후 전용 직렬 큐에서 하드웨어 서명을 실행합니다.
-  3. **요청 개요 · 세션 식별자 · 터미널 창 이름 표시**: 피어 소켓의 커널 프로세스 체인(`KERN_PROCARGS2` · `PROC_PIDVNODEPATHINFO` · `PROC_PIDTBSDINFO`)과 시간 제한 `iTerm2` 창·탭 제목 조회를 결합해 어느 저장소·명령·세션·터미널 창에서 온 요청인지 아웃박스 카드에 그대로 보여 줍니다.
-  4. **역할별 키 정책 분리 (`toggle-click` / `biometry-timed` / `auto-sign`)**: 키마다 보안 강도와 승인 방식을 다르게 부여해 사람 인증·사람 최종 서명·자동화(인공지능 에이전트) 커밋 서명의 신뢰 경계를 명확히 나눕니다.
+  2. **Touch ID 1회 ON/OFF 토글 → 마우스 클릭 승인 (토글 `OFF` 시 승인·거절 전면 잠금)**: 메뉴바 팝오버에서 Touch ID 1회로 승인 토글을 `ON`으로 켜 두면 사용자가 직접 `OFF`로 끄거나 macOS 자리 비움 이벤트(화면 잠금·화면 보호기·디스플레이 절전·시스템 잠자기·빠른 사용자 전환)가 발생할 때까지 유지됩니다. 토글이 `OFF`일 때는 `[승인]`·`[거절]`·`[모두 승인]`·`[모두 거절]`을 모두 비활성화하고 토글을 먼저 켜 달라는 안내 배너를 띄우며, 토글이 `ON`일 때도 **마우스 클릭 `[승인]` 시에만** `ENQUEUED → SIGNING` 원자 단일 점유 후 전용 직렬 큐에서 하드웨어 서명을 실행합니다.
+  3. **한 줄 승인 사유 · 클릭 링크 · 함수 단위 1-depth 폭발 반경 추적**: 피어 프로세스 커널 검사(`KERN_PROCARGS2` · `PROC_PIDVNODEPATHINFO` · `PROC_PIDTBSDINFO`), 세션 LLM 최신 요청 문맥(Antigravity · Claude Code 또는 `ENCLAVE_SSH_QUEUE_REASON`/`LINK`), 대상 Git 저장소의 원격 웹 주소·최신 커밋, **`git diff -U0`에서 수정된 함수·파일과 이를 직접 참조하는 1-depth 파일만 정확히 잘라낸 폭발 반경(`BlastRadiusAnalyzer`)**, 시간 제한 `iTerm2` 창·탭 제목을 결합해 아웃박스 카드와 승인 버튼(`승인 (수정 N · 함수 F · 1-depth M)`)에 직접 표시합니다. 또한 `pending-summary.md` · `outbox --pending`으로 세션 LLM도 대기 이유·폭발 반경·링크를 즉시 확인할 수 있습니다.
+  4. **사람·기계(AI) GitHub 키 전 생애주기 모듈 (`identity`)**: `enclave-ssh-queue identity init | apply | verify | status`로 사람 인증·서명 키(`toggle-click` / `biometry-timed`)와 AI 에이전트 서명 키(`auto-sign`)의 생성·`.pub` 내보내기·비파괴 `allowed_signers` / `~/.ssh/config` 갱신·`human-signers` 혼입 차단 검증까지 단일 도구에서 완결합니다.
   5. **이벤트 기반 소켓(`self-pipe`) 및 분할 읽기(`short read`) 방어**: 4바이트 프레임 완전 조립과 `poll([clientFD, wakeReadFD], -1)` 이벤트 기반 대기로 대기 중 중앙 처리 장치 점유율 `0%`, 승인 즉시 `0ms` 응답, 클라이언트 이탈(`EOF`/`POLLHUP`) 즉시 회수를 보장합니다.
 
 ---
@@ -77,7 +77,7 @@ xattr -dr com.apple.quarantine /Applications/EnclaveSSHQueue.app
 
 > 배포 아카이브의 GitHub Actions 빌드 출처 증명(`SLSA v1`)은 아래 명령으로 검증할 수 있습니다:
 > ```bash
-> gh attestation verify EnclaveSSHQueue-0.2.0-macos-arm64.zip --repo coralstay/enclave-ssh-queue
+> gh attestation verify EnclaveSSHQueue-0.3.0-macos-arm64.zip --repo coralstay/enclave-ssh-queue
 > ```
 
 ### 2. 소스 빌드 및 테스트 (macOS 14+, Apple Silicon / T2, Xcode Command Line Tools)
@@ -89,19 +89,20 @@ make install   # ~/.local/bin/enclave-ssh-queue 설치
 make autostart # ~/Applications/EnclaveSSHQueue.app 설치(강화 런타임 서명) + LaunchAgent 등록 및 즉시 기동
 ```
 
-### 3. 역할별 Secure Enclave 키 생성 예시
+### 3. 사람·기계(AI) GitHub 키 세트 일괄 구성 (`identity` 모듈)
 
 ```bash
-# 사람 인증 키: Touch ID 토글 ON + 마우스 클릭 승인
-enclave-ssh-queue keygen --name github-auth --policy toggle-click
+# 1) 선언적 신원 프로파일 생성 (~/.config/enclave-ssh-queue/identities.json)
+enclave-ssh-queue identity init --agents ai-antigravity,ai-claude-code
 
-# 사람 서명 키: 무제한 토글(toggle-click) 또는 하드웨어 5분 강제(biometry-timed) 중 선택
-enclave-ssh-queue keygen --name git-signing --policy toggle-click
+# 2) 누락 키 생성 + .pub 내보내기 + allowed_signers / ~/.ssh/config 비파괴 적용 (미리보기: --dry-run)
+enclave-ssh-queue identity apply --register-github
 
-# 인공지능 에이전트 서명 키: 대기열 무블로킹 자동 서명 + 아웃박스 감사 기록
-enclave-ssh-queue keygen --name ai-antigravity --policy auto-sign
-enclave-ssh-queue keygen --name ai-claude-code --policy auto-sign
+# 3) 키·공개키·allowed_signers·사람/AI 분리 불변식 일괄 검증
+enclave-ssh-queue identity verify
 ```
+
+개별 키를 수동으로 생성하려면 `enclave-ssh-queue keygen --name <이름> --policy toggle-click|auto-sign|biometry-timed`를 사용할 수 있습니다.
 
 ---
 
@@ -111,9 +112,10 @@ enclave-ssh-queue keygen --name ai-claude-code --policy auto-sign
 | :--- | :--- |
 | `enclave-ssh-queue serve [--open-window]` | macOS 메뉴바 아웃박스 화면과 유닉스 도메인 소켓 SSH 에이전트 기동 |
 | `enclave-ssh-queue autostart <install\|uninstall\|status>` | macOS 로그인 시 자동 실행(`LaunchAgent` · `KeepAlive`) 등록·해제·상태 확인 |
+| `enclave-ssh-queue identity <init\|apply\|verify\|status>` | 사람·기계(AI) GitHub 인증·서명 키 세트 선언적 생성·적용·검증 |
 | `enclave-ssh-queue keygen --name <이름> [--policy <정책>]` | Secure Enclave P-256 키 생성 (`toggle-click` \| `auto-sign` \| `biometry-timed`) |
 | `enclave-ssh-queue keys [--json]` | 관리 중인 키 목록·승인 정책·`SHA256:` 지문 조회 |
-| `enclave-ssh-queue outbox [--limit N] [--json]` | 영속 트랜잭션 아웃박스(`outbox.db`) 최근 요청 및 감사 이력 조회 |
+| `enclave-ssh-queue outbox [--pending] [--limit N] [--json]` | 영속 트랜잭션 아웃박스(`outbox.db`) 대기 요청·한줄 사유·링크·감사 이력 조회 |
 | `enclave-ssh-queue export-pub <이름>` | 지정한 키의 OpenSSH `.pub` 한 줄 출력 |
 | `enclave-ssh-queue delete-key <이름\|UUID>` | 로컬 저장소에서 키 삭제 |
 | `enclave-ssh-queue status [--json]` | 소켓 실행 여부 및 노출 중인 공개키 수 점검 |
@@ -133,16 +135,10 @@ enclave-ssh-queue keygen --name ai-claude-code --policy auto-sign
 
 ---
 
-## 독립성 및 외부 워크스페이스 관계 (`dev-toolchain` · `homebrew-tap`)
+## 독립성 및 배포 관계 (`coralstay/homebrew-tap`)
 
-- **완전 독립 산출물 (역방향 종속 `0`)**: `enclave-ssh-queue`는 제3자 Swift 패키지·`Secretive`·`dev-toolchain`에 **어떠한 빌드·런타임 종속성도 갖지 않으며**, macOS 기본 내장 프레임워크 9종(`CryptoKit`, `LocalAuthentication`, `Security`, `SQLite3`, `AppKit`, `SwiftUI`, `Combine`, `Foundation`, `Darwin`)만으로 단독 동작합니다.
-- **외부 연동 방향 (단방향 참조)**:
-  ```text
-  dev-toolchain (workspace/tools.tsv prereq: cask:enclave-ssh-queue · workspace/repos.tsv)
-     └──▶ coralstay/homebrew-tap (Casks/enclave-ssh-queue.rb 배포)
-             └──▶ enclave-ssh-queue (독립 GitHub Release · SLSA v1 출처 증명)
-  ```
-  - [`dev-toolchain`](https://github.com/coralstay/dev-toolchain)은 새 Mac 부트스트랩 선행 도구 목록(`workspace/tools.tsv`)에서 `enclave-ssh-queue` 설치 여부만 읽기 전용으로 점검할 뿐, `enclave-ssh-queue`는 `dev-toolchain` 없이도 [`coralstay/homebrew-tap`](https://github.com/coralstay/homebrew-tap) 또는 소스 빌드로 단독 사용할 수 있습니다.
+- **완전 독립 모듈 (외부·`dev-toolchain`·`Secretive` 결합 `0`)**: `enclave-ssh-queue`는 제3자 Swift 패키지·`Secretive`·`dev-toolchain`에 어떠한 빌드·런타임·선행 도구 종속성도 갖지 않으며, Apple 기본 내장 프레임워크 9종만으로 사람·기계 GitHub 인증·서명 키 전 생애주기(`identity`)와 아웃박스 에이전트(`serve`)를 단독 완결합니다.
+- **배포 채널**: GitHub Release(`v*`, `SLSA v1` 출처 증명 · `SPDX 2.3`) 및 [`coralstay/homebrew-tap`](https://github.com/coralstay/homebrew-tap)(`Casks/enclave-ssh-queue.rb`)으로 독립 배포합니다.
 
 ---
 

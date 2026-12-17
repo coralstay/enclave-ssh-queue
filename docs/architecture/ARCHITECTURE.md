@@ -29,28 +29,31 @@ updated_date: '2026-12-17'
 ```mermaid
 flowchart TB
     subgraph CLI["EnclaveSSHQueueCLI (명령형 셸 · AppKit / SwiftUI)"]
-        MAIN["main.swift<br/>명령줄 진입 · autostart · keygen · outbox"]
+        MAIN["main.swift<br/>명령줄 진입 · autostart · identity · keygen · outbox"]
         APP["MenuBarAgentApp.swift<br/>NSStatusItem · NSPopover · 5종 자리비움 감지"]
-        VM["QueueViewModel.swift<br/>@MainActor 상태 바인딩 · 토글 제어"]
-        VIEW["QueuePopoverView.swift<br/>아웃박스 카드 · 키 관리 · 감사 기록"]
+        VM["QueueViewModel.swift<br/>@MainActor 상태 바인딩 · 토글 OFF 잠금 가드"]
+        VIEW["QueuePopoverView.swift<br/>아웃박스 카드 · 1-depth 폭발 반경 · 키 관리 · 감사 기록"]
     end
 
     subgraph CORE["EnclaveSSHQueueCore (코어 라이브러리 · 하드웨어/UI 추상화)"]
         SRV["SSHAgentSocketServer.swift<br/>AF_UNIX(0600) · getpeereid · self-pipe poll"]
         PROTO["SSHAgentFraming / Protocol / WireFormat<br/>4B 프레임 조립 · OpenSSH ECDSA P-256"]
-        INSP["PeerProcessInspector.swift<br/>KERN_PROCARGS2 · cwd · tty · iTerm2 제목"]
+        INSP["PeerProcessInspector.swift<br/>KERN_PROCARGS2 · 세션 LLM 한 줄 사유 · 링크"]
+        BLAST["BlastRadiusAnalyzer.swift<br/>git diff -U0 수정 함수 추출 · 1-depth 역추적"]
         QUEUE["ApprovalQueueCoordinator (actor)<br/>정책 분기 · 전용 직렬 서명 큐"]
-        OUTBOX["OutboxStore.swift<br/>SQLite3 WAL outbox.db (0600) · BEGIN IMMEDIATE"]
+        OUTBOX["OutboxStore.swift<br/>SQLite3 WAL outbox.db (0600) · pending-summary.md"]
         UNLOCK["UnlockSessionManager (actor)<br/>Touch ID 단일 실행 · generation 재진입 차단"]
         KEY["SecureEnclaveKeyStore.swift<br/>SigningKeyStore · BiometricUnlocker 구현"]
+        IDENT["IdentityManager.swift<br/>사람·기계 GitHub 키 선언형 수명주기"]
     end
 
-    MAIN --> APP & KEY & OUTBOX
+    MAIN --> APP & KEY & OUTBOX & IDENT
     APP --> SRV & QUEUE & VM & OUTBOX
     VM --> QUEUE & KEY
     VIEW --> VM
     SRV --> PROTO & INSP & QUEUE
-    QUEUE --> OUTBOX & UNLOCK & KEY
+    QUEUE --> OUTBOX & UNLOCK & KEY & BLAST
+    IDENT --> KEY
 ```
 
 ---
@@ -64,7 +67,7 @@ flowchart TB
 | **`actor ApprovalQueueCoordinator`** | `ApprovalQueue.swift` | 대기 요청 상태, `OutboxStore` 전이 조율, 정책 분기(`auto-sign` 대 `toggle-click`/`biometry-timed`). 실제 하드웨어 서명은 액터 밖으로 위임. |
 | **전용 직렬 `DispatchQueue` (`hardwareSignQueue`)** | `ApprovalQueue.swift` 내부 | `Secure Enclave` 하드웨어 서명 호출을 직렬 실행해 액터 스레드 풀 고갈과 동시 하드웨어 경합을 차단. |
 | **연결별 백그라운드 `DispatchQueue` (상한 64)** | `SSHAgentSocketServer.swift` | 유닉스 도메인 소켓 `poll([clientFD, wakeReadFD], -1)` 이벤트 대기 및 프레임 송수신. 대기 중 중앙 처리 장치 점유율 `0%`. |
-| **비동기 메타데이터 보강 작업** | `PeerProcessInspector.swift` | 커널 정보(동기·즉시)로 아웃박스 카드를 먼저 띄운 뒤, `iTerm2` 창·탭 제목 조회(`osascript`, 시간 제한 + 서킷 브레이커)를 백그라운드로 비동기 갱신. |
+| **비동기 메타데이터 보강 작업** | `PeerProcessInspector.swift` · `BlastRadiusAnalyzer.swift` | 커널 정보(동기·즉시)로 아웃박스 카드를 먼저 띄운 뒤, `iTerm2` 창·탭 제목 조회(`osascript`, 시간 제한 + 서킷 브레이커)와 `git diff -U0` 수정 함수·1-depth 참조 파일(폭발 반경) 역추적을 백그라운드로 비동기 갱신. |
 
 ---
 
@@ -81,10 +84,10 @@ flowchart TB
 
 ---
 
-## 5. 외부 워크스페이스와의 의존 방향 (`dev-toolchain` · `homebrew-tap`)
+## 5. 외부 저장소와의 의존 경계 (결합 `0`)
 
 | 대상 저장소 | 관계 방향 | 설명 |
 | :--- | :--- | :--- |
-| **`enclave-ssh-queue` → 외부** | **종속 없음 (`0`)** | 제3자 Swift 의존성·`Secretive`·`dev-toolchain` 참조 `0`건. Apple 기본 프레임워크만으로 단독 빌드·실행 가능. |
-| **`coralstay/homebrew-tap` → `enclave-ssh-queue`** | 단방향 배포 참조 | GitHub Release(`v*`) 아카이브와 `SHA-256`을 Cask(`Casks/enclave-ssh-queue.rb`)로 배포. |
-| **`coralstay/dev-toolchain` → `enclave-ssh-queue`** | 단방향 선행 도구 점검 | `workspace/tools.tsv`(`prereq: cask:enclave-ssh-queue`)에서 Homebrew Cask 설치 여부만 점검하고, `workspace/repos.tsv`에서 저장소 배치를 추적. |
+| **`enclave-ssh-queue` → 외부** | **종속 없음 (`0`)** | 제3자 Swift 의존성·`Secretive`·`dev-toolchain` 참조 `0`건. Apple 기본 프레임워크만으로 사람·기계 GitHub 키 관리(`IdentityManager.swift`)와 아웃박스 에이전트를 단독 완결. |
+| **`coralstay/homebrew-tap` → `enclave-ssh-queue`** | 단방향 배포 채널 | GitHub Release(`v*`) 아카이브와 `SHA-256`을 Cask(`Casks/enclave-ssh-queue.rb`)로 배포. |
+| **`coralstay/dev-toolchain`** | **완전 분리 (`0`)** | `dev-toolchain`은 언어 런타임·`@oss`·`~/githubs/bin`만 관리하고 SSH·서명 키 선행 의존을 두지 않음. |

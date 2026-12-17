@@ -114,6 +114,7 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
     public let payloadSummary: SSHSignPayloadSummary
     public let peer: PeerProcessInfo
     public let terminalWindow: String
+    public let blastRadius: BlastRadiusReport
     public let createdAt: Date
 
     public var requiresBiometry: Bool {
@@ -124,6 +125,9 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
     public var sessionID: String { peer.sessionContext.sessionID }
     public var workingDirectory: String { peer.sessionContext.workingDirectory }
     public var commandSummary: String { peer.sessionContext.commandSummary }
+    public var reasonSummary: String { peer.sessionContext.reasonSummary }
+    public var contextLinkURL: String { peer.sessionContext.contextLinkURL }
+    public var sessionLinkURL: String { peer.sessionContext.sessionLinkURL }
 
     public var overviewLine: String {
         var parts: [String] = []
@@ -148,6 +152,7 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
         payloadSummary: SSHSignPayloadSummary,
         peer: PeerProcessInfo,
         terminalWindow: String? = nil,
+        blastRadius: BlastRadiusReport = BlastRadiusReport(),
         createdAt: Date
     ) {
         self.id = id
@@ -158,6 +163,7 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
         self.payloadSummary = payloadSummary
         self.peer = peer
         self.terminalWindow = terminalWindow ?? peer.sessionContext.terminalWindow
+        self.blastRadius = blastRadius
         self.createdAt = createdAt
     }
 
@@ -171,6 +177,22 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
             payloadSummary: payloadSummary,
             peer: peer,
             terminalWindow: updatedTitle,
+            blastRadius: blastRadius,
+            createdAt: createdAt
+        )
+    }
+
+    public func withBlastRadius(_ updatedReport: BlastRadiusReport) -> PendingSignRequest {
+        PendingSignRequest(
+            id: id,
+            keyId: keyId,
+            keyName: keyName,
+            keyFingerprint: keyFingerprint,
+            approvalPolicy: approvalPolicy,
+            payloadSummary: payloadSummary,
+            peer: peer,
+            terminalWindow: terminalWindow,
+            blastRadius: updatedReport,
             createdAt: createdAt
         )
     }
@@ -225,6 +247,10 @@ public struct AuditLogEntry: Identifiable, Equatable, Sendable {
     public let sessionID: String
     public let terminalWindow: String
     public let peerLabel: String
+    public let reasonSummary: String
+    public let contextLinkURL: String
+    public let sessionLinkURL: String
+    public let blastRadiusSummary: String
 
     public init(
         id: UUID = UUID(),
@@ -236,7 +262,11 @@ public struct AuditLogEntry: Identifiable, Equatable, Sendable {
         callerKind: String = "",
         sessionID: String = "",
         terminalWindow: String = "",
-        peerLabel: String
+        peerLabel: String,
+        reasonSummary: String = "",
+        contextLinkURL: String = "",
+        sessionLinkURL: String = "",
+        blastRadiusSummary: String = ""
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -248,6 +278,10 @@ public struct AuditLogEntry: Identifiable, Equatable, Sendable {
         self.sessionID = sessionID
         self.terminalWindow = terminalWindow
         self.peerLabel = peerLabel
+        self.reasonSummary = reasonSummary
+        self.contextLinkURL = contextLinkURL
+        self.sessionLinkURL = sessionLinkURL
+        self.blastRadiusSummary = blastRadiusSummary
     }
 
     public static func from(record: OutboxRecord) -> AuditLogEntry {
@@ -271,7 +305,11 @@ public struct AuditLogEntry: Identifiable, Equatable, Sendable {
             callerKind: record.callerKind,
             sessionID: record.sessionID,
             terminalWindow: record.terminalWindow,
-            peerLabel: record.peerLabel
+            peerLabel: record.peerLabel,
+            reasonSummary: record.reasonSummary,
+            contextLinkURL: record.contextLinkURL,
+            sessionLinkURL: record.sessionLinkURL,
+            blastRadiusSummary: record.blastRadiusSummary
         )
     }
 }
@@ -493,6 +531,23 @@ public actor ApprovalQueueCoordinator {
                         }
                     }
                 }
+
+                // Best-effort async blast-radius computation (modified files + all referencing files in repo).
+                let cwdForBlast = pendingRequest.workingDirectory
+                let cmdForBlast = pendingRequest.commandSummary
+                let isCommitSign = pendingRequest.payloadSummary.badgeTitle.contains("SSHSIG")
+                if !cwdForBlast.isEmpty {
+                    Task.detached(priority: .utility) {
+                        let report = BlastRadiusAnalyzer.analyze(
+                            workingDirectory: cwdForBlast,
+                            commandSummary: cmdForBlast,
+                            isCommitSigning: isCommitSign
+                        )
+                        if !report.isEmpty {
+                            await self.enrichBlastRadius(requestID: requestID, report: report)
+                        }
+                    }
+                }
             }
         } onCancel: {
             Task { await self.cancelDisconnectedRequest(id: requestID) }
@@ -629,7 +684,50 @@ public actor ApprovalQueueCoordinator {
                 callerKind: old.callerKind,
                 sessionID: old.sessionID,
                 terminalWindow: terminalWindow,
-                peerLabel: old.peerLabel
+                peerLabel: old.peerLabel,
+                reasonSummary: old.reasonSummary,
+                contextLinkURL: old.contextLinkURL,
+                sessionLinkURL: old.sessionLinkURL,
+                blastRadiusSummary: old.blastRadiusSummary
+            )
+            await notifyObservers()
+        }
+    }
+
+    private func enrichBlastRadius(requestID: UUID, report: BlastRadiusReport) async {
+        let now = clock()
+        let summary = report.summaryLine
+        let jsonString: String
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        if let encoded = try? encoder.encode(report) {
+            jsonString = String(decoding: encoded, as: UTF8.self)
+        } else {
+            jsonString = ""
+        }
+        try? outboxStore?.updateBlastRadius(id: requestID, summary: summary, json: jsonString, at: now)
+        if let idx = queue.firstIndex(where: { $0.request.id == requestID }) {
+            queue[idx].request = queue[idx].request.withBlastRadius(report)
+            await notifyObservers()
+            return
+        }
+        if let hIdx = history.firstIndex(where: { $0.id == requestID }) {
+            let old = history[hIdx]
+            history[hIdx] = AuditLogEntry(
+                id: old.id,
+                timestamp: old.timestamp,
+                outcome: old.outcome,
+                keyName: old.keyName,
+                payloadBadge: old.payloadBadge,
+                overviewText: old.overviewText,
+                callerKind: old.callerKind,
+                sessionID: old.sessionID,
+                terminalWindow: old.terminalWindow,
+                peerLabel: old.peerLabel,
+                reasonSummary: old.reasonSummary,
+                contextLinkURL: old.contextLinkURL,
+                sessionLinkURL: old.sessionLinkURL,
+                blastRadiusSummary: summary
             )
             await notifyObservers()
         }
@@ -687,10 +785,23 @@ public actor ApprovalQueueCoordinator {
             callerKind: req.callerKind,
             peerPID: req.peer.pid,
             peerLabel: req.peer.displayLabel,
+            reasonSummary: req.reasonSummary,
+            contextLinkURL: req.contextLinkURL,
+            sessionLinkURL: req.sessionLinkURL,
+            blastRadiusSummary: req.blastRadius.summaryLine,
+            blastRadiusJSON: Self.encodeBlastRadiusJSON(req.blastRadius),
             createdAt: req.createdAt,
             updatedAt: now,
             failureReason: failureReason
         )
+    }
+
+    private static func encodeBlastRadiusJSON(_ report: BlastRadiusReport) -> String {
+        guard !report.isEmpty else { return "" }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(report) else { return "" }
+        return String(decoding: data, as: UTF8.self)
     }
 
     private func recordHistory(from req: PendingSignRequest, outcome: DecisionOutcome, at now: Date) {
@@ -704,7 +815,11 @@ public actor ApprovalQueueCoordinator {
             callerKind: req.callerKind,
             sessionID: req.sessionID,
             terminalWindow: req.terminalWindow,
-            peerLabel: req.peer.displayLabel
+            peerLabel: req.peer.displayLabel,
+            reasonSummary: req.reasonSummary,
+            contextLinkURL: req.contextLinkURL,
+            sessionLinkURL: req.sessionLinkURL,
+            blastRadiusSummary: req.blastRadius.summaryLine
         )
         history.insert(item, at: 0)
         if history.count > maxHistoryEntries {
@@ -714,6 +829,11 @@ public actor ApprovalQueueCoordinator {
 
     private func notifyObservers() async {
         let snap = await snapshot()
+        if let outboxStore {
+            let now = clock()
+            let pendingRecords = snap.pending.map { makeOutboxRecord(from: $0, status: .enqueued, at: now) }
+            outboxStore.writePendingSummarySnapshot(pendingRecords)
+        }
         for handler in observers.values {
             handler(snap)
         }

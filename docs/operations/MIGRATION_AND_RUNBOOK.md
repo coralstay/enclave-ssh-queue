@@ -22,8 +22,23 @@ updated_date: '2026-12-17'
 
 ---
 
-## 2. 4종 키 역할별 생성 및 설정 예시
+## 2. 4종 키 역할별 생성 및 설정
 
+### 가장 빠른 방법: `enclave-ssh-queue identity` 선언적 모듈 (v0.3.0+)
+```bash
+# 1) 프로파일 생성 (~/.config/enclave-ssh-queue/identities.json)
+enclave-ssh-queue identity init --agents ai-antigravity,ai-claude-code
+
+# 2) 미리보기 후 적용 (키 생성 · .pub 내보내기 · allowed_signers/ssh_config 비파괴 갱신 · GitHub 등록)
+enclave-ssh-queue identity apply --dry-run
+enclave-ssh-queue identity apply --register-github
+
+# 3) 데몬 재로드 및 분리 불변식 검증
+/Applications/EnclaveSSHQueue.app/Contents/MacOS/enclave-ssh-queue autostart install
+enclave-ssh-queue identity verify
+```
+
+### 수동 단계별 절차 (세부 제어 시)
 ### ① 4종 `Secure Enclave` 키 생성 및 공개키 내보내기
 ```bash
 # 사람 키 2종 (Touch ID 1회 토글 ON + 마우스 클릭 승인; 고위험 서명 키는 biometry-timed 선택 가능)

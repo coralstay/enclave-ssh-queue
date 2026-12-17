@@ -10,7 +10,7 @@ updated_date: '2026-12-17'
 <!--
 [왜] 다중 터미널 동시 서명 요청에서 중복 서명·고아 요청·폴링 CPU 낭비·액터 재진입 레이스를 원천 차단하는 데이터 모델과 동시성 불변식을 명문화한다.
 [동작] outbox.db 테이블·상태 전이 머신·BEGIN IMMEDIATE CAS·self-pipe 소켓 수명주기·generation 방어·iTerm2 서킷 브레이커를 기술한다.
-[확인] ApprovalQueueAndSessionTests.swift 및 EndToEndOpenSSHAgentTests.swift의 12개 단위·종단간 테스트로 불변식을 실측 검증한다.
+[확인] ApprovalQueueAndSessionTests.swift, EndToEndOpenSSHAgentTests.swift, IdentityAndReasonContextTests.swift의 16개 단위·종단간 테스트로 불변식을 실측 검증한다.
 [한계] 단일 호스트 단일 데몬 프로세스(SQLite3 WAL, busy_timeout=5000ms)를 전제로 하며 다중 데몬 동시 쓰기는 지원하지 않는다.
 -->
 
@@ -20,21 +20,21 @@ updated_date: '2026-12-17'
 
 ### 저장 위치 및 권한
 - 경로: `~/Library/Application Support/enclave-ssh-queue/outbox.db` (파일 권한 `0600`, 디렉터리 `0700`)
-- 저널 모드: `PRAGMA journal_mode = WAL;` (`SQLite3` Write-Ahead Logging, 선행 쓰기 로그), `PRAGMA synchronous = NORMAL;`, `PRAGMA busy_timeout = 5000;`
-- 명령줄 조회: `enclave-ssh-queue outbox [--limit N] [--json]`
+- 저널 모드: `PRAGMA journal_mode = WAL;` (`SQLite3` Write-Ahead Logging, 선행 쓰기 로그), `PRAGMA synchronous = FULL;`, `PRAGMA busy_timeout = 5000;`
+- 명령줄 조회: `enclave-ssh-queue outbox [--pending] [--limit N] [--json]`
+- 대기 스냅샷 파일: 대기 요청 변동마다 `pending-summary.md` · `pending-summary.json`(권한 `0600`)을 원자 교체해 세션 LLM이나 훅에서도 한 줄 사유와 링크를 즉시 읽을 수 있습니다.
 
-### 스키마 (`sign_outbox`)
+### 스키마 (`outbox_requests`, v0.2 → v0.3 무손실 자동 마이그레이션)
 | 컬럼 | 타입 | 설명 |
 | :--- | :--- | :--- |
 | `id` | `TEXT PRIMARY KEY` | 요청 고유 `UUID` |
-| `created_at` | `TEXT NOT NULL` | ISO-8601 적재 시각 |
-| `updated_at` | `TEXT NOT NULL` | 마지막 상태 전이 시각 |
 | `status` | `TEXT NOT NULL` | 상태 머신 값 (`ENQUEUED`, `SIGNING`, `APPROVED`, `AUTO_APPROVED`, `REJECTED`, `DISCONNECTED`, `FAILED`, `ABORTED_ON_RESTART`) |
-| `key_id` · `key_name` · `key_policy` | `TEXT NOT NULL` | 요청 대상 키 식별자·이름·정책(`toggle-click` / `auto-sign` / `biometry-timed`) |
-| `payload_kind` · `summary` · `overview` | `TEXT NOT NULL` | 서명 유형(`SSHSIG` / `SSH 사용자 인증`), 저장소·명령 요약 개요 |
-| `session_id` · `terminal_window` | `TEXT NOT NULL` | 세션 식별자(`agy:<8자>`, `cc:<8자>`, `iterm:...`, `tty:...`) 및 `iTerm2` 창·탭 제목 |
-| `caller_pid` · `caller_kind` · `caller_path` · `caller_cwd` | `INTEGER` / `TEXT` | 소켓 피어 프로세스 메타데이터 |
-| `error_message` | `TEXT` | 실패·거절·재시작 중단 사유 |
+| `key_id` · `key_name` · `key_fingerprint` · `key_policy` | `TEXT NOT NULL` | 요청 대상 키 식별자·이름·지문·정책(`toggle-click` / `auto-sign` / `biometry-timed`) |
+| `summary_title` · `summary_detail` · `command_summary` · `working_directory` | `TEXT NOT NULL` | 서명 유형(`SSHSIG` / `SSH 사용자 인증`), 명령·작업 폴더 |
+| `session_id` · `terminal_window` · `caller_kind` · `peer_pid` · `peer_label` | `TEXT` / `INTEGER` | 세션 식별자(`agy:<8자>`, `claude:<8자>`, `iterm:...`, `tty:...`), `iTerm2` 창·탭 제목, 피어 프로세스 |
+| `reason_summary` · `context_link_url` · `session_link_url` | `TEXT NOT NULL DEFAULT ''` | **v0.3 추가**: 한 줄 승인 사유 요약(환경 변수·세션 LLM 최신 요청·Git 커밋), 클릭 가능한 저장소/사용자 링크 및 세션 로그 `file://` 링크 |
+| `blast_radius_summary` · `blast_radius_json` | `TEXT NOT NULL DEFAULT ''` | **v0.3 추가**: `git diff -U0` 기반 수정 파일·수정 함수 및 1-depth 참조 파일 역추적 요약과 구조화 JSON(`BlastRadiusReport`), 승인 버튼 배지·펼치기 목록에 연동 |
+| `created_at` · `updated_at` · `failure_reason` | `REAL` / `TEXT` | 적재·갱신 시각(Unix epoch) 및 실패·회수 사유 |
 
 ### 원자적 상태 전이 머신 (`BEGIN IMMEDIATE` 비교 후 교체)
 
@@ -55,7 +55,7 @@ stateDiagram-v2
 ```
 
 - **단일 점유 불변식 (`claimForSigning`)**:
-  `UPDATE sign_outbox SET status = 'SIGNING', updated_at = ? WHERE id = ? AND status = 'ENQUEUED'`를 `BEGIN IMMEDIATE` 트랜잭션 안에서 실행하고 `sqlite3_changes() == 1`인 경우에만 서명을 진행합니다. 따라서 사용자가 `[승인]`을 더블클릭하거나 `일괄 승인`과 개별 승인이 겹쳐도 **정확히 1회만 서명**됩니다.
+  `UPDATE outbox_requests SET status = 'SIGNING', updated_at = ? WHERE id = ? AND status = 'ENQUEUED'`를 `BEGIN IMMEDIATE` 트랜잭션 안에서 실행하고 `sqlite3_changes() == 1`인 경우에만 서명을 진행합니다. 따라서 사용자가 `[승인]`을 더블클릭하거나 `일괄 승인`과 개별 승인이 겹쳐도 **정확히 1회만 서명**됩니다.
 - **재기동 고아 복구 (`recoverOrphansOnStartup`)**:
   데몬 시작 시 `status IN ('ENQUEUED', 'SIGNING')`로 남아 있던 이전 실행의 미완료 행을 일괄 `ABORTED_ON_RESTART`로 정리해 유령 대기 항목이 영구 잔류하지 않게 합니다.
 - **이탈 멱등 회수 (`cancelDisconnectedRequest`)**:
