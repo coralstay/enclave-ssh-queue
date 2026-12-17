@@ -1,14 +1,14 @@
 // ---
 // title: main
-// description: enclave-ssh-queue 명령줄 인터페이스 진입점 (serve · keygen · keys · export-pub · delete-key · status · ssh-config)
+// description: enclave-ssh-queue 명령줄 인터페이스 진입점 (serve · autostart · keygen · keys · outbox · export-pub · delete-key · status · ssh-config)
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-14'
+// updated_date: '2026-12-17'
 // ---
-// [왜] GUI 메뉴바 데몬 실행(serve)과 Secure Enclave 키 생성·조회·상태 점검·SSH 설정 생성을
-//   표준 POSIX/GNU CLI 계약(--help, --version, 종료 코드, --json)에 맞춰 단일 바이너리로 제공해야 한다.
+// [왜] GUI 메뉴바 데몬 실행(serve), Secure Enclave 키 정책별 생성(toggle-click/auto-sign), 영속 아웃박스 조회(outbox),
+//   상태 점검과 설정 출력을 표준 POSIX/GNU CLI 계약(--help, --version, --json)으로 단일 바이너리에서 제공해야 한다.
 // [동작] 명령줄 인자를 파싱해 각 서브커맨드를 실행하고, serve 호출 시 MenuBarAgentRunner로 앱을 기동한다.
 // [확인] cli-audit --strict 검사, --help/--version 및 각 서브커맨드 실행으로 검증한다.
 // [한계] keygen은 Apple Secure Enclave 하드웨어가 활성화된 호스트 macOS 환경에서만 성공한다.
@@ -18,7 +18,7 @@ import Darwin
 import EnclaveSSHQueueCore
 import Foundation
 
-private let appVersion = "0.1.0"
+private let appVersion = "0.2.0"
 
 private struct CLIParseError: Error {
     let message: String
@@ -33,30 +33,31 @@ private struct CLIArgs {
 
 private func printHelp() {
     let text = """
-    enclave-ssh-queue \(appVersion) — Apple Secure Enclave SSH 에이전트 (Touch ID 1회 잠금 해제 · 마우스 클릭 승인 대기열)
+    enclave-ssh-queue \(appVersion) — Apple Secure Enclave SSH 에이전트 (Touch ID 1회 토글 · 트랜잭션 아웃박스 · 클릭 승인)
 
     사용법:
       enclave-ssh-queue <서브커맨드> [옵션]
 
     서브커맨드:
-      serve        메뉴바 대기열 UI와 유닉스 도메인 소켓 SSH 에이전트를 실행합니다.
+      serve        메뉴바 아웃박스 UI와 유닉스 도메인 소켓 SSH 에이전트를 실행합니다.
       autostart    macOS 로그인 시 자동 실행(LaunchAgent)을 설치·해제·조회합니다.
       keygen       Apple Secure Enclave P-256 키를 생성하고 OpenSSH 공개키를 출력합니다.
-      keys         관리 중인 Secure Enclave 키 목록을 출력합니다.
+      keys         관리 중인 Secure Enclave 키 목록과 승인 정책을 출력합니다.
+      outbox       영속 트랜잭션 아웃박스(outbox.db) 최근 서명 요청·감사 이력을 조회합니다.
       export-pub   지정한 키의 OpenSSH 공개키(.pub) 한 줄을 출력합니다.
       delete-key   지정한 키를 로컬 저장소에서 삭제합니다.
       status       에이전트 소켓 동작 여부와 노출 중인 공개키 개수를 점검합니다.
       ssh-config   ~/.ssh/config에 추가할 Host github.com 설정 조각을 출력합니다.
 
     공통 옵션:
-      --data-dir <경로>    키·소켓 기본 디렉터리 지정 (기본: ~/Library/Application Support/enclave-ssh-queue)
+      --data-dir <경로>    키·소켓·아웃박스 기본 디렉터리 (기본: ~/Library/Application Support/enclave-ssh-queue)
       --socket <경로>      SSH 에이전트 소켓 경로 지정 (기본: <data-dir>/agent.sock)
-      --json               기계 판독용 JSON 출력 (keys, status)
+      --json               기계 판독용 JSON 출력 (keys, outbox, status)
       -h, --help           도움말 출력
       -V, --version        버전 출력
 
     serve 옵션:
-      --open-window        시작 직후 메뉴바 대기열 팝오버를 자동으로 엽니다.
+      --open-window        시작 직후 메뉴바 아웃박스 팝오버를 자동으로 엽니다.
 
     autostart 사용법:
       enclave-ssh-queue autostart install    로그인 시 자동 실행(KeepAlive) 등록 및 즉시 기동
@@ -64,8 +65,12 @@ private func printHelp() {
       enclave-ssh-queue autostart status     LaunchAgent 등록 및 실행 상태 확인
 
     keygen 옵션:
-      --name <이름>        키 이름 (필수, 예: github-auth)
-      --no-biometry        Touch ID 없이 클릭 승인 전용 Secure Enclave 키로 생성
+      --name <이름>        키 이름 (필수, 예: github-auth, git-signing, ai-antigravity)
+      --policy <정책>      승인 정책: toggle-click (기본, 사람 키) | auto-sign (AI 키) | biometry-timed (5분 하드웨어 제한)
+      --no-biometry        --policy auto-sign 별칭
+
+    outbox 옵션:
+      --limit <개수>       조회할 최근 레코드 개수 (기본: 20)
     """
     print(text)
 }
@@ -73,7 +78,6 @@ private func printHelp() {
 private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
     let filteredArgs = rawArgs.filter { !$0.hasPrefix("-psn_") }
     if filteredArgs.isEmpty {
-        // When launched by Finder/Spotlight/Login Items from a .app bundle with no arguments, start menu bar mode.
         if Bundle.main.bundleURL.pathExtension == "app" {
             return .success(CLIArgs(command: "serve", positional: [], options: [:], flags: []))
         }
@@ -90,7 +94,7 @@ private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
         return .failure(CLIParseError(message: "알 수 없는 옵션입니다: \(first) (--help 참조)"))
     }
 
-    let valueOptions: Set<String> = ["--data-dir", "--socket", "--name"]
+    let valueOptions: Set<String> = ["--data-dir", "--socket", "--name", "--policy", "--limit"]
     let boolFlags: Set<String> = ["--json", "--no-biometry", "--open-window", "-h", "--help"]
 
     var positional: [String] = []
@@ -340,11 +344,22 @@ private func runCLI() -> Int32 {
                 fputs("오류: keygen에는 --name <키이름> 옵션이 필요합니다.\n", stderr)
                 return 2
             }
+            let policy: KeyApprovalPolicy
+            if let policyStr = args.options["--policy"] {
+                guard let parsed = KeyApprovalPolicy(rawValue: policyStr) else {
+                    fputs("오류: 지원하지 않는 --policy 값입니다: \(policyStr) (toggle-click | auto-sign | biometry-timed)\n", stderr)
+                    return 2
+                }
+                policy = parsed
+            } else if args.flags.contains("--no-biometry") {
+                policy = .autoSign
+            } else {
+                policy = .toggleClick
+            }
             let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
-            let requiresBiometry = !args.flags.contains("--no-biometry")
-            let created = try store.createKey(name: name, requiresBiometry: requiresBiometry)
+            let created = try store.createKey(name: name, approvalPolicy: policy)
             print(created.publicKeyOpenSSH)
-            fputs("생성 완료: \(created.name) (\(created.fingerprint)) · Touch ID: \(requiresBiometry ? "필수" : "클릭 전용")\n", stderr)
+            fputs("생성 완료: \(created.name) (\(created.fingerprint)) · 정책: \(policy.rawValue) (\(policy.displayBadge))\n", stderr)
             return 0
 
         case "keys":
@@ -355,7 +370,7 @@ private func runCLI() -> Int32 {
                     let id: String
                     let name: String
                     let fingerprint: String
-                    let requires_biometry: Bool
+                    let approval_policy: String
                     let public_key_openssh: String
                 }
                 let dto = items.map {
@@ -363,7 +378,7 @@ private func runCLI() -> Int32 {
                         id: $0.id.uuidString,
                         name: $0.name,
                         fingerprint: $0.fingerprint,
-                        requires_biometry: $0.requiresBiometry,
+                        approval_policy: $0.approvalPolicy.rawValue,
                         public_key_openssh: $0.publicKeyOpenSSH
                     )
                 }
@@ -375,8 +390,30 @@ private func runCLI() -> Int32 {
                 print("등록된 키가 없습니다. 'enclave-ssh-queue keygen --name github-auth'로 생성하세요.")
             } else {
                 for key in items {
-                    let mode = key.requiresBiometry ? "touch-id" : "click-only"
-                    print("\(key.name)\t\(mode)\t\(key.fingerprint)")
+                    print("\(key.name)\t\(key.approvalPolicy.rawValue)\t\(key.fingerprint)")
+                }
+            }
+            return 0
+
+        case "outbox":
+            let limit = args.options["--limit"].flatMap(Int.init) ?? 20
+            let dbURL = OutboxStore.defaultDatabaseURL(baseDirectory: dataDir)
+            let outbox = try OutboxStore(databasePath: dbURL.path)
+            let records = try outbox.fetchRecentAll(limit: limit)
+            if args.flags.contains("--json") {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                encoder.dateEncodingStrategy = .iso8601
+                let data = try encoder.encode(records)
+                print(String(decoding: data, as: UTF8.self))
+            } else if records.isEmpty {
+                print("아웃박스 기록이 비어 있습니다 (\(dbURL.path)).")
+            } else {
+                let fmt = ISO8601DateFormatter()
+                for rec in records {
+                    let ts = fmt.string(from: rec.updatedAt)
+                    let cmd = rec.commandSummary.isEmpty ? rec.summaryTitle : rec.commandSummary
+                    print("\(ts)\t\(rec.status.rawValue)\t\(rec.keyName)\t\(rec.sessionID)\t\(rec.terminalWindow)\t\(cmd)")
                 }
             }
             return 0
@@ -434,8 +471,9 @@ private func runCLI() -> Int32 {
         case "ssh-config":
             let keyName = args.options["--name"] ?? "github-auth"
             print("""
-            # enclave-ssh-queue (Secure Enclave + 클릭 승인 대기열)
+            # enclave-ssh-queue (Secure Enclave + Touch ID 토글 + 클릭 승인 아웃박스)
             Host github.com
+              HostName github.com
               User git
               IdentityAgent "\(socketURL.path)"
               IdentityFile ~/.ssh/enclave_ssh_queue_\(keyName).pub

@@ -1,35 +1,49 @@
 ---
 title: enclave-ssh-queue
-description: Apple Secure Enclave 기반 macOS 메뉴바 SSH 에이전트 (Touch ID 1회 잠금 해제 · 마우스 클릭 승인 대기열)
+description: Apple Secure Enclave 기반 macOS 메뉴바 SSH 에이전트 (Touch ID 1회 ON/OFF 토글 · SQLite WAL 트랜잭션 아웃박스 · 마우스 클릭 승인 · 역할별 키 정책 분리)
 authors: [coralstay]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-14'
-updated_date: '2026-12-14'
+updated_date: '2026-12-17'
 ---
 <!--
-[왜] 기존 macOS Secure Enclave SSH 에이전트의 자동 Touch ID 팝업·다중 요청 교착(#892)·short read 절단을 제거하고,
-  대기열 적재 후 Touch ID 1회 잠금 해제 + 마우스 클릭 승인 워크플로를 제공한다.
-[동작] enclave-ssh-queue 설치·키 생성·메뉴바 앱 실행·아키텍처·CLI 명령·보안 한계를 안내한다.
-[확인] make test(실제 ssh-add·ssh-keygen -Y sign/verify 종단간 테스트)와 source-header lint --strict로 검증한다.
+[왜] 기존 macOS Secure Enclave SSH 에이전트의 자동 Touch ID 팝업·다중 요청 교착·short read 절단과 5분 반복 인증 불편을 제거하고,
+  Touch ID 1회 ON/OFF 토글 + SQLite3 Write-Ahead Logging(선행 쓰기 로그) 트랜잭션 아웃박스 클릭 승인 + 키 역할별 정책 분리 워크플로를 제공한다.
+[동작] enclave-ssh-queue 설치·키 역할별 권장 분리 구성·정책별 키 생성(toggle-click / biometry-timed / auto-sign)·메뉴바 앱 실행·아키텍처·명령줄 인터페이스·보안 경계를 안내한다.
+[확인] make test(단위 테스트 + SQLite3 아웃박스 + 실제 ssh-add/ssh-keygen -Y sign/verify 종단간 테스트), make lint, GitHub Actions macOS 러너로 검증한다.
 [한계] macOS 14 이상 Apple Silicon(또는 T2) 환경의 NIST P-256 키만 지원한다.
 -->
 
 # enclave-ssh-queue
 
-**Apple Secure Enclave (애플 보안 엔클레이브)** 하드웨어 키를 직접 제어하면서, SSH 서명 요청이 들어올 때 Touch ID 팝업을 제멋대로 띄우지 않고 **대기열(Queue)에 쌓아둔 뒤 Touch ID 1회 잠금 해제 → 마우스 클릭으로 개별·일괄 승인**하는 macOS 메뉴바 SSH 에이전트입니다.
+**Apple Secure Enclave (애플 보안 엔클레이브)** 하드웨어 키를 직접 제어하면서, SSH 서명 요청이 들어올 때 Touch ID 팝업을 제멋대로 띄우지 않고 **영속 트랜잭션 아웃박스(`SQLite3` Write-Ahead Logging, 선행 쓰기 로그)에 적재한 뒤 Touch ID 1회 ON/OFF 토글 → 마우스 클릭으로 개별·일괄 승인**하는 macOS 메뉴바 SSH 에이전트입니다.
 
 ---
 
 ## 왜 만들었는가
 
-- 기존 macOS Secure Enclave SSH 에이전트(Secretive 등)는 서명 요청이 들어오는 즉시 시스템 전역에 Touch ID 창을 띄우며, 2건 이상이 겹치거나 비대화형 프로세스가 중간에 취소되면 **다중 요청 대기열 교착**이 발생합니다.
-- 또한 4바이트 길이 헤더와 본문이 분할 전송(`short read`)될 때 연결이 끊기는 문제가 보고된 바 있습니다.
+- macOS `Secure Enclave` 기반 SSH 에이전트에서 여러 세션·터미널이 동시에 서명을 요청하면 Touch ID 창이 겹치거나 취소되면서 대기 상태가 교착될 수 있고, 5분(300초)마다 반복 인증해야 하는 불편이 있습니다.
 - `enclave-ssh-queue`는 다음 원칙으로 이 문제를 구조적으로 해결합니다:
-  1. **자동 팝업 0건**: 서명 요청(`SSH_AGENTC_SIGN_REQUEST`)이 들어오면 Touch ID를 자동으로 띄우지 않고 메뉴바 배지 숫자와 함께 대기열에 적재합니다.
-  2. **Touch ID 1회 잠금 해제 → 마우스 클릭 승인**: 사용자가 원할 때 메뉴바 팝오버에서 `1분 / 3분 / 5분` 세션을 골라 Touch ID로 1회 잠금 해제(`LAContext` + `evaluateAccessControl` + `touchIDAuthenticationAllowableReuseDuration`)한 뒤, 목록의 호출 프로세스·요청 종류를 확인하고 마우스 클릭으로 개별 또는 일괄 승인합니다.
-  3. **즉시 잠금 및 이탈 자동 회수**: `즉시 잠금`(또는 창 닫기 시 자동 잠금, 타이머 만료)을 누르면 `LAContext.invalidate()`가 즉시 호출됩니다. 클라이언트가 `Ctrl+C`나 타임아웃으로 끊어지면 `poll()` + `MSG_PEEK` 감시가 즉시 해당 항목을 대기열에서 제거합니다.
-  4. **유료 Apple Developer 인증서 불필요**: `CryptoKit.SecureEnclave.P256.Signing.PrivateKey`의 하드웨어 암호화 핸들(`dataRepresentation`)을 `0600` 원자 파일로 보관하므로 순수 `swift build`만으로 즉시 빌드·실행할 수 있습니다.
+  1. **자동 팝업 0건 · 영속 트랜잭션 아웃박스**: 사람 키 요청이 들어오면 Touch ID를 자동으로 띄우지 않고 `outbox.db`(`SQLite3` 선행 쓰기 로그, 권한 `0600`)에 `ENQUEUED` 상태로 원자 적재하며 메뉴바 배지로 알립니다.
+  2. **Touch ID 1회 ON/OFF 토글 → 마우스 클릭 승인**: 메뉴바 팝오버에서 Touch ID 1회로 승인 토글을 `ON`으로 켜 두면 사용자가 직접 `OFF`로 끄거나 macOS 자리 비움 이벤트(화면 잠금·화면 보호기·디스플레이 절전·시스템 잠자기·빠른 사용자 전환)가 발생할 때까지 유지됩니다. 토글이 `ON`이어도 요청은 자동 통과하지 않으며 **마우스 클릭 `[승인]` 시에만** `ENQUEUED → SIGNING` 원자 단일 점유 후 전용 직렬 큐에서 하드웨어 서명을 실행합니다.
+  3. **요청 개요 · 세션 식별자 · 터미널 창 이름 표시**: 피어 소켓의 커널 프로세스 체인(`KERN_PROCARGS2` · `PROC_PIDVNODEPATHINFO` · `PROC_PIDTBSDINFO`)과 시간 제한 `iTerm2` 창·탭 제목 조회를 결합해 어느 저장소·명령·세션·터미널 창에서 온 요청인지 아웃박스 카드에 그대로 보여 줍니다.
+  4. **역할별 키 정책 분리 (`toggle-click` / `biometry-timed` / `auto-sign`)**: 키마다 보안 강도와 승인 방식을 다르게 부여해 사람 인증·사람 최종 서명·자동화(인공지능 에이전트) 커밋 서명의 신뢰 경계를 명확히 나눕니다.
+  5. **이벤트 기반 소켓(`self-pipe`) 및 분할 읽기(`short read`) 방어**: 4바이트 프레임 완전 조립과 `poll([clientFD, wakeReadFD], -1)` 이벤트 기반 대기로 대기 중 중앙 처리 장치 점유율 `0%`, 승인 즉시 `0ms` 응답, 클라이언트 이탈(`EOF`/`POLLHUP`) 즉시 회수를 보장합니다.
+
+---
+
+## 키 역할별 분리 설계 (권장 구성 예시)
+
+한 개의 키로 모든 작업(원격 푸시, 사람 서명, 인공지능 에이전트 자동 커밋)을 겸용하면 승인 피로가 쌓이거나 자동화 도구가 사람 권한을 대리 행사할 위험이 생깁니다. `enclave-ssh-queue`는 **역할별로 키를 나누어 각각 다른 승인 정책을 부여**하는 구성을 권장합니다.
+
+| 키 역할 (예시 이름) | 용도 | 권장 정책 | 동작 및 보안 의도 |
+| :--- | :--- | :--- | :--- |
+| **원격 저장소 인증 키** (`github-auth`) | `git push` · `git pull` · `ssh` 원격 접속 인증 | `toggle-click` | 호출 빈도가 높으므로 Touch ID 1회 ON/OFF 토글 + 마우스 클릭으로 여러 터미널 요청을 교착 없이 승인합니다. |
+| **사람 커밋·승인 서명 키** (`git-signing`) | 사람이 직접 남기는 `git commit -S` · 태그 · 사람 최종 승인(`Plan-Approved` 등) 서명 | `toggle-click` 또는 `biometry-timed` | 사람 전용 허용 목록(`allowed_signers`의 `human` 주체, `human-signers` 등)에만 등록합니다. 동일 사용자 프로세스 우회까지 하드웨어로 차단하려면 `biometry-timed`(하드웨어 `.biometryCurrentSet` 강제)를 선택합니다. |
+| **인공지능 에이전트 서명 키** (`ai-antigravity`, `ai-claude-code` 등) | 코딩 에이전트 세션이 자기 책임으로 남기는 커밋 서명 | `auto-sign` | `Secure Enclave` 비추출 하드웨어 키로 대기열 블로킹 없이 즉시 서명하되, 요청 세션·터미널·명령 개요를 `outbox.db`에 `AUTO_APPROVED`로 영구 기록합니다. 사람 승인 허용 목록에는 넣지 않아 사람 게이트를 우회할 수 없습니다. |
+
+> 공개 저장소에는 실제 공개키 원문, `SHA256` 지문, 로컬 가상 머신 주소·호스트명 등 개인 환경 식별자를 기록하지 않으며, 각 키의 역할과 정책 경계만 문서화합니다.
 
 ---
 
@@ -37,11 +51,13 @@ updated_date: '2026-12-14'
 
 ```mermaid
 flowchart LR
-    SSH["git push / ssh / ssh-keygen"] -->|"UNIX Socket (0600)<br/>4바이트 프레임 완전 조립"| SRV["SSHAgentSocketServer<br/>(연결당 전용 스레드 + EOF 감시)"]
-    SRV -->|"요청 적재 (자동 팝업 없음)"| Q["ApprovalQueueCoordinator<br/>(FIFO 대기열 · 감사 기록)"]
-    UI["macOS 메뉴바 팝오버 (SwiftUI)"] -->|"1) Touch ID 1회 잠금 해제"| SESS["UnlockSessionManager<br/>(단일 실행 LAContext · 최대 5분)"]
-    UI -->|"2) 마우스 클릭 [승인] / [거절]"| Q
-    Q -->|"승인 + 유효 LAContext"| SE["SecureEnclaveKeyStore<br/>(Apple Secure Enclave P-256)"]
+    SSH["git / ssh / ssh-keygen"] -->|"AF_UNIX (0600) + self-pipe poll"| SRV["SSHAgentSocketServer (연결 상한 64)"]
+    SRV -->|"피어 프로세스·세션·창 이름 추출"| INSP["PeerProcessInspector"]
+    INSP --> Q["actor ApprovalQueueCoordinator"]
+    Q <-->|"BEGIN IMMEDIATE 원자 상태 전이"| DB["OutboxStore (SQLite3 WAL outbox.db)"]
+    UI["메뉴바 팝오버 (Touch ID ON/OFF 토글)"] -->|"단일 실행 + generation 재진입 차단"| U["actor UnlockSessionManager"]
+    UI -->|"마우스 클릭 승인"| Q
+    Q -->|"전용 직렬 큐 (액터 비블로킹)"| SE["SecureEnclaveKeyStore (Apple Secure Enclave P-256)"]
     SE -->|"ecdsa-sha2-nistp256 서명"| SRV
 ```
 
@@ -52,51 +68,25 @@ flowchart LR
 ### 1. 빌드 및 테스트 (macOS 14+, Apple Silicon / T2, Xcode Command Line Tools)
 
 ```bash
-make test      # 단위 테스트 + 실제 /usr/bin/ssh-add 및 ssh-keygen -Y sign/verify 종단간 테스트
+make test      # 단위 테스트 + SQLite3 아웃박스 + 실제 ssh-add / ssh-keygen -Y sign/verify 종단간 테스트
 make release   # 릴리스 바이너리 빌드 (.build/release/enclave-ssh-queue)
 make install   # ~/.local/bin/enclave-ssh-queue 설치
+make autostart # ~/Applications/EnclaveSSHQueue.app 설치(강화 런타임 서명) + LaunchAgent 등록 및 즉시 기동
 ```
 
-### 2. Secure Enclave 키 생성 및 GitHub 등록
+### 2. 역할별 Secure Enclave 키 생성 예시
 
 ```bash
-enclave-ssh-queue keygen --name github-auth
-# 출력된 ecdsa-sha2-nistp256 AAAA... 한 줄을 GitHub Settings -> SSH and GPG keys에 등록
+# 사람 인증 키: Touch ID 토글 ON + 마우스 클릭 승인
+enclave-ssh-queue keygen --name github-auth --policy toggle-click
+
+# 사람 서명 키: 무제한 토글(toggle-click) 또는 하드웨어 5분 강제(biometry-timed) 중 선택
+enclave-ssh-queue keygen --name git-signing --policy toggle-click
+
+# 인공지능 에이전트 서명 키: 대기열 무블로킹 자동 서명 + 아웃박스 감사 기록
+enclave-ssh-queue keygen --name ai-antigravity --policy auto-sign
+enclave-ssh-queue keygen --name ai-claude-code --policy auto-sign
 ```
-
-### 3. 상주 macOS `.app` 프로그램 설치 및 로그인 시 자동 실행 (권장)
-
-터미널 창을 닫아도 Secretive처럼 항상 우측 상단 메뉴바에 켜져 있게 하려면 `.app` 번들로 설치하고 `LaunchAgent` 자동 실행을 등록합니다.
-
-```bash
-make autostart
-# -> ~/Applications/EnclaveSSHQueue.app 설치 + ~/Library/LaunchAgents/com.coralstay.enclave-ssh-queue.plist 등록 및 즉시 기동
-# 해제: ~/Applications/EnclaveSSHQueue.app/Contents/MacOS/enclave-ssh-queue autostart uninstall
-```
-
-*(단발 테스트만 하고 싶을 때는 터미널에서 `enclave-ssh-queue serve --open-window`로 바로 실행할 수 있습니다.)*
-
-### 4. 실제 `git push` / `ssh`에 연결하기
-
-메뉴바 아이콘이 켜져 있더라도, `~/.ssh/config`가 기존 Secretive 소켓을 가리키고 있으면 `git push`는 계속 기존 에이전트로 갑니다. 아래 설정을 적용해야 `enclave-ssh-queue` 대기열로 들어옵니다.
-
-```bash
-# 1) 생성한 공개키 파일 저장
-enclave-ssh-queue export-pub github-auth > ~/.ssh/enclave_ssh_queue_github-auth.pub
-
-# 2) ~/.ssh/config 에 넣을 Host github.com 설정 조각 확인
-enclave-ssh-queue ssh-config --name github-auth
-```
-
-다른 터미널에서 테스트:
-
-```bash
-export SSH_AUTH_SOCK="$HOME/Library/Application Support/enclave-ssh-queue/agent.sock"
-ssh-add -L
-ssh -T git@github.com
-```
-
-메뉴바의 열쇠 아이콘에 대기 숫자(`1`)가 표시되면 클릭해 팝오버를 열고, **Touch ID로 잠금 해제** 후 **[승인]** 버튼을 마우스로 클릭하면 됩니다.
 
 ---
 
@@ -104,10 +94,11 @@ ssh -T git@github.com
 
 | 명령 | 설명 |
 | :--- | :--- |
-| `enclave-ssh-queue serve [--open-window]` | macOS 메뉴바 대기열 UI와 SSH 에이전트 소켓 서버 기동 |
+| `enclave-ssh-queue serve [--open-window]` | macOS 메뉴바 아웃박스 화면과 유닉스 도메인 소켓 SSH 에이전트 기동 |
 | `enclave-ssh-queue autostart <install\|uninstall\|status>` | macOS 로그인 시 자동 실행(`LaunchAgent` · `KeepAlive`) 등록·해제·상태 확인 |
-| `enclave-ssh-queue keygen --name <이름> [--no-biometry]` | Apple Secure Enclave P-256 키 생성 및 OpenSSH 공개키 출력 |
-| `enclave-ssh-queue keys [--json]` | 관리 중인 키 목록과 `SHA256:` 지문 조회 |
+| `enclave-ssh-queue keygen --name <이름> [--policy <정책>]` | Secure Enclave P-256 키 생성 (`toggle-click` \| `auto-sign` \| `biometry-timed`) |
+| `enclave-ssh-queue keys [--json]` | 관리 중인 키 목록·승인 정책·`SHA256:` 지문 조회 |
+| `enclave-ssh-queue outbox [--limit N] [--json]` | 영속 트랜잭션 아웃박스(`outbox.db`) 최근 요청 및 감사 이력 조회 |
 | `enclave-ssh-queue export-pub <이름>` | 지정한 키의 OpenSSH `.pub` 한 줄 출력 |
 | `enclave-ssh-queue delete-key <이름\|UUID>` | 로컬 저장소에서 키 삭제 |
 | `enclave-ssh-queue status [--json]` | 소켓 실행 여부 및 노출 중인 공개키 수 점검 |
@@ -117,10 +108,19 @@ ssh -T git@github.com
 
 ## 보안 경계 및 한계
 
-- **하드웨어 격리**: 개인키 원문은 Apple Secure Enclave 밖으로 추출되지 않습니다. 로컬 저장 파일(`~/Library/Application Support/enclave-ssh-queue/keys/*.json`, 권한 `0600`)에는 이 Mac의 Secure Enclave UID로 암호화된 핸들(`dataRepresentation`)만 들어 있으며 다른 기기로 이관할 수 없습니다.
-- **최대 세션 시간**: Apple `LocalAuthentication` 정책에 따라 1회 잠금 해제 세션은 최대 300초(5분)를 넘길 수 없으며, `즉시 잠금` 또는 만료 시 `LAContext.invalidate()`로 즉시 파기됩니다.
-- **원격 서버 타임아웃**: `ssh` 클라이언트가 이미 원격 서버(예: `github.com:22`)와 연결을 연 상태에서 서명을 기다리므로, 원격 서버의 인증 대기 시간(보통 30~120초) 안에 마우스로 승인해야 합니다. 원격이나 클라이언트가 먼저 끊으면 대기열 항목은 자동으로 사라집니다.
+- **하드웨어 격리**: 모든 정책의 개인키 원문은 Apple Secure Enclave 칩 내부에 고정되며 밖으로 추출되지 않습니다. 로컬 `~/Library/Application Support/enclave-ssh-queue/keys/*.json`(권한 `0600`)에는 이 Mac의 하드웨어 고유 키로 봉인된 불투명 핸들만 저장되므로 다른 기기에서 복제·재사용할 수 없습니다.
+- **소켓·프로세스 보호**: 유닉스 도메인 소켓(`0600`)과 아웃박스 데이터베이스(`0600`)는 본인 계정만 접근할 수 있고, 연결마다 커널 피어 자격 증명(`getpeereid`)으로 동일 유효 사용자 식별자를 검증합니다. `.app` 번들은 `Hardened Runtime (강화 런타임)`(`codesign --options runtime`)으로 서명해 동적 라이브러리 주입과 비인가 디버거 부착을 차단합니다.
+- **자리 비움 자동 잠금**: 기본 설정(`화면 잠금·잠자기 시 자동 OFF`)이 켜져 있어 화면 잠금, 화면 보호기 시작, 디스플레이 절전, 시스템 잠자기, 빠른 사용자 전환 5종 이벤트 시 토글이 즉시 `OFF` 되고 `LAContext`가 폐기됩니다.
+- **토글 모드 신뢰 경계 (`toggle-click` 대 `biometry-timed`)**:
+  - `toggle-click` 키는 애플 Secure Enclave 펌웨어의 300초 강제 만료(`.biometryCurrentSet`)를 피하기 위해 하드웨어 접근 제어에 `[.privateKeyUsage]`를 두고, 물리 Touch ID 검증을 앱의 토글 게이트와 마우스 클릭 승인으로 집행합니다. 따라서 **동일 macOS 로그인 사용자 권한이 이미 악성 코드에 탈취된 상황**에서 `keys/*.json` 핸들을 직접 읽어 호출하는 우회는 막지 못합니다(로컬 동일 사용자 비침해 경계).
+  - 동일 사용자 악성 코드의 직접 호출까지 하드웨어 수준에서 차단해야 하는 고위험 키(예: 사람 최종 승인 서명 키)에는 `--policy biometry-timed`를 부여할 수 있습니다. 이 경우 5분 만료 후 클릭 승인 시에만 하드웨어 Touch ID 1회가 요청되며, 전용 직렬 아웃박스 구조 덕분에 다중 요청 교착은 발생하지 않습니다.
 - **지원 곡선**: Apple Secure Enclave 하드웨어가 지원하는 NIST P-256 (`ecdsa-sha2-nistp256`)만 지원합니다.
+
+---
+
+## 변경 이력
+
+자세한 릴리스 이력은 [`CHANGELOG.md`](./CHANGELOG.md)를 참고하세요.
 
 ## 라이선스
 

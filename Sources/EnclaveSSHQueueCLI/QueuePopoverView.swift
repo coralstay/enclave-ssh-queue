@@ -1,25 +1,25 @@
 // ---
 // title: QueuePopoverView
-// description: Touch ID 1회 잠금 해제 및 마우스 클릭 대기열 승인·거절·키 관리·감사 기록 SwiftUI 팝오버 UI
+// description: Touch ID 1회 ON/OFF 토글 · 트랜잭션 아웃박스 클릭 승인 카드(개요·세션 ID·터미널 창 이름) · 키/기록 UI
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-14'
+// updated_date: '2026-12-17'
 // ---
-// [왜] SSH 인증 요청이 들어올 때 방해 팝업 대신 메뉴바 팝오버에서 대기열 전체를 보고,
-//   Touch ID로 1회 잠금 해제한 상태에서 마우스 클릭만으로 원하는 항목을 선택 승인·거절할 수 있어야 한다.
-// [동작] 상단 Touch ID 잠금 해제 제어 패널과 대기열·키 관리·최근 처리 기록 3개 탭으로 구성된 네이티브 SwiftUI 화면을 렌더링한다.
-// [확인] swift build 컴파일 및 enclave-ssh-queue serve 실행 시 메뉴바 팝오버 동작으로 확인한다.
+// [왜] 자동 Touch ID 팝업 없이 아웃박스 대기열에서 요청 개요·세션 ID·터미널 창 이름을 눈으로 확인하고,
+//   Touch ID 1회로 켠 ON/OFF 토글 상태에서 마우스 클릭만으로 승인·거절할 수 있어야 한다.
+// [동작] 상단 Touch ID ON/OFF 토글 제어 카드와 아웃박스 대기열·키 관리·영속 처리 기록 3개 탭을 렌더링한다.
+// [확인] swift build 컴파일 및 호스트 macOS 메뉴바 실행 시 토글·카드 메타데이터·클릭 승인으로 검증한다.
 // [한계] macOS 14 이상 SwiftUI 데스크톱 레이아웃 전용이다.
 
 import EnclaveSSHQueueCore
 import SwiftUI
 
 enum PopoverTab: String, CaseIterable, Identifiable {
-    case queue = "대기열"
+    case queue = "아웃박스"
     case keys = "키 관리"
-    case history = "기록"
+    case history = "감사 기록"
 
     var id: String { rawValue }
 }
@@ -32,7 +32,7 @@ struct QueuePopoverView: View {
         VStack(spacing: 0) {
             headerSection
             Divider()
-            unlockControlCard
+            toggleControlCard
                 .padding(12)
             if let errorBanner = viewModel.errorBanner {
                 bannerView(text: errorBanner, isError: true)
@@ -51,7 +51,7 @@ struct QueuePopoverView: View {
             Divider()
             footerSection
         }
-        .frame(width: 440, height: 540)
+        .frame(width: 490, height: 600)
     }
 
     private var headerSection: some View {
@@ -63,7 +63,7 @@ struct QueuePopoverView: View {
                     Text("enclave-ssh-queue")
                         .font(.headline)
                 }
-                Text("Apple Secure Enclave · 클릭 승인 대기열")
+                Text("Apple Secure Enclave · 트랜잭션 아웃박스 · Touch ID 토글")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -84,76 +84,84 @@ struct QueuePopoverView: View {
         .padding(.vertical, 10)
     }
 
-    private var unlockControlCard: some View {
+    private var toggleControlCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if viewModel.unlockState.isUnlocked {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Touch ID 승인 세션 열림")
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(viewModel.unlockState.isUnlocked ? Color.green : Color.secondary.opacity(0.5))
+                            .frame(width: 8, height: 8)
+                        Text(viewModel.unlockState.isUnlocked ? "Touch ID 승인 토글 ON" : "Touch ID 승인 토글 OFF")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.green)
-                        Text("남은 시간 \(formatCountdown(viewModel.unlockState.remainingSeconds)) · 아래 목록에서 마우스 클릭으로 승인하세요.")
+                            .foregroundStyle(viewModel.unlockState.isUnlocked ? .green : .primary)
+                    }
+                    if viewModel.unlockState.isUnlocked {
+                        Text("\(unlockedElapsedText) · 직접 끌 때까지 유지되며, 아래 마우스 클릭으로만 서명됩니다.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("요청은 팝업 없이 아웃박스에 쌓입니다. Touch ID 1회로 켜고 클릭 승인하세요.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    Button("즉시 잠금") {
-                        viewModel.lockNow()
+                }
+                Spacer()
+                if viewModel.unlockState.isUnlocked {
+                    Button {
+                        viewModel.disableToggle()
+                    } label: {
+                        Label("토글 OFF", systemImage: "lock.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .controlSize(.small)
-                }
-            } else {
-                HStack(spacing: 8) {
-                    Picker("세션 시간", selection: $viewModel.selectedDurationSeconds) {
-                        Text("1분").tag(TimeInterval(60))
-                        Text("3분").tag(TimeInterval(180))
-                        Text("5분").tag(TimeInterval(300))
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 150)
-
-                    Spacer()
-
+                } else {
                     Button {
-                        viewModel.unlockWithTouchID()
+                        viewModel.enableToggleWithTouchID()
                     } label: {
                         if viewModel.unlockState.isAuthenticating {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Label("Touch ID로 잠금 해제", systemImage: "touchid")
+                            Label("Touch ID로 켜기", systemImage: "touchid")
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(viewModel.unlockState.isAuthenticating)
+                    .controlSize(.small)
                 }
-                Text("요청은 팝업 없이 대기열에 쌓입니다. Touch ID 1회 승인 후 클릭으로 통과시키세요.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
-            Toggle("창 닫을 때 즉시 잠금", isOn: $viewModel.lockOnClose)
-                .font(.caption)
-                .toggleStyle(.checkbox)
+            HStack(spacing: 14) {
+                Toggle("화면 잠금·잠자기 시 자동 OFF", isOn: $viewModel.lockOnScreenLock)
+                    .font(.caption)
+                    .toggleStyle(.checkbox)
+                Toggle("창 닫을 때 자동 OFF", isOn: $viewModel.lockOnClose)
+                    .font(.caption)
+                    .toggleStyle(.checkbox)
+            }
         }
         .padding(10)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(viewModel.unlockState.isUnlocked ? Color.green.opacity(0.08) : Color.secondary.opacity(0.08))
+                .fill(viewModel.unlockState.isUnlocked ? Color.green.opacity(0.09) : Color.secondary.opacity(0.08))
         )
     }
 
     private var tabPicker: some View {
         Picker("탭", selection: $viewModel.selectedTab) {
-            Text("대기열 (\(viewModel.pending.count))").tag(PopoverTab.queue)
+            Text("아웃박스 (\(viewModel.pending.count))").tag(PopoverTab.queue)
             Text("키 관리 (\(viewModel.keys.count))").tag(PopoverTab.keys)
-            Text("기록 (\(viewModel.recentHistory.count))").tag(PopoverTab.history)
+            Text("감사 기록 (\(viewModel.recentHistory.count))").tag(PopoverTab.history)
         }
         .pickerStyle(.segmented)
         .labelsHidden()
+        .onChange(of: viewModel.selectedTab) { _, nextTab in
+            if nextTab == .keys {
+                viewModel.reloadKeys()
+            }
+        }
     }
 
     @ViewBuilder
@@ -172,7 +180,7 @@ struct QueuePopoverView: View {
         VStack(spacing: 0) {
             if !viewModel.pending.isEmpty {
                 HStack {
-                    Text("대기 요청 \(viewModel.pending.count)건")
+                    Text("승인 대기 아웃박스 \(viewModel.pending.count)건")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -203,9 +211,11 @@ struct QueuePopoverView: View {
                     Text("대기 중인 서명 요청이 없습니다.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text("git push 또는 ssh 실행 시 요청이 여기에 쌓입니다.")
+                    Text("사람 키(git push · git commit -S) 요청이 여기에 쌓이며, AI 자동 서명 키는 감사 기록 탭에 남습니다.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -224,10 +234,10 @@ struct QueuePopoverView: View {
 
     private func pendingRequestRow(_ item: PendingSignRequest) -> some View {
         let elapsed = max(0, Int(viewModel.now.timeIntervalSince(item.createdAt)))
-        let canApprove = !item.requiresBiometry || viewModel.unlockState.isUnlocked
+        let canApprove = !item.approvalPolicy.requiresUnlockedSession || viewModel.unlockState.isUnlocked
 
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 6) {
                 Text(item.payloadSummary.badgeTitle)
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 6)
@@ -236,21 +246,25 @@ struct QueuePopoverView: View {
                 Text(item.keyName)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
+                Text(item.callerKind)
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.purple.opacity(0.14)))
                 Spacer()
                 Text("\(elapsed)초 경과")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(elapsed >= 30 ? .orange : .secondary)
             }
 
-            Text(item.peer.displayLabel)
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            Text(item.payloadSummary.detailText)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            // 1. 요청 개요 (저장소 + 명령)
+            metadataLine(icon: "doc.text", label: "개요", value: item.overviewLine)
+            // 2. 세션 ID
+            metadataLine(icon: "person.badge.key", label: "세션", value: item.sessionID.isEmpty ? "미확인" : item.sessionID, monospaced: true)
+            // 3. 터미널 창 이름
+            metadataLine(icon: "macwindow", label: "창", value: item.terminalWindow.isEmpty ? "미확인" : item.terminalWindow)
+            // 4. 피어 프로세스
+            metadataLine(icon: "terminal", label: "프로세스", value: item.peer.displayLabel, muted: true)
 
             HStack {
                 Spacer()
@@ -271,27 +285,61 @@ struct QueuePopoverView: View {
         .padding(10)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1)
+                .strokeBorder(Color.secondary.opacity(0.28), lineWidth: 1)
         )
+    }
+
+    private func metadataLine(
+        icon: String,
+        label: String,
+        value: String,
+        monospaced: Bool = false,
+        muted: Bool = false
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: icon)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .frame(width: 13)
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 44, alignment: .leading)
+            Text(value)
+                .font(monospaced ? .caption2.monospaced() : .caption)
+                .foregroundStyle(muted ? .secondary : .primary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+        }
     }
 
     private var keysTabView: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    TextField("새 키 이름 (예: github-auth)", text: $viewModel.newKeyName)
+                    TextField("새 키 이름 (예: git-signing, ai-antigravity)", text: $viewModel.newKeyName)
                         .textFieldStyle(.roundedBorder)
                     Button("생성") {
                         let trimmed = viewModel.newKeyName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        viewModel.createKey(name: trimmed, requiresBiometry: viewModel.newKeyRequiresBiometry)
+                        viewModel.createKey(name: trimmed, policy: viewModel.newKeyPolicy)
                         viewModel.newKeyName = ""
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(viewModel.newKeyName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button {
+                        viewModel.reloadKeys()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("디스크 키 목록 새로고침")
                 }
-                Toggle("Touch ID 필수 (Secure Enclave biometryCurrentSet)", isOn: $viewModel.newKeyRequiresBiometry)
-                    .font(.caption)
-                    .toggleStyle(.checkbox)
+                Picker("승인 정책", selection: $viewModel.newKeyPolicy) {
+                    Text("사람 (Touch ID 토글+클릭)").tag(KeyApprovalPolicy.toggleClick)
+                    Text("AI 에이전트 (자동 서명+감사)").tag(KeyApprovalPolicy.autoSign)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
             .padding(12)
             Divider()
@@ -302,11 +350,6 @@ struct QueuePopoverView: View {
                     Text("등록된 Secure Enclave 키가 없습니다.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text("위에서 키를 생성하거나 'enclave-ssh-queue keygen --name github-auth'를 실행하세요.")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 20)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -319,11 +362,17 @@ struct QueuePopoverView: View {
                                     HStack(spacing: 6) {
                                         Text(key.name)
                                             .font(.subheadline.weight(.semibold))
-                                        Text(key.requiresBiometry ? "Touch ID" : "클릭 전용")
+                                        Text(key.approvalPolicy.displayBadge)
                                             .font(.caption2)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
-                                            .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                                            .background(
+                                                Capsule().fill(
+                                                    key.approvalPolicy == .autoSign
+                                                        ? Color.blue.opacity(0.15)
+                                                        : Color.green.opacity(0.15)
+                                                )
+                                            )
                                     }
                                     Text(key.fingerprint)
                                         .font(.caption2.monospaced())
@@ -359,7 +408,7 @@ struct QueuePopoverView: View {
             if viewModel.recentHistory.isEmpty {
                 VStack {
                     Spacer()
-                    Text("최근 처리 기록이 없습니다.")
+                    Text("영속 아웃박스 처리 기록이 없습니다.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -369,27 +418,41 @@ struct QueuePopoverView: View {
                 ScrollView {
                     LazyVStack(spacing: 6) {
                         ForEach(viewModel.recentHistory) { entry in
-                            HStack(alignment: .top) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(entry.outcome.label)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(color(for: entry.outcome))
-                                        Text(entry.keyName)
-                                            .font(.caption.monospaced())
-                                        Text(entry.payloadBadge)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Text(entry.peerLabel)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(entry.outcome.label)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(color(for: entry.outcome))
+                                    Text(entry.keyName)
+                                        .font(.caption.monospaced())
+                                    Text(entry.payloadBadge)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(Self.timeFormatter.string(from: entry.timestamp))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.tertiary)
                                 }
-                                Spacer()
-                                Text(Self.timeFormatter.string(from: entry.timestamp))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.tertiary)
+                                if !entry.overviewText.isEmpty {
+                                    Text(entry.overviewText)
+                                        .font(.caption2)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                HStack(spacing: 8) {
+                                    if !entry.sessionID.isEmpty {
+                                        Text("세션: \(entry.sessionID)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if !entry.terminalWindow.isEmpty {
+                                        Text("창: \(entry.terminalWindow)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
                             }
                             .padding(8)
                             .background(
@@ -441,23 +504,29 @@ struct QueuePopoverView: View {
 
     private var canApproveAll: Bool {
         guard !viewModel.pending.isEmpty else { return false }
-        let anyBiometry = viewModel.pending.contains { $0.requiresBiometry }
-        return !anyBiometry || viewModel.unlockState.isUnlocked
+        let anyLockedKey = viewModel.pending.contains { $0.approvalPolicy.requiresUnlockedSession }
+        return !anyLockedKey || viewModel.unlockState.isUnlocked
+    }
+
+    private var unlockedElapsedText: String {
+        guard let unlockedAt = viewModel.unlockState.unlockedAt else {
+            return "켜짐"
+        }
+        let secs = max(0, Int(viewModel.now.timeIntervalSince(unlockedAt)))
+        if secs < 60 { return "\(secs)초 전 켜짐" }
+        let mins = secs / 60
+        if mins < 60 { return "\(mins)분 전 켜짐" }
+        return "\(mins / 60)시간 \(mins % 60)분 전 켜짐"
     }
 
     private func color(for outcome: DecisionOutcome) -> Color {
         switch outcome {
         case .approved: return .green
+        case .autoApproved: return .blue
         case .rejected: return .orange
-        case .clientDisconnected: return .secondary
+        case .clientDisconnected, .abortedOnRestart: return .secondary
         case .signingFailed: return .red
         }
-    }
-
-    private func formatCountdown(_ totalSeconds: Int) -> String {
-        let minutes = totalSeconds / 60
-        let seconds = totalSeconds % 60
-        return String(format: "%02d:%02d", minutes, seconds)
     }
 
     private static let timeFormatter: DateFormatter = {

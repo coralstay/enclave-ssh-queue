@@ -1,15 +1,15 @@
 // ---
 // title: ApprovalQueueAndSessionTests
-// description: Touch ID 1회 잠금 해제 세션, 동시 잠금 해제 차단, FIFO 대기열 선택 승인·거절·이탈 회수 테스트
+// description: Touch ID 1회 ON/OFF 토글 · 세대 재진입 차단 · SQLite WAL 트랜잭션 아웃박스 · AI 자동 서명 · 피어 세션 파서 테스트
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-14'
+// updated_date: '2026-12-17'
 // ---
-// [왜] 대기열 적재 시 자동 Touch ID 팝업이 절대 발생하지 않고, 1회 잠금 해제 후 마우스 클릭으로 여러 요청을
-//   안전하게 승인하며, 만료·즉시 잠금·취소 시 Fail-Closed가 유지되는지 결정론적으로 검증해야 한다.
-// [동작] 모의 시계·모의 생체 해제기·소프트웨어 P-256 서명기로 UnlockSessionManager와 ApprovalQueueCoordinator를 검증한다.
+// [왜] 무기한 Touch ID 토글·액터 재진입 차단·SQLite WAL 트랜잭션 아웃박스 단일 점유·AI 자동 서명 분리·이탈 멱등성·
+//   KERN_PROCARGS2 세션/창 파서가 동시성 조건에서 정확히 동작하는지 결정론적으로 검증해야 한다.
+// [동작] 모의 시계·모의 생체 해제기·소프트웨어 P-256 다중 키 서명기·인메모리 SQLite 아웃박스로 코어 전 계층을 검증한다.
 // [확인] swift test 로 전수 통과를 확인한다.
 // [한계] Apple Secure Enclave 실하드웨어 호출은 호스트 macOS에서 별도 실측한다.
 
@@ -78,7 +78,7 @@ final class FakeBiometricUnlocker: BiometricUnlocker, @unchecked Sendable {
         return createdTokens.last
     }
 
-    func unlock(duration: TimeInterval, reason: String) async throws -> any AuthSessionToken {
+    func unlock(mode: BiometricAuthMode, reason: String) async throws -> any AuthSessionToken {
         if delayNanoseconds > 0 {
             try? await Task.sleep(nanoseconds: delayNanoseconds)
         }
@@ -92,42 +92,70 @@ final class FakeBiometricUnlocker: BiometricUnlocker, @unchecked Sendable {
 }
 
 final class InMemoryP256Signer: HardwareKeySigner, @unchecked Sendable {
-    let signerHandle: P256.Signing.PrivateKey
-    let metadata: ManagedKeyMetadata
+    struct Entry: Sendable {
+        let handle: P256.Signing.PrivateKey
+        let metadata: ManagedKeyMetadata
+    }
 
-    init(name: String = "test-github", requiresBiometry: Bool = true) throws {
-        self.signerHandle = P256.Signing.PrivateKey()
+    private let lock = NSLock()
+    private var entries: [Entry]
+    private var signCountByKey: [UUID: Int] = [:]
+
+    var metadata: ManagedKeyMetadata { entries[0].metadata }
+
+    init(name: String = "test-github", approvalPolicy: KeyApprovalPolicy = .toggleClick) throws {
+        let entry = try Self.makeEntry(name: name, policy: approvalPolicy)
+        self.entries = [entry]
+    }
+
+    init(specs: [(name: String, policy: KeyApprovalPolicy)]) throws {
+        self.entries = try specs.map { try Self.makeEntry(name: $0.name, policy: $0.policy) }
+    }
+
+    private static func makeEntry(name: String, policy: KeyApprovalPolicy) throws -> Entry {
+        let handle = P256.Signing.PrivateKey()
         let blob = try OpenSSHECDSA.encodePublicKeyBlob(
-            x963PublicKey: signerHandle.publicKey.x963Representation
+            x963PublicKey: handle.publicKey.x963Representation
         )
-        self.metadata = ManagedKeyMetadata(
+        let meta = ManagedKeyMetadata(
             id: UUID(),
             name: name,
             fingerprint: OpenSSHECDSA.fingerprintSHA256(publicKeyBlob: blob),
             publicKeyBlob: blob,
             publicKeyOpenSSH: OpenSSHECDSA.formatAuthorizedKeyLine(publicKeyBlob: blob, comment: "\(name)@test"),
-            requiresBiometry: requiresBiometry,
+            approvalPolicy: policy,
             createdAt: Date(timeIntervalSince1970: 1_700_000_000)
         )
+        return Entry(handle: handle, metadata: meta)
+    }
+
+    func metadata(named name: String) -> ManagedKeyMetadata? {
+        entries.first { $0.metadata.name == name }?.metadata
+    }
+
+    func signCount(for keyId: UUID) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return signCountByKey[keyId] ?? 0
     }
 
     func listIdentities() -> [SSHPublicIdentity] {
-        [SSHPublicIdentity(keyBlob: metadata.publicKeyBlob, comment: "\(metadata.name)@test")]
+        entries.map { SSHPublicIdentity(keyBlob: $0.metadata.publicKeyBlob, comment: "\($0.metadata.name)@test") }
     }
 
     func listKeys() -> [ManagedKeyMetadata] {
-        [metadata]
+        entries.map(\.metadata)
     }
 
     func lookupKey(publicKeyBlob: Data) -> ManagedKeyMetadata? {
-        publicKeyBlob == metadata.publicKeyBlob ? metadata : nil
+        entries.first { $0.metadata.publicKeyBlob == publicKeyBlob }?.metadata
     }
 
     func sign(keyId: UUID, payload: Data, authToken: (any AuthSessionToken)?) throws -> Data {
-        guard keyId == metadata.id else {
+        guard let entry = entries.first(where: { $0.metadata.id == keyId }) else {
             throw KeyStoreError.keyNotFound(keyId.uuidString)
         }
-        if metadata.requiresBiometry {
+        if entry.metadata.approvalPolicy.requiresUnlockedSession {
             guard let fake = authToken as? FakeAuthToken else {
                 throw KeyStoreError.biometricTokenRequired
             }
@@ -135,84 +163,142 @@ final class InMemoryP256Signer: HardwareKeySigner, @unchecked Sendable {
                 throw KeyStoreError.biometricTokenInvalidated
             }
         }
-        let sig = try signerHandle.signature(for: payload)
+        lock.lock()
+        signCountByKey[keyId, default: 0] += 1
+        lock.unlock()
+        let sig = try entry.handle.signature(for: payload)
         return try OpenSSHECDSA.encodeSignatureBlob(rawSignature64Bytes: sig.rawRepresentation)
     }
 }
 
-@Suite("Approval Queue & Unlock Session")
+@Suite("Approval Queue, Outbox & Toggle Session")
 struct ApprovalQueueAndSessionTests {
-    @Test("UnlockSession enforces single-flight, duration bounds, expiry, and immediate invalidation")
-    func unlockSessionSingleFlightExpiryAndInvalidation() async throws {
+    @Test("Toggle mode stays unlocked indefinitely until manual lockNow and guards actor reentrancy")
+    func toggleModeIndefiniteAndReentrancyGuard() async throws {
         let clock = TestClock()
         let unlocker = FakeBiometricUnlocker(delayNanoseconds: 60_000_000)
+        let session = UnlockSessionManager(unlocker: unlocker, clock: { clock.now() })
+
+        // 1) Reentrancy guard: lockNow() called while Touch ID is in flight must discard the late token.
+        let inFlight = Task {
+            try await session.unlockToggle()
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        await session.lockNow()
+        do {
+            _ = try await inFlight.value
+            Issue.record("Expected cancelledDuringAuthentication when lockNow raced unlockToggle")
+        } catch let err as UnlockSessionError {
+            #expect(err == .cancelledDuringAuthentication)
+        }
+        #expect(unlocker.latestToken?.isInvalidated == true)
+        #expect(await session.state().isUnlocked == false)
+
+        // 2) Single-flight toggle unlock succeeds and persists past 10 hours until manual OFF.
+        async let firstUnlock = session.unlockToggle()
+        try await Task.sleep(nanoseconds: 15_000_000)
+        await #expect(throws: UnlockSessionError.alreadyAuthenticating) {
+            _ = try await session.unlockToggle()
+        }
+
+        let state = try await firstUnlock
+        #expect(state.isUnlocked == true)
+        #expect(state.isToggleMode == true)
+        #expect(state.expiresAt == nil)
+
+        clock.advance(by: 36_000) // 10 hours later — still ON in toggle mode!
+        #expect(await session.state().isUnlocked == true)
+        #expect(await session.validToken() != nil)
+
+        await session.lockNow()
+        #expect(await session.state().isUnlocked == false)
+        #expect(await session.validToken() == nil)
+        #expect(unlocker.latestToken?.isInvalidated == true)
+    }
+
+    @Test("Timed unlock still enforces 300s ceiling and expiry for legacy biometry-timed keys")
+    func timedUnlockLegacyBoundsAndExpiry() async throws {
+        let clock = TestClock()
+        let unlocker = FakeBiometricUnlocker()
         let session = UnlockSessionManager(unlocker: unlocker, clock: { clock.now() })
 
         await #expect(throws: UnlockSessionError.invalidDuration(301)) {
             _ = try await session.unlock(duration: 301)
         }
 
-        async let firstUnlock = session.unlock(duration: 60)
-        try await Task.sleep(nanoseconds: 10_000_000)
-        await #expect(throws: UnlockSessionError.alreadyAuthenticating) {
-            _ = try await session.unlock(duration: 60)
-        }
-
-        let state = try await firstUnlock
+        let state = try await session.unlock(duration: 60)
         #expect(state.isUnlocked)
+        #expect(!state.isToggleMode)
         #expect(state.remainingSeconds == 60)
-        #expect(unlocker.callCount == 1)
-        let token = try #require(unlocker.latestToken)
-        #expect(!token.isInvalidated)
 
         clock.advance(by: 61)
-        let expiredToken = await session.validToken()
-        #expect(expiredToken == nil)
-        #expect(token.isInvalidated)
-        let lockedState = await session.state()
-        #expect(!lockedState.isUnlocked)
+        #expect(await session.validToken() == nil)
+        #expect(await session.state().isUnlocked == false)
     }
 
-    @Test("Queue enqueues silently and allows 1-time unlock with multi-click approval")
-    func queueEnqueuesWithoutPromptAndSupportsSingleUnlockMultiClickApproval() async throws {
+    @Test("Transactional outbox enforces single claim, idempotent disconnect, AI auto-sign, and startup orphan recovery")
+    func transactionalOutboxAndMultiPolicyCoordination() async throws {
         let clock = TestClock()
         let unlocker = FakeBiometricUnlocker()
-        let signer = try InMemoryP256Signer(name: "github-auth", requiresBiometry: true)
+        let outbox = try OutboxStore(databasePath: ":memory:")
+        let signer = try InMemoryP256Signer(specs: [
+            (name: "github-auth", policy: .toggleClick),
+            (name: "ai-antigravity", policy: .autoSign),
+        ])
+        let humanKey = try #require(signer.metadata(named: "github-auth"))
+        let aiKey = try #require(signer.metadata(named: "ai-antigravity"))
+
         let session = UnlockSessionManager(unlocker: unlocker, clock: { clock.now() })
         let coordinator = ApprovalQueueCoordinator(
             signer: signer,
             unlockSession: session,
+            outboxStore: outbox,
+            resolveITermTitles: false,
             clock: { clock.now() }
         )
 
-        let peer = PeerProcessInfo(pid: 999, executableName: "ssh", executablePath: "/usr/bin/ssh", parentSummary: "git")
+        let peer = PeerProcessInfo(
+            pid: 999,
+            executableName: "ssh",
+            executablePath: "/usr/bin/ssh",
+            parentSummary: "git (PID 998)",
+            sessionContext: PeerSessionContext(
+                callerKind: "Antigravity",
+                sessionID: "agy:4158f7c7",
+                terminalWindow: "iTerm2 창 #1 · 탭 #1 (ttys000)",
+                workingDirectory: "~/githubs/settlebook",
+                commandSummary: "git push origin main"
+            )
+        )
+
+        // 1) AI auto-sign key signs immediately without toggle ON or manual click, and records AUTO_APPROVED in outbox.
+        let aiID = UUID()
+        let aiResp = await coordinator.enqueueSignRequest(
+            requestID: aiID,
+            keyBlob: aiKey.publicKeyBlob,
+            payload: Data("ai-commit".utf8),
+            peer: peer
+        )
+        if case .signResponse = aiResp {
+        } else {
+            Issue.record("Expected immediate signResponse for auto-sign AI key")
+        }
+        #expect(unlocker.callCount == 0)
+        #expect(try outbox.fetchRecord(id: aiID)?.status == .autoApproved)
+        #expect(try outbox.fetchRecord(id: aiID)?.sessionID == "agy:4158f7c7")
+
+        // 2) Human toggle-click key enqueues 3 requests silently with full metadata.
         let id1 = UUID()
         let id2 = UUID()
         let id3 = UUID()
-
         let task1 = Task {
-            await coordinator.enqueueSignRequest(
-                requestID: id1,
-                keyBlob: signer.metadata.publicKeyBlob,
-                payload: Data("req-1".utf8),
-                peer: peer
-            )
+            await coordinator.enqueueSignRequest(requestID: id1, keyBlob: humanKey.publicKeyBlob, payload: Data("r1".utf8), peer: peer)
         }
         let task2 = Task {
-            await coordinator.enqueueSignRequest(
-                requestID: id2,
-                keyBlob: signer.metadata.publicKeyBlob,
-                payload: Data("req-2".utf8),
-                peer: peer
-            )
+            await coordinator.enqueueSignRequest(requestID: id2, keyBlob: humanKey.publicKeyBlob, payload: Data("r2".utf8), peer: peer)
         }
         let task3 = Task {
-            await coordinator.enqueueSignRequest(
-                requestID: id3,
-                keyBlob: signer.metadata.publicKeyBlob,
-                payload: Data("req-3".utf8),
-                peer: peer
-            )
+            await coordinator.enqueueSignRequest(requestID: id3, keyBlob: humanKey.publicKeyBlob, payload: Data("r3".utf8), peer: peer)
         }
 
         for _ in 0 ..< 50 {
@@ -221,50 +307,81 @@ struct ApprovalQueueAndSessionTests {
         }
         let snap1 = await coordinator.snapshot()
         #expect(snap1.pending.count == 3)
+        #expect(snap1.pending[0].sessionID == "agy:4158f7c7")
+        #expect(snap1.pending[0].terminalWindow == "iTerm2 창 #1 · 탭 #1 (ttys000)")
+        #expect(snap1.pending[0].overviewLine == "settlebook · git push origin main")
         #expect(unlocker.callCount == 0)
 
+        // Approval blocked while toggle is OFF
         let lockedAttempt = await coordinator.approve(requestID: id1)
         if case .failure(.sessionLocked) = lockedAttempt {
         } else {
             Issue.record("Expected .failure(.sessionLocked), got \(lockedAttempt)")
         }
-        #expect(await coordinator.snapshot().pending.count == 3)
 
+        // Reject id2
         await coordinator.reject(requestID: id2)
         #expect(await task2.value == .failure)
-        #expect(unlocker.callCount == 0)
+        #expect(try outbox.fetchRecord(id: id2)?.status == .rejected)
 
-        _ = try await coordinator.unlock(duration: 180)
+        // Duplicate disconnect cancellation on already-rejected id2 is strictly idempotent
+        await coordinator.cancelDisconnectedRequest(id: id2)
+        #expect(try outbox.fetchRecord(id: id2)?.status == .rejected)
+
+        // Turn toggle ON with 1x Touch ID and race 2 concurrent approve clicks on id1: must sign strictly once!
+        _ = try await coordinator.unlockToggle()
         #expect(unlocker.callCount == 1)
 
-        try await coordinator.approve(requestID: id1).get()
+        async let clickA = coordinator.approve(requestID: id1)
+        async let clickB = coordinator.approve(requestID: id1)
+        let (resA, resB) = await (clickA, clickB)
+        let successes = [resA, resB].filter { if case .success = $0 { return true }; return false }.count
+        #expect(successes == 1)
+        #expect(signer.signCount(for: humanKey.id) == 1)
+        #expect(try outbox.fetchRecord(id: id1)?.status == .approved)
+
         try await coordinator.approve(requestID: id3).get()
-        #expect(unlocker.callCount == 1)
+        #expect(signer.signCount(for: humanKey.id) == 2)
+        if case .signResponse = await task1.value {} else { Issue.record("Expected signResponse for r1") }
+        if case .signResponse = await task3.value {} else { Issue.record("Expected signResponse for r3") }
 
-        if case .signResponse = await task1.value {
-        } else {
-            Issue.record("Expected signResponse for req-1")
-        }
-        if case .signResponse = await task3.value {
-        } else {
-            Issue.record("Expected signResponse for req-3")
-        }
-
-        await coordinator.lockNow()
-        #expect(unlocker.latestToken?.isInvalidated == true)
-        let finalSnap = await coordinator.snapshot()
-        #expect(finalSnap.pending.isEmpty)
-        #expect(finalSnap.recentHistory.count == 3)
+        // 3) Startup orphan recovery marks leftover ENQUEUED/SIGNING rows as ABORTED_ON_RESTART.
+        let orphanID = UUID()
+        try outbox.insert(
+            OutboxRecord(
+                id: orphanID,
+                status: .enqueued,
+                keyId: humanKey.id,
+                keyName: humanKey.name,
+                keyFingerprint: humanKey.fingerprint,
+                keyPolicy: .toggleClick,
+                summaryTitle: "SSH 인증",
+                summaryDetail: "git",
+                commandSummary: "git push",
+                workingDirectory: "~/githubs/settlebook",
+                sessionID: "agy:deadbeef",
+                terminalWindow: "iTerm2 창 #1",
+                callerKind: "Antigravity",
+                peerPID: 123,
+                peerLabel: "ssh (PID 123)",
+                createdAt: clock.now(),
+                updatedAt: clock.now()
+            )
+        )
+        let recovered = try outbox.recoverOrphansOnStartup(now: clock.now())
+        #expect(recovered == 1)
+        #expect(try outbox.fetchRecord(id: orphanID)?.status == .abortedOnRestart)
     }
 
     @Test("Queue rejects unknown keys and enforces capacity ceiling Fail-Closed")
     func queueRejectsUnknownKeyAndOverflowCleanly() async throws {
-        let signer = try InMemoryP256Signer(requiresBiometry: false)
+        let signer = try InMemoryP256Signer(approvalPolicy: .toggleClick)
         let session = UnlockSessionManager(unlocker: FakeBiometricUnlocker())
         let coordinator = ApprovalQueueCoordinator(
             signer: signer,
             unlockSession: session,
-            maxPendingRequests: 1
+            maxPendingRequests: 1,
+            resolveITermTitles: false
         )
         let peer = PeerProcessInfo(pid: 1, executableName: "ssh", executablePath: "/usr/bin/ssh")
 
@@ -297,5 +414,24 @@ struct ApprovalQueueAndSessionTests {
 
         await coordinator.reject(requestID: id1)
         _ = await firstTask.value
+    }
+
+    @Test("PeerProcessInspector parses KERN_PROCARGS2 argv/env and iTerm2 coordinates accurately")
+    func peerProcessInspectorPureParsers() {
+        var raw = Data()
+        var argc: Int32 = 3
+        withUnsafeBytes(of: &argc) { raw.append(contentsOf: $0) }
+        raw.append(Data("/usr/bin/git\0\0\0".utf8))
+        raw.append(Data("git\0push\0origin\0".utf8))
+        raw.append(Data("ANTIGRAVITY_CONVERSATION_ID=4158f7c7-c7a6\0ITERM_SESSION_ID=w2t1p0:737D06C9-01AB\0".utf8))
+
+        let (argv, env) = PeerProcessInspector.parseProcArgs2(raw)
+        #expect(argv == ["git", "push", "origin"])
+        #expect(env["ANTIGRAVITY_CONVERSATION_ID"] == "4158f7c7-c7a6")
+        #expect(env["ITERM_SESSION_ID"] == "w2t1p0:737D06C9-01AB")
+
+        let parsed = PeerProcessInspector.parseITermSessionID("w2t1p0:737D06C9-01AB")
+        #expect(parsed.windowCoord == "창 #3 · 탭 #2")
+        #expect(parsed.uuid == "737D06C9-01AB")
     }
 }

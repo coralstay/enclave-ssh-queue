@@ -1,17 +1,17 @@
 // ---
 // title: SSHAgentSocketServer
-// description: POSIX 유닉스 도메인 소켓 기반 OpenSSH 에이전트 서버 (완전 프레임 조립·동시 연결·클라이언트 이탈 감지)
+// description: POSIX 유닉스 도메인 소켓 OpenSSH 에이전트 서버 (self-pipe 이벤트 대기·동시 연결 상한·단일 취소 경로)
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-14'
+// updated_date: '2026-12-17'
 // ---
-// [왜] 외부 패키지 없이 macOS POSIX 유닉스 도메인 소켓(0600)에서 여러 SSH 클라이언트를 동시에 수락하고,
-//   4바이트 분할 읽기 안전성(short read 차단)과 클라이언트 종료 즉시 대기열 자동 회수를 보장해야 한다.
-// [동작] start()로 소켓을 바인드하고 연결마다 전용 스레드/태스크로 프레임을 읽어 ApprovalQueueCoordinator에 전달하며,
-//   대기 중 poll()+MSG_PEEK로 피어 종료(EOF)를 감시해 고아 요청을 즉시 취소한다.
-// [확인] Tests/EnclaveSSHQueueCoreTests에서 실제 ssh-add -L, ssh-keygen -Y sign/verify, 분할 전송, 조기 종료 회수로 검증한다.
+// [왜] 바쁜 50ms 폴링 루프·무제한 스레드 생성·협동 스레드 풀 세마포어 블로킹·이중 취소 호출을 없애고,
+//   4바이트 분할 읽기 안전성과 0ms 승인 깨우기·피어 이탈 즉시 회수를 이벤트 기반으로 보장해야 한다.
+// [동작] 연결당 self-pipe와 clientFD를 poll(-1)로 동시 감시해 승인 응답 시 즉시 깨우고, 연결 상한(64)을 강제하며,
+//   공개키 조회(requestIdentities)는 스레드 안전한 동기 제공자로 직접 응답한다.
+// [확인] Tests/EnclaveSSHQueueCoreTests에서 실제 ssh-add -L, 다중 ssh-keygen -Y sign/verify, 분할 전송, 이탈 회수로 검증한다.
 // [한계] 유닉스 도메인 소켓 경로 길이는 macOS sockaddr_un.sun_path 제한(103바이트) 이내여야 한다.
 
 import Darwin
@@ -38,21 +38,33 @@ public enum SocketServerError: Error, LocalizedError, Sendable {
 }
 
 public final class SSHAgentSocketServer: @unchecked Sendable {
+    public static let defaultMaxConcurrentConnections = 64
+
     public static func defaultSocketURL() -> URL {
         SecureEnclaveKeyStore.defaultBaseDirectory().appendingPathComponent("agent.sock")
     }
 
     public let socketURL: URL
     private let coordinator: ApprovalQueueCoordinator
+    private let identitiesProvider: (@Sendable () -> [SSHPublicIdentity])?
+    private let maxConcurrentConnections: Int
     private let acceptQueue = DispatchQueue(label: "com.coralstay.enclave-ssh-queue.accept")
     private let lock = NSLock()
     private var listenFD: Int32 = -1
     private var isRunning = false
     private var activeClientFDs: Set<Int32> = []
+    private var activeWakeSignals: [ObjectIdentifier: WakePipeSignal] = [:]
 
-    public init(socketURL: URL = SSHAgentSocketServer.defaultSocketURL(), coordinator: ApprovalQueueCoordinator) {
+    public init(
+        socketURL: URL = SSHAgentSocketServer.defaultSocketURL(),
+        coordinator: ApprovalQueueCoordinator,
+        identitiesProvider: (@Sendable () -> [SSHPublicIdentity])? = nil,
+        maxConcurrentConnections: Int = SSHAgentSocketServer.defaultMaxConcurrentConnections
+    ) {
         self.socketURL = socketURL
         self.coordinator = coordinator
+        self.identitiesProvider = identitiesProvider
+        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
     }
 
     public func start() throws {
@@ -100,7 +112,7 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
             throw SocketServerError.syscallFailed("chmod", err)
         }
 
-        guard listen(fd, 64) == 0 else {
+        guard listen(fd, Int32(min(maxConcurrentConnections, 128))) == 0 else {
             let err = errno
             close(fd)
             unlink(path)
@@ -128,11 +140,16 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
         listenFD = -1
         let clients = activeClientFDs
         activeClientFDs.removeAll()
+        let signals = Array(activeWakeSignals.values)
+        activeWakeSignals.removeAll()
         lock.unlock()
 
         if serverFD >= 0 {
             shutdown(serverFD, SHUT_RDWR)
             close(serverFD)
+        }
+        for sig in signals {
+            sig.wake()
         }
         for clientFD in clients {
             shutdown(clientFD, SHUT_RDWR)
@@ -159,7 +176,8 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
 
             lock.lock()
             let stillRunning = isRunning
-            if stillRunning {
+            let underLimit = activeClientFDs.count < maxConcurrentConnections
+            if stillRunning && underLimit {
                 activeClientFDs.insert(clientFD)
             }
             lock.unlock()
@@ -167,6 +185,11 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
             if !stillRunning {
                 close(clientFD)
                 break
+            }
+            if !underLimit {
+                // Fail-closed under connection flood: close excess connection cleanly without spawning a thread.
+                close(clientFD)
+                continue
             }
 
             let peer = PeerProcessInspector.inspect(socketFD: clientFD)
@@ -237,6 +260,10 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
 
         switch request {
         case .requestIdentities:
+            // Fast synchronous read without blocking an OS thread on Swift's cooperative pool.
+            if let provider = identitiesProvider {
+                return .identities(provider())
+            }
             let box = ResponseBox()
             let sem = DispatchSemaphore(value: 0)
             let coord = coordinator
@@ -249,7 +276,7 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
             return box.get() ?? .failure
 
         case let .signRequest(keyBlob, data, _):
-            return awaitSignRequestWithPeerPoll(
+            return awaitSignRequestEventDriven(
                 clientFD: clientFD,
                 keyBlob: keyBlob,
                 payload: data,
@@ -261,13 +288,39 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
         }
     }
 
-    /// Waits for user approval while polling clientFD on this dedicated thread so peer disconnects cancel immediately.
-    private func awaitSignRequestWithPeerPoll(
+    /// Event-driven wait using a self-pipe + poll([clientFD, wakeReadFD], -1): 0% idle CPU, 0ms wakeup, instant EOF detect.
+    private func awaitSignRequestEventDriven(
         clientFD: Int32,
         keyBlob: Data,
         payload: Data,
         peer: PeerProcessInfo
     ) -> SSHAgentResponse? {
+        var pipeFDs: [Int32] = [-1, -1]
+        guard pipe(&pipeFDs) == 0 else {
+            return .failure
+        }
+        let wakeReadFD = pipeFDs[0]
+        let wakeWriteFD = pipeFDs[1]
+        _ = fcntl(wakeReadFD, F_SETFL, O_NONBLOCK)
+        _ = fcntl(wakeWriteFD, F_SETFL, O_NONBLOCK)
+        _ = fcntl(wakeReadFD, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(wakeWriteFD, F_SETFD, FD_CLOEXEC)
+
+        let wakeSignal = WakePipeSignal(writeFD: wakeWriteFD)
+        let signalKey = ObjectIdentifier(wakeSignal)
+
+        lock.lock()
+        activeWakeSignals[signalKey] = wakeSignal
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            activeWakeSignals.removeValue(forKey: signalKey)
+            lock.unlock()
+            wakeSignal.closeWriter()
+            close(wakeReadFD)
+        }
+
         let requestID = UUID()
         let box = ResponseBox()
         let coord = coordinator
@@ -280,6 +333,7 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
                 peer: peer
             )
             box.set(response)
+            wakeSignal.wake()
         }
 
         while true {
@@ -290,32 +344,44 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
             let serverAlive = isRunning
             lock.unlock()
             if !serverAlive {
+                // Single cancellation path: signTask.cancel() triggers onCancel cleanly once.
                 signTask.cancel()
-                Task.detached { await coord.cancelDisconnectedRequest(id: requestID) }
                 return nil
             }
 
-            var pfd = pollfd(fd: clientFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
-            let rc = poll(&pfd, 1, 50)
-            if rc > 0 {
-                if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            var pfds = [
+                pollfd(fd: clientFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
+                pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0),
+            ]
+            let rc = poll(&pfds, 2, -1)
+            if rc < 0 {
+                if errno == EINTR { continue }
+                signTask.cancel()
+                return nil
+            }
+
+            // Drain wake pipe bytes if signalled.
+            if (pfds[1].revents & Int16(POLLIN | POLLHUP)) != 0 {
+                var drain = [UInt8](repeating: 0, count: 16)
+                _ = read(wakeReadFD, &drain, drain.count)
+                if let ready = box.get() {
+                    return ready
+                }
+            }
+
+            // Detect peer disconnect immediately.
+            let clientEvents = pfds[0].revents
+            if (clientEvents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                signTask.cancel()
+                return nil
+            }
+            if (clientEvents & Int16(POLLIN)) != 0 {
+                var peekByte: UInt8 = 0
+                let peekRC = recv(clientFD, &peekByte, 1, MSG_PEEK | MSG_DONTWAIT)
+                if peekRC == 0 {
                     signTask.cancel()
-                    Task.detached { await coord.cancelDisconnectedRequest(id: requestID) }
                     return nil
                 }
-                if (pfd.revents & Int16(POLLIN)) != 0 {
-                    var peekByte: UInt8 = 0
-                    let peekRC = recv(clientFD, &peekByte, 1, MSG_PEEK | MSG_DONTWAIT)
-                    if peekRC == 0 {
-                        signTask.cancel()
-                        Task.detached { await coord.cancelDisconnectedRequest(id: requestID) }
-                        return nil
-                    }
-                }
-            } else if rc < 0 && errno != EINTR {
-                signTask.cancel()
-                Task.detached { await coord.cancelDisconnectedRequest(id: requestID) }
-                return nil
             }
         }
     }
@@ -359,7 +425,6 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
             throw SocketServerError.pathIsNotSocket(path)
         }
 
-        // Probe whether another live agent is already listening on this socket.
         let probeFD = socket(AF_UNIX, SOCK_STREAM, 0)
         if probeFD >= 0 {
             defer { close(probeFD) }
@@ -392,6 +457,34 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
             }
         }
         return addr
+    }
+}
+
+private final class WakePipeSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var writeFD: Int32
+
+    init(writeFD: Int32) {
+        self.writeFD = writeFD
+    }
+
+    func wake() {
+        lock.lock()
+        let fd = writeFD
+        lock.unlock()
+        guard fd >= 0 else { return }
+        var byte: UInt8 = 1
+        _ = write(fd, &byte, 1)
+    }
+
+    func closeWriter() {
+        lock.lock()
+        let fd = writeFD
+        writeFD = -1
+        lock.unlock()
+        if fd >= 0 {
+            close(fd)
+        }
     }
 }
 

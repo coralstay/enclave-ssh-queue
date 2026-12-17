@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-14'
-# updated_date: '2026-12-14'
+# updated_date: '2026-12-17'
 # ---
 # [왜] SwiftPM 빌드·테스트·모듈 캐시 설정·macOS 메뉴바 .app 번들 생성과 헤더/CLI 감사 명령을 단일 진입점으로 고정한다.
 # [동작] build, release, test, app, install, lint 타깃을 제공한다.
@@ -50,14 +50,15 @@ app: release
 		'  <key>CFBundleName</key><string>EnclaveSSHQueue</string>' \
 		'  <key>CFBundleDisplayName</key><string>Enclave SSH Queue</string>' \
 		'  <key>CFBundleIdentifier</key><string>com.coralstay.enclave-ssh-queue</string>' \
-		'  <key>CFBundleVersion</key><string>0.1.0</string>' \
-		'  <key>CFBundleShortVersionString</key><string>0.1.0</string>' \
+		'  <key>CFBundleVersion</key><string>0.2.0</string>' \
+		'  <key>CFBundleShortVersionString</key><string>0.2.0</string>' \
 		'  <key>CFBundleExecutable</key><string>enclave-ssh-queue</string>' \
 		'  <key>CFBundlePackageType</key><string>APPL</string>' \
 		'  <key>LSUIElement</key><true/>' \
+		'  <key>NSAppleEventsUsageDescription</key><string>서명 요청이 발생한 iTerm2 창·탭 이름을 대기열 카드에 표시하기 위해 사용합니다.</string>' \
 		'</dict>' \
 		'</plist>' > $(APP_BUNDLE)/Contents/Info.plist
-	codesign --force --sign - $(APP_BUNDLE)
+	codesign --force --options runtime --sign - $(APP_BUNDLE)
 	@echo "생성 완료: $(APP_BUNDLE) (실행: open $(APP_BUNDLE))"
 
 install-app: app

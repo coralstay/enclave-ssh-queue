@@ -1,24 +1,53 @@
 // ---
 // title: SecureEnclaveKeyStore
-// description: Apple CryptoKit Secure Enclave P-256 키 생성·영속화·하드웨어 서명 및 LocalAuthentication Touch ID 잠금 해제 구현
+// description: Apple Secure Enclave P-256 키 생성·영속화·정책 분리(toggle-click / auto-sign / biometry-timed) 및 Touch ID 해제 구현
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-14'
+// updated_date: '2026-12-17'
 // ---
-// [왜] 개인키 원문을 디스크나 메모리에 절대 노출하지 않고 Apple Secure Enclave 내부에 고정한 채,
-//   유료 Apple Developer 인증서나 제한적 Keychain entitlement 없이도 Touch ID 1회 해제 세션으로 여러 요청을 안전하게 서명해야 한다.
-// [동작] CryptoKit.SecureEnclave.P256.Signing.PrivateKey와 dataRepresentation(하드웨어 암호화 핸들)을 0600 JSON으로 원자 저장하고,
-//   LAContext(evaluateAccessControl + touchIDAuthenticationAllowableReuseDuration)를 전달해 하드웨어 서명을 실행한다.
-// [확인] 호스트 macOS 실측(SecureEnclave.isAvailable == true) 및 단위·통합 테스트(소프트웨어 P-256 테스트 대역 포함)로 검증한다.
-// [한계] dataRepresentation은 키를 생성한 동일 Mac의 Secure Enclave UID에 묶여 있으므로 다른 기기로 이관할 수 없다.
+// [왜] 사람 키(github-auth·git-signing)는 Secure Enclave 비추출 + Touch ID 토글 ON + 클릭 승인으로 보호하고,
+//   AI 에이전트 키(ai-antigravity·ai-claude-code)는 Secure Enclave 비추출 + 대기열 무블로킹 자동 서명으로 분리해야 한다.
+// [동작] KeyApprovalPolicy 3종을 0600 원자 JSON에 보관하고, toggle-click/auto-sign은 [.privateKeyUsage] 하드웨어 키로,
+//   Touch ID 토글 해제는 LAContext.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics)로 1회 검증한다.
+// [확인] 호스트 macOS 실측(SecureEnclave.isAvailable == true) 및 단위·종단간 테스트로 검증한다.
+// [한계] dataRepresentation은 생성한 동일 Mac의 Secure Enclave UID에 묶여 있으므로 다른 기기로 이관할 수 없다.
 
 import CryptoKit
 import Darwin
 import Foundation
 import LocalAuthentication
 import Security
+
+public enum KeyApprovalPolicy: String, Codable, Equatable, CaseIterable, Sendable {
+    /// Human key: Secure Enclave non-exportable + Touch ID toggle ON + explicit mouse click in outbox.
+    case toggleClick = "toggle-click"
+    /// AI agent key: Secure Enclave non-exportable + immediate signing with durable outbox audit log.
+    case autoSign = "auto-sign"
+    /// Legacy hardware biometry ACL (.biometryCurrentSet, macOS 300s firmware cap).
+    case biometryTimed = "biometry-timed"
+
+    public var displayBadge: String {
+        switch self {
+        case .toggleClick: return "Touch ID 토글+클릭"
+        case .autoSign: return "AI 자동 서명"
+        case .biometryTimed: return "Touch ID 5분 제한"
+        }
+    }
+
+    public var requiresManualQueueApproval: Bool {
+        self != .autoSign
+    }
+
+    public var requiresUnlockedSession: Bool {
+        self == .toggleClick || self == .biometryTimed
+    }
+
+    public var requiresHardwareBiometryACL: Bool {
+        self == .biometryTimed
+    }
+}
 
 public enum KeyStoreError: Error, LocalizedError, Sendable {
     case secureEnclaveUnavailable
@@ -43,9 +72,9 @@ public enum KeyStoreError: Error, LocalizedError, Sendable {
         case let .accessControlCreationFailed(detail):
             return "SecAccessControl 생성에 실패했습니다: \(detail)"
         case .biometricTokenRequired:
-            return "생체 인증(Touch ID) 잠금 해제가 필요한 키입니다."
+            return "Touch ID 승인 토글을 먼저 켜야 합니다."
         case .biometricTokenInvalidated:
-            return "잠금 해제 세션이 만료되었거나 잠겼습니다. 다시 Touch ID로 잠금 해제하세요."
+            return "승인 토글이 잠겼거나 만료되었습니다. 다시 Touch ID로 켜 주세요."
         case let .insecureFileOperation(detail):
             return "안전한 파일 작업에 실패했습니다: \(detail)"
         }
@@ -55,15 +84,23 @@ public enum KeyStoreError: Error, LocalizedError, Sendable {
 public final class LAContextAuthToken: AuthSessionToken, @unchecked Sendable {
     private let lock = NSLock()
     private var context: LAContext?
+    public let mode: BiometricAuthMode
 
-    public init(context: LAContext) {
+    public init(context: LAContext, mode: BiometricAuthMode) {
         self.context = context
+        self.mode = mode
     }
 
     public func currentContext() -> LAContext? {
         lock.lock()
         defer { lock.unlock() }
         return context
+    }
+
+    public var isValid: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return context != nil
     }
 
     public func invalidate() {
@@ -78,35 +115,58 @@ public final class LAContextAuthToken: AuthSessionToken, @unchecked Sendable {
 public struct MacOSBiometricUnlocker: BiometricUnlocker {
     public init() {}
 
-    public func unlock(duration: TimeInterval, reason: String) async throws -> any AuthSessionToken {
-        var cfError: Unmanaged<CFError>?
-        guard let acl = SecAccessControlCreateWithFlags(
-            nil,
-            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            [.privateKeyUsage, .biometryCurrentSet],
-            &cfError
-        ) else {
-            let detail = cfError?.takeRetainedValue().localizedDescription ?? "unknown"
-            throw KeyStoreError.accessControlCreationFailed(detail)
-        }
-
+    public func unlock(mode: BiometricAuthMode, reason: String) async throws -> any AuthSessionToken {
         let context = LAContext()
         context.localizedReason = reason
         context.localizedCancelTitle = "취소"
-        context.touchIDAuthenticationAllowableReuseDuration = min(
-            duration,
-            LATouchIDAuthenticationMaximumAllowableReuseDuration
-        )
-        let token = LAContextAuthToken(context: context)
 
-        return try await withCheckedThrowingContinuation { continuation in
-            context.evaluateAccessControl(acl, operation: .useKeySign, localizedReason: reason) { success, error in
-                if success {
-                    continuation.resume(returning: token)
-                } else {
-                    token.invalidate()
-                    let message = error?.localizedDescription ?? "Touch ID 인증이 취소되었거나 실패했습니다."
-                    continuation.resume(throwing: UnlockSessionError.authenticationFailed(message))
+        switch mode {
+        case .toggle:
+            // Pure physical Touch ID verification (falls back to device owner auth if biometry unavailable).
+            // Also allow maximum 300s hardware reuse so hybrid biometry-timed keys share the same unlock window.
+            context.touchIDAuthenticationAllowableReuseDuration = LATouchIDAuthenticationMaximumAllowableReuseDuration
+            var authError: NSError?
+            let policy: LAPolicy = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError)
+                ? .deviceOwnerAuthenticationWithBiometrics
+                : .deviceOwnerAuthentication
+            let token = LAContextAuthToken(context: context, mode: mode)
+            return try await withCheckedThrowingContinuation { continuation in
+                context.evaluatePolicy(policy, localizedReason: reason) { success, error in
+                    if success {
+                        continuation.resume(returning: token)
+                    } else {
+                        token.invalidate()
+                        let message = error?.localizedDescription ?? "Touch ID 인증이 취소되었거나 실패했습니다."
+                        continuation.resume(throwing: UnlockSessionError.authenticationFailed(message))
+                    }
+                }
+            }
+
+        case let .timed(duration):
+            var cfError: Unmanaged<CFError>?
+            guard let acl = SecAccessControlCreateWithFlags(
+                nil,
+                kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                [.privateKeyUsage, .biometryCurrentSet],
+                &cfError
+            ) else {
+                let detail = cfError?.takeRetainedValue().localizedDescription ?? "unknown"
+                throw KeyStoreError.accessControlCreationFailed(detail)
+            }
+            context.touchIDAuthenticationAllowableReuseDuration = min(
+                duration,
+                LATouchIDAuthenticationMaximumAllowableReuseDuration
+            )
+            let token = LAContextAuthToken(context: context, mode: mode)
+            return try await withCheckedThrowingContinuation { continuation in
+                context.evaluateAccessControl(acl, operation: .useKeySign, localizedReason: reason) { success, error in
+                    if success {
+                        continuation.resume(returning: token)
+                    } else {
+                        token.invalidate()
+                        let message = error?.localizedDescription ?? "Touch ID 인증이 취소되었거나 실패했습니다."
+                        continuation.resume(throwing: UnlockSessionError.authenticationFailed(message))
+                    }
                 }
             }
         }
@@ -117,15 +177,27 @@ public struct StoredEnclaveKeyRecord: Codable, Equatable, Sendable {
     public let id: UUID
     public let name: String
     public let requiresBiometry: Bool
+    public let approvalPolicy: KeyApprovalPolicy
     public let publicKeyBlobBase64: String
     public let publicKeyOpenSSH: String
     public let enclaveDataRepresentationBase64: String
     public let createdAt: Date
 
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case requiresBiometry
+        case approvalPolicy
+        case publicKeyBlobBase64
+        case publicKeyOpenSSH
+        case enclaveDataRepresentationBase64
+        case createdAt
+    }
+
     public init(
         id: UUID,
         name: String,
-        requiresBiometry: Bool,
+        approvalPolicy: KeyApprovalPolicy,
         publicKeyBlobBase64: String,
         publicKeyOpenSSH: String,
         enclaveDataRepresentationBase64: String,
@@ -133,11 +205,29 @@ public struct StoredEnclaveKeyRecord: Codable, Equatable, Sendable {
     ) {
         self.id = id
         self.name = name
-        self.requiresBiometry = requiresBiometry
+        self.approvalPolicy = approvalPolicy
+        self.requiresBiometry = approvalPolicy.requiresHardwareBiometryACL
         self.publicKeyBlobBase64 = publicKeyBlobBase64
         self.publicKeyOpenSSH = publicKeyOpenSSH
         self.enclaveDataRepresentationBase64 = enclaveDataRepresentationBase64
         self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        let legacyBiometry = try c.decodeIfPresent(Bool.self, forKey: .requiresBiometry) ?? false
+        self.requiresBiometry = legacyBiometry
+        if let decodedPolicy = try c.decodeIfPresent(KeyApprovalPolicy.self, forKey: .approvalPolicy) {
+            self.approvalPolicy = decodedPolicy
+        } else {
+            self.approvalPolicy = legacyBiometry ? .biometryTimed : .toggleClick
+        }
+        self.publicKeyBlobBase64 = try c.decode(String.self, forKey: .publicKeyBlobBase64)
+        self.publicKeyOpenSSH = try c.decode(String.self, forKey: .publicKeyOpenSSH)
+        self.enclaveDataRepresentationBase64 = try c.decode(String.self, forKey: .enclaveDataRepresentationBase64)
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
     }
 
     public func toMetadata() throws -> ManagedKeyMetadata {
@@ -150,7 +240,7 @@ public struct StoredEnclaveKeyRecord: Codable, Equatable, Sendable {
             fingerprint: OpenSSHECDSA.fingerprintSHA256(publicKeyBlob: blob),
             publicKeyBlob: blob,
             publicKeyOpenSSH: publicKeyOpenSSH,
-            requiresBiometry: requiresBiometry,
+            approvalPolicy: approvalPolicy,
             createdAt: createdAt
         )
     }
@@ -165,12 +255,14 @@ public final class SecureEnclaveKeyStore: HardwareKeySigner, @unchecked Sendable
         return appSupport.appendingPathComponent("enclave-ssh-queue", isDirectory: true)
     }
 
+    public let baseDirectory: URL
     public let keysDirectory: URL
     private let lock = NSLock()
     private var recordsByID: [UUID: StoredEnclaveKeyRecord] = [:]
     private var metadataByID: [UUID: ManagedKeyMetadata] = [:]
 
     public init(baseDirectory: URL = SecureEnclaveKeyStore.defaultBaseDirectory()) throws {
+        self.baseDirectory = baseDirectory
         self.keysDirectory = baseDirectory.appendingPathComponent("keys", isDirectory: true)
         try Self.ensurePrivateDirectory(baseDirectory)
         try Self.ensurePrivateDirectory(keysDirectory)
@@ -203,7 +295,10 @@ public final class SecureEnclaveKeyStore: HardwareKeySigner, @unchecked Sendable
         lock.unlock()
     }
 
-    public func createKey(name: String, requiresBiometry: Bool = true) throws -> ManagedKeyMetadata {
+    public func createKey(
+        name: String,
+        approvalPolicy: KeyApprovalPolicy = .toggleClick
+    ) throws -> ManagedKeyMetadata {
         try Self.validateKeyName(name)
         guard SecureEnclave.isAvailable else {
             throw KeyStoreError.secureEnclaveUnavailable
@@ -216,7 +311,7 @@ public final class SecureEnclaveKeyStore: HardwareKeySigner, @unchecked Sendable
             throw KeyStoreError.duplicateKeyName(name)
         }
 
-        let flags: SecAccessControlCreateFlags = requiresBiometry
+        let flags: SecAccessControlCreateFlags = approvalPolicy.requiresHardwareBiometryACL
             ? [.privateKeyUsage, .biometryCurrentSet]
             : [.privateKeyUsage]
         var cfError: Unmanaged<CFError>?
@@ -243,7 +338,7 @@ public final class SecureEnclaveKeyStore: HardwareKeySigner, @unchecked Sendable
         let record = StoredEnclaveKeyRecord(
             id: UUID(),
             name: name,
-            requiresBiometry: requiresBiometry,
+            approvalPolicy: approvalPolicy,
             publicKeyBlobBase64: publicKeyBlob.base64EncodedString(),
             publicKeyOpenSSH: openSSHLine,
             enclaveDataRepresentationBase64: privateKey.dataRepresentation.base64EncodedString(),
@@ -310,18 +405,33 @@ public final class SecureEnclaveKeyStore: HardwareKeySigner, @unchecked Sendable
     }
 
     public func sign(keyId: UUID, payload: Data, authToken: (any AuthSessionToken)?) throws -> Data {
+        let record: StoredEnclaveKeyRecord
         lock.lock()
-        defer { lock.unlock() }
-
-        guard let record = recordsByID[keyId] else {
+        guard let found = recordsByID[keyId] else {
+            lock.unlock()
             throw KeyStoreError.keyNotFound(keyId.uuidString)
         }
+        record = found
+        lock.unlock()
+
         guard let repData = Data(base64Encoded: record.enclaveDataRepresentationBase64) else {
             throw KeyStoreError.insecureFileOperation("손상된 Secure Enclave 핸들 데이터")
         }
 
         var context: LAContext?
-        if record.requiresBiometry {
+        switch record.approvalPolicy {
+        case .autoSign:
+            context = nil
+        case .toggleClick:
+            // App-level Touch ID toggle gate must be ON; hardware key itself uses [.privateKeyUsage] (no 300s cap).
+            guard let laToken = authToken as? LAContextAuthToken else {
+                throw KeyStoreError.biometricTokenRequired
+            }
+            guard laToken.isValid else {
+                throw KeyStoreError.biometricTokenInvalidated
+            }
+            context = nil
+        case .biometryTimed:
             guard let laToken = authToken as? LAContextAuthToken else {
                 throw KeyStoreError.biometricTokenRequired
             }

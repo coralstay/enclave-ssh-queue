@@ -1,15 +1,16 @@
 // ---
 // title: MenuBarAgentApp
-// description: macOS NSStatusBar 메뉴바 아이콘·배지 카운터·NSPopover 및 SSH 에이전트 소켓 서버 수명주기 컨트롤러
+// description: macOS 메뉴바 아이콘·토글 상태 배지·NSPopover 자동 복원·화면 잠금 자동 OFF 및 소켓 서버 수명주기 컨트롤러
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-14'
+// updated_date: '2026-12-17'
 // ---
-// [왜] 별도 Xcode 프로젝트 없이 순수 SwiftPM 바이너리나 .app 번들에서 Dock 아이콘 없이 상주하며
-//   메뉴바 배지로 대기 중인 서명 요청 수를 즉시 알리고 클릭 시 승인 팝오버를 열어야 한다.
-// [동작] NSApplication(.accessory) 실행 시 SSHAgentSocketServer를 시작하고 NSStatusItem·NSPopover·SIGINT/SIGTERM 정리를 관리한다.
+// [왜] Dock 아이콘 없이 상주하면서 대기열 요청 수와 Touch ID 토글 ON/OFF 상태를 메뉴바에 표시하고,
+//   Touch ID 창 종료 직후 팝오버 자동 복원과 macOS 화면 잠금·잠자기 시 토글 자동 OFF를 보장해야 한다.
+// [동작] OutboxStore(SQLite WAL)·ApprovalQueueCoordinator·SSHAgentSocketServer를 조립하고
+//   DistributedNotificationCenter(screenIsLocked)와 NSWorkspace 잠자기 알림을 구독한다.
 // [확인] swift build 컴파일 및 호스트 macOS에서 enclave-ssh-queue serve 기동으로 검증한다.
 // [한계] macOS GUI 로그인 세션(WindowServer)이 연결된 환경에서만 serve GUI 모드가 동작한다.
 
@@ -24,12 +25,15 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
     private let socketURL: URL
     private let openOnStart: Bool
 
+    private var outboxStore: OutboxStore?
     private var coordinator: ApprovalQueueCoordinator?
     private var server: SSHAgentSocketServer?
     private var viewModel: QueueViewModel?
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var signalSources: [DispatchSourceSignal] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     init(keyStore: SecureEnclaveKeyStore, socketURL: URL, openOnStart: Bool) {
         self.keyStore = keyStore
@@ -39,9 +43,28 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let dbURL = OutboxStore.defaultDatabaseURL(baseDirectory: keyStore.baseDirectory)
+        let store: OutboxStore?
+        do {
+            store = try OutboxStore(databasePath: dbURL.path)
+        } catch {
+            fputs("경고: 아웃박스 SQLite 초기화 실패(메모리 모드로 계속): \(error.localizedDescription)\n", stderr)
+            store = nil
+        }
+        self.outboxStore = store
+
         let unlockSession = UnlockSessionManager(unlocker: MacOSBiometricUnlocker())
-        let coordinator = ApprovalQueueCoordinator(signer: keyStore, unlockSession: unlockSession)
-        let server = SSHAgentSocketServer(socketURL: socketURL, coordinator: coordinator)
+        let coordinator = ApprovalQueueCoordinator(
+            signer: keyStore,
+            unlockSession: unlockSession,
+            outboxStore: store
+        )
+        let keyStoreRef = keyStore
+        let server = SSHAgentSocketServer(
+            socketURL: socketURL,
+            coordinator: coordinator,
+            identitiesProvider: { keyStoreRef.listIdentities() }
+        )
 
         do {
             try server.start()
@@ -59,22 +82,30 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         if let button = statusItem.button {
             button.target = self
             button.action = #selector(togglePopover(_:))
-            button.toolTip = "enclave-ssh-queue — Secure Enclave 클릭 승인 대기열"
+            button.toolTip = "enclave-ssh-queue — Secure Enclave 아웃박스 · Touch ID 토글 승인"
         }
 
         let vm = QueueViewModel(
             coordinator: coordinator,
             keyStore: keyStore,
-            socketPath: socketURL.path
-        ) { [weak self] pendingCount, unlockState in
-            self?.updateStatusItem(pendingCount: pendingCount, unlockState: unlockState)
-        }
+            socketPath: socketURL.path,
+            outboxPath: dbURL.path,
+            onMenuBarStateChange: { [weak self] pendingCount, unlockState in
+                self?.updateStatusItem(pendingCount: pendingCount, unlockState: unlockState)
+            },
+            onUnlockCompleted: { [weak self] in
+                // Re-open popover automatically if macOS Touch ID sheet dismissed the transient popover.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                    self?.ensurePopoverShown()
+                }
+            }
+        )
         self.viewModel = vm
 
         let pop = NSPopover()
         pop.behavior = .transient
         pop.delegate = self
-        pop.contentSize = NSSize(width: 440, height: 540)
+        pop.contentSize = NSSize(width: 490, height: 600)
         pop.contentViewController = NSHostingController(
             rootView: QueuePopoverView(viewModel: vm) { [weak self] in
                 self?.gracefulQuit()
@@ -84,9 +115,10 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
 
         updateStatusItem(
             pendingCount: 0,
-            unlockState: UnlockSessionState(isUnlocked: false, isAuthenticating: false, expiresAt: nil, remainingSeconds: 0)
+            unlockState: UnlockSessionState(isUnlocked: false, isAuthenticating: false)
         )
         installSignalHandlers()
+        installScreenLockObservers()
 
         fputs("enclave-ssh-queue 실행 중 — SSH_AUTH_SOCK=\(socketURL.path)\n", stderr)
 
@@ -98,6 +130,15 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for obs in distributedObservers {
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+        distributedObservers.removeAll()
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+
         viewModel?.shutdown()
         if let coordinator {
             Task { await coordinator.lockNow() }
@@ -114,6 +155,14 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            viewModel?.reloadKeys()
+            showPopover()
+        }
+    }
+
+    private func ensurePopoverShown() {
+        guard let popover else { return }
+        if !popover.isShown {
             showPopover()
         }
     }
@@ -131,12 +180,45 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         button.imagePosition = .imageLeading
 
         if unlockState.isUnlocked {
-            let mm = unlockState.remainingSeconds / 60
-            let ss = unlockState.remainingSeconds % 60
-            let timerText = String(format: "%d:%02d", mm, ss)
-            button.title = pendingCount > 0 ? " \(pendingCount) · \(timerText)" : " \(timerText)"
+            if unlockState.isToggleMode {
+                button.title = pendingCount > 0 ? " ON · \(pendingCount)" : " ON"
+            } else {
+                let mm = unlockState.remainingSeconds / 60
+                let ss = unlockState.remainingSeconds % 60
+                let timerText = String(format: "%d:%02d", mm, ss)
+                button.title = pendingCount > 0 ? " \(pendingCount) · \(timerText)" : " \(timerText)"
+            }
         } else {
             button.title = pendingCount > 0 ? " \(pendingCount)" : ""
+        }
+    }
+
+    private func installScreenLockObservers() {
+        let distCenter = DistributedNotificationCenter.default()
+        for name in [
+            NSNotification.Name("com.apple.screenIsLocked"),
+            NSNotification.Name("com.apple.screensaver.didstart")
+        ] {
+            let obs = distCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.viewModel?.handleScreenLockedOrSlept()
+                }
+            }
+            distributedObservers.append(obs)
+        }
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ] {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.viewModel?.handleScreenLockedOrSlept()
+                }
+            }
+            workspaceObservers.append(obs)
         }
     }
 

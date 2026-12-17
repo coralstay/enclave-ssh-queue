@@ -1,17 +1,18 @@
 // ---
 // title: ApprovalQueue
-// description: SSH 서명 요청 FIFO 승인 대기열, 피어 연결 끊김 자동 회수, 감사 이력 및 잠금 세션 연동 코디네이터
+// description: 트랜잭션 아웃박스 기반 SSH 서명 승인 코디네이터 (AI 자동 서명 분리·단일 점유·액터 밖 직렬 하드웨어 서명·세션/창 메타데이터)
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-14'
+// updated_date: '2026-12-17'
 // ---
-// [왜] SSH 서명 요청이 들어올 때 Touch ID를 자동 팝업하지 않고 대기열에 안전하게 적재한 뒤,
-//   사용자가 잠금 해제 후 마우스 클릭으로 개별·일괄 승인하거나 거절할 수 있게 하고, 끊긴 클라이언트는 즉시 회수해야 한다.
-// [동작] ApprovalQueueCoordinator 액터가 대기 요청과 continuation을 관리하며 승인 시 HardwareKeySigner로 서명해 응답한다.
-// [확인] Tests/EnclaveSSHQueueCoreTests에서 다중 동시 요청, 선택 승인·거절, 잠금 상태 거부, 피어 이탈 회수를 검증한다.
-// [한계] 동시 대기 요청 상한 64건, 최근 감사 이력 100건으로 메모리를 고정한다.
+// [왜] 다중 SSH 서명 요청이 몰릴 때 Touch ID 자동 팝업 교착을 원천 차단하고, 사람 키는 아웃박스 적재 후
+//   토글 ON + 마우스 클릭으로 정확히 1회만 서명하며, AI 키는 대기열 블로킹 없이 즉시 서명하되 감사 원장을 남겨야 한다.
+// [동작] OutboxStore(SQLite WAL)에 ENQUEUED -> SIGNING -> APPROVED/FAILED 전이를 원자 기록하고,
+//   실제 Secure Enclave 하드웨어 서명은 액터 밖 전용 직렬 큐에서 실행해 협동 스레드 풀 블로킹을 차단한다.
+// [확인] Tests/EnclaveSSHQueueCoreTests에서 동시 다중 요청, 중복 클릭 단일 서명, AI 자동 서명, 이탈 멱등성, 재시작 복구를 검증한다.
+// [한계] 동시 수동 대기 요청 상한 64건, UI 표시 최근 감사 이력 100건으로 메모리를 고정한다.
 
 import Foundation
 
@@ -20,17 +21,20 @@ public struct PeerProcessInfo: Equatable, Sendable {
     public let executableName: String
     public let executablePath: String
     public let parentSummary: String
+    public let sessionContext: PeerSessionContext
 
     public init(
         pid: Int32,
         executableName: String,
         executablePath: String,
-        parentSummary: String = ""
+        parentSummary: String = "",
+        sessionContext: PeerSessionContext = PeerSessionContext()
     ) {
         self.pid = pid
         self.executableName = executableName
         self.executablePath = executablePath
         self.parentSummary = parentSummary
+        self.sessionContext = sessionContext
     }
 
     public var displayLabel: String {
@@ -47,9 +51,32 @@ public struct ManagedKeyMetadata: Equatable, Sendable, Identifiable {
     public let fingerprint: String
     public let publicKeyBlob: Data
     public let publicKeyOpenSSH: String
-    public let requiresBiometry: Bool
+    public let approvalPolicy: KeyApprovalPolicy
     public let createdAt: Date
 
+    public var requiresBiometry: Bool {
+        approvalPolicy.requiresUnlockedSession
+    }
+
+    public init(
+        id: UUID,
+        name: String,
+        fingerprint: String,
+        publicKeyBlob: Data,
+        publicKeyOpenSSH: String,
+        approvalPolicy: KeyApprovalPolicy = .toggleClick,
+        createdAt: Date
+    ) {
+        self.id = id
+        self.name = name
+        self.fingerprint = fingerprint
+        self.publicKeyBlob = publicKeyBlob
+        self.publicKeyOpenSSH = publicKeyOpenSSH
+        self.approvalPolicy = approvalPolicy
+        self.createdAt = createdAt
+    }
+
+    /// Backward-compatible convenience initializer.
     public init(
         id: UUID,
         name: String,
@@ -59,13 +86,15 @@ public struct ManagedKeyMetadata: Equatable, Sendable, Identifiable {
         requiresBiometry: Bool,
         createdAt: Date
     ) {
-        self.id = id
-        self.name = name
-        self.fingerprint = fingerprint
-        self.publicKeyBlob = publicKeyBlob
-        self.publicKeyOpenSSH = publicKeyOpenSSH
-        self.requiresBiometry = requiresBiometry
-        self.createdAt = createdAt
+        self.init(
+            id: id,
+            name: name,
+            fingerprint: fingerprint,
+            publicKeyBlob: publicKeyBlob,
+            publicKeyOpenSSH: publicKeyOpenSSH,
+            approvalPolicy: requiresBiometry ? .toggleClick : .autoSign,
+            createdAt: createdAt
+        )
     }
 }
 
@@ -81,48 +110,106 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
     public let keyId: UUID
     public let keyName: String
     public let keyFingerprint: String
-    public let requiresBiometry: Bool
+    public let approvalPolicy: KeyApprovalPolicy
     public let payloadSummary: SSHSignPayloadSummary
     public let peer: PeerProcessInfo
+    public let terminalWindow: String
     public let createdAt: Date
+
+    public var requiresBiometry: Bool {
+        approvalPolicy.requiresUnlockedSession
+    }
+
+    public var callerKind: String { peer.sessionContext.callerKind }
+    public var sessionID: String { peer.sessionContext.sessionID }
+    public var workingDirectory: String { peer.sessionContext.workingDirectory }
+    public var commandSummary: String { peer.sessionContext.commandSummary }
+
+    public var overviewLine: String {
+        var parts: [String] = []
+        if !workingDirectory.isEmpty {
+            let repoName = URL(fileURLWithPath: workingDirectory).lastPathComponent
+            parts.append(repoName.isEmpty ? workingDirectory : repoName)
+        }
+        if !commandSummary.isEmpty {
+            parts.append(commandSummary)
+        } else {
+            parts.append(payloadSummary.detailText)
+        }
+        return parts.joined(separator: " · ")
+    }
 
     public init(
         id: UUID,
         keyId: UUID,
         keyName: String,
         keyFingerprint: String,
-        requiresBiometry: Bool,
+        approvalPolicy: KeyApprovalPolicy,
         payloadSummary: SSHSignPayloadSummary,
         peer: PeerProcessInfo,
+        terminalWindow: String? = nil,
         createdAt: Date
     ) {
         self.id = id
         self.keyId = keyId
         self.keyName = keyName
         self.keyFingerprint = keyFingerprint
-        self.requiresBiometry = requiresBiometry
+        self.approvalPolicy = approvalPolicy
         self.payloadSummary = payloadSummary
         self.peer = peer
+        self.terminalWindow = terminalWindow ?? peer.sessionContext.terminalWindow
         self.createdAt = createdAt
+    }
+
+    public func withTerminalWindow(_ updatedTitle: String) -> PendingSignRequest {
+        PendingSignRequest(
+            id: id,
+            keyId: keyId,
+            keyName: keyName,
+            keyFingerprint: keyFingerprint,
+            approvalPolicy: approvalPolicy,
+            payloadSummary: payloadSummary,
+            peer: peer,
+            terminalWindow: updatedTitle,
+            createdAt: createdAt
+        )
     }
 }
 
 public enum DecisionOutcome: Equatable, Sendable {
     case approved
+    case autoApproved
     case rejected
     case clientDisconnected
+    case abortedOnRestart
     case signingFailed(String)
 
     public var label: String {
         switch self {
         case .approved:
             return "승인됨"
+        case .autoApproved:
+            return "자동 승인(AI)"
         case .rejected:
             return "거절됨"
         case .clientDisconnected:
             return "클라이언트 종료"
+        case .abortedOnRestart:
+            return "재시작 회수"
         case let .signingFailed(message):
             return "서명 실패: \(message)"
+        }
+    }
+
+    public static func from(outboxStatus: OutboxStatus, failureReason: String?) -> DecisionOutcome {
+        switch outboxStatus {
+        case .approved: return .approved
+        case .autoApproved: return .autoApproved
+        case .rejected: return .rejected
+        case .disconnected: return .clientDisconnected
+        case .abortedOnRestart: return .abortedOnRestart
+        case .failed: return .signingFailed(failureReason ?? "알 수 없는 오류")
+        case .enqueued, .signing: return .abortedOnRestart
         }
     }
 }
@@ -133,6 +220,10 @@ public struct AuditLogEntry: Identifiable, Equatable, Sendable {
     public let outcome: DecisionOutcome
     public let keyName: String
     public let payloadBadge: String
+    public let overviewText: String
+    public let callerKind: String
+    public let sessionID: String
+    public let terminalWindow: String
     public let peerLabel: String
 
     public init(
@@ -141,6 +232,10 @@ public struct AuditLogEntry: Identifiable, Equatable, Sendable {
         outcome: DecisionOutcome,
         keyName: String,
         payloadBadge: String,
+        overviewText: String = "",
+        callerKind: String = "",
+        sessionID: String = "",
+        terminalWindow: String = "",
         peerLabel: String
     ) {
         self.id = id
@@ -148,7 +243,36 @@ public struct AuditLogEntry: Identifiable, Equatable, Sendable {
         self.outcome = outcome
         self.keyName = keyName
         self.payloadBadge = payloadBadge
+        self.overviewText = overviewText
+        self.callerKind = callerKind
+        self.sessionID = sessionID
+        self.terminalWindow = terminalWindow
         self.peerLabel = peerLabel
+    }
+
+    public static func from(record: OutboxRecord) -> AuditLogEntry {
+        var parts: [String] = []
+        if !record.workingDirectory.isEmpty {
+            let repoName = URL(fileURLWithPath: record.workingDirectory).lastPathComponent
+            parts.append(repoName.isEmpty ? record.workingDirectory : repoName)
+        }
+        if !record.commandSummary.isEmpty {
+            parts.append(record.commandSummary)
+        } else if !record.summaryDetail.isEmpty {
+            parts.append(record.summaryDetail)
+        }
+        return AuditLogEntry(
+            id: record.id,
+            timestamp: record.updatedAt,
+            outcome: DecisionOutcome.from(outboxStatus: record.status, failureReason: record.failureReason),
+            keyName: record.keyName,
+            payloadBadge: record.summaryTitle,
+            overviewText: parts.joined(separator: " · "),
+            callerKind: record.callerKind,
+            sessionID: record.sessionID,
+            terminalWindow: record.terminalWindow,
+            peerLabel: record.peerLabel
+        )
     }
 }
 
@@ -179,34 +303,51 @@ public actor ApprovalQueueCoordinator {
     public static let defaultMaxHistoryEntries = 100
 
     private struct QueuedEntry {
-        let request: PendingSignRequest
+        var request: PendingSignRequest
         let payload: Data
         let continuation: CheckedContinuation<SSHAgentResponse, Never>
     }
 
     private let signer: any HardwareKeySigner
     private let unlockSession: UnlockSessionManager
+    private let outboxStore: OutboxStore?
     private let maxPendingRequests: Int
     private let maxHistoryEntries: Int
     private let clock: @Sendable () -> Date
+    private let resolveITermTitles: Bool
+    /// Dedicated serial queue so blocking Secure Enclave IPC never stalls Swift's cooperative pool.
+    private let hardwareSignQueue = DispatchQueue(label: "com.coralstay.enclave-ssh-queue.hardware-sign")
 
     private var queue: [QueuedEntry] = []
     private var preCancelledIDs: Set<UUID> = []
+    private var resolvedIDsOrder: [UUID] = []
+    private var resolvedIDsSet: Set<UUID> = []
     private var history: [AuditLogEntry] = []
     private var observers: [UUID: @Sendable (QueueSnapshot) -> Void] = [:]
 
     public init(
         signer: any HardwareKeySigner,
         unlockSession: UnlockSessionManager,
+        outboxStore: OutboxStore? = nil,
         maxPendingRequests: Int = ApprovalQueueCoordinator.defaultMaxPendingRequests,
         maxHistoryEntries: Int = ApprovalQueueCoordinator.defaultMaxHistoryEntries,
+        resolveITermTitles: Bool = true,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.signer = signer
         self.unlockSession = unlockSession
+        self.outboxStore = outboxStore
         self.maxPendingRequests = maxPendingRequests
         self.maxHistoryEntries = maxHistoryEntries
+        self.resolveITermTitles = resolveITermTitles
         self.clock = clock
+
+        if let outboxStore {
+            _ = try? outboxStore.recoverOrphansOnStartup(now: clock())
+            if let persisted = try? outboxStore.fetchRecentCompleted(limit: maxHistoryEntries) {
+                self.history = persisted.map { AuditLogEntry.from(record: $0) }
+            }
+        }
     }
 
     public func addObserver(_ handler: @escaping @Sendable (QueueSnapshot) -> Void) async -> UUID {
@@ -238,6 +379,14 @@ public actor ApprovalQueueCoordinator {
         )
     }
 
+    /// Enables indefinite manual-toggle approval mode (1x Touch ID).
+    public func unlockToggle() async throws -> UnlockSessionState {
+        let state = try await unlockSession.unlockToggle()
+        await notifyObservers()
+        return state
+    }
+
+    /// Backward-compatible timed unlock for legacy biometry-timed keys.
     public func unlock(duration: TimeInterval) async throws -> UnlockSessionState {
         let state = try await unlockSession.unlock(duration: duration)
         await notifyObservers()
@@ -249,7 +398,7 @@ public actor ApprovalQueueCoordinator {
         await notifyObservers()
     }
 
-    /// Suspends the caller until the user approves, rejects, or the peer disconnects.
+    /// Suspends manual-approval keys in the durable outbox; immediately signs auto-sign AI keys with audit logging.
     public func enqueueSignRequest(
         requestID: UUID = UUID(),
         keyBlob: Data,
@@ -259,42 +408,73 @@ public actor ApprovalQueueCoordinator {
         guard let key = signer.lookupKey(publicKeyBlob: keyBlob) else {
             return .failure
         }
-        guard queue.count < maxPendingRequests else {
-            recordHistory(
-                outcome: .signingFailed("대기열 상한(\(maxPendingRequests)) 초과"),
-                keyName: key.name,
-                payloadBadge: SSHPayloadInspector.inspect(payload).badgeTitle,
-                peerLabel: peer.displayLabel
-            )
-            await notifyObservers()
-            return .failure
-        }
 
         let summary = SSHPayloadInspector.inspect(payload)
+        let now = clock()
         let pendingRequest = PendingSignRequest(
             id: requestID,
             keyId: key.id,
             keyName: key.name,
             keyFingerprint: key.fingerprint,
-            requiresBiometry: key.requiresBiometry,
+            approvalPolicy: key.approvalPolicy,
             payloadSummary: summary,
             peer: peer,
-            createdAt: clock()
+            createdAt: now
         )
+
+        // Fast path for AI auto-sign keys: execute hardware signing off-actor immediately and log to durable outbox.
+        if key.approvalPolicy == .autoSign {
+            let signingRecord = makeOutboxRecord(from: pendingRequest, status: .signing, at: now)
+            try? outboxStore?.insert(signingRecord)
+            do {
+                let signatureBlob = try await performHardwareSignOffActor(
+                    keyId: key.id,
+                    payload: payload,
+                    authToken: nil
+                )
+                let doneAt = clock()
+                _ = try? outboxStore?.completeAutoApproved(id: requestID, at: doneAt)
+                markResolved(requestID)
+                recordHistory(from: pendingRequest, outcome: .autoApproved, at: doneAt)
+                await notifyObservers()
+                return .signResponse(signatureBlob: signatureBlob)
+            } catch {
+                let failAt = clock()
+                let msg = error.localizedDescription
+                _ = try? outboxStore?.completeFailed(id: requestID, reason: msg, at: failAt)
+                markResolved(requestID)
+                recordHistory(from: pendingRequest, outcome: .signingFailed(msg), at: failAt)
+                await notifyObservers()
+                return .failure
+            }
+        }
+
+        // Manual outbox queue path (toggle-click / biometry-timed): never triggers automatic Touch ID popups.
+        guard queue.count < maxPendingRequests else {
+            let msg = "대기열 상한(\(maxPendingRequests)) 초과"
+            let failRecord = makeOutboxRecord(from: pendingRequest, status: .failed, at: now, failureReason: msg)
+            try? outboxStore?.insert(failRecord)
+            markResolved(requestID)
+            recordHistory(from: pendingRequest, outcome: .signingFailed(msg), at: now)
+            await notifyObservers()
+            return .failure
+        }
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 if Task.isCancelled || preCancelledIDs.remove(requestID) != nil {
+                    let discRecord = makeOutboxRecord(from: pendingRequest, status: .disconnected, at: now)
+                    try? outboxStore?.insert(discRecord)
+                    markResolved(requestID)
                     continuation.resume(returning: .failure)
-                    recordHistory(
-                        outcome: .clientDisconnected,
-                        keyName: key.name,
-                        payloadBadge: summary.badgeTitle,
-                        peerLabel: peer.displayLabel
-                    )
+                    recordHistory(from: pendingRequest, outcome: .clientDisconnected, at: now)
                     Task { await self.notifyObservers() }
                     return
                 }
+
+                let enqueuedRecord = makeOutboxRecord(from: pendingRequest, status: .enqueued, at: now)
+                try? outboxStore?.insert(enqueuedRecord)
+
                 let entry = QueuedEntry(
                     request: pendingRequest,
                     payload: payload,
@@ -302,6 +482,17 @@ public actor ApprovalQueueCoordinator {
                 )
                 queue.append(entry)
                 Task { await self.notifyObservers() }
+
+                // Best-effort async enrichment of live iTerm2 window/tab title without blocking enqueue.
+                if resolveITermTitles, let itermUUID = peer.sessionContext.itermSessionUUID {
+                    let baseTitle = pendingRequest.terminalWindow
+                    Task.detached(priority: .utility) {
+                        if let liveTitle = PeerProcessInspector.resolveITerm2WindowTitle(sessionUUID: itermUUID) {
+                            let enriched = "\(baseTitle) — \(liveTitle)"
+                            await self.enrichTerminalTitle(requestID: requestID, terminalWindow: enriched)
+                        }
+                    }
+                }
             }
         } onCancel: {
             Task { await self.cancelDisconnectedRequest(id: requestID) }
@@ -315,7 +506,7 @@ public actor ApprovalQueueCoordinator {
         let entry = queue[index]
 
         var token: (any AuthSessionToken)?
-        if entry.request.requiresBiometry {
+        if entry.request.approvalPolicy.requiresUnlockedSession {
             guard let valid = await unlockSession.validToken() else {
                 await notifyObservers()
                 return .failure(.sessionLocked)
@@ -323,33 +514,36 @@ public actor ApprovalQueueCoordinator {
             token = valid
         }
 
-        // Remove before signing so no duplicate clicks can ever resume the continuation twice.
+        // Atomic outbox claim (ENQUEUED -> SIGNING) + remove from pending before suspending for hardware I/O.
+        let claimTime = clock()
+        if let outboxStore {
+            let claimed = (try? outboxStore.claimForSigning(id: requestID, at: claimTime)) ?? false
+            guard claimed else {
+                return .failure(.requestNotFound(requestID))
+            }
+        }
         queue.remove(at: index)
+        markResolved(requestID)
+        await notifyObservers()
 
         do {
-            let signatureBlob = try signer.sign(
+            let signatureBlob = try await performHardwareSignOffActor(
                 keyId: entry.request.keyId,
                 payload: entry.payload,
                 authToken: token
             )
+            let doneAt = clock()
+            _ = try? outboxStore?.completeApproved(id: requestID, at: doneAt)
             entry.continuation.resume(returning: .signResponse(signatureBlob: signatureBlob))
-            recordHistory(
-                outcome: .approved,
-                keyName: entry.request.keyName,
-                payloadBadge: entry.request.payloadSummary.badgeTitle,
-                peerLabel: entry.request.peer.displayLabel
-            )
+            recordHistory(from: entry.request, outcome: .approved, at: doneAt)
             await notifyObservers()
             return .success(())
         } catch {
+            let failAt = clock()
             let message = error.localizedDescription
+            _ = try? outboxStore?.completeFailed(id: requestID, reason: message, at: failAt)
             entry.continuation.resume(returning: .failure)
-            recordHistory(
-                outcome: .signingFailed(message),
-                keyName: entry.request.keyName,
-                payloadBadge: entry.request.payloadSummary.badgeTitle,
-                peerLabel: entry.request.peer.displayLabel
-            )
+            recordHistory(from: entry.request, outcome: .signingFailed(message), at: failAt)
             await notifyObservers()
             return .failure(.signingFailed(message))
         }
@@ -359,14 +553,12 @@ public actor ApprovalQueueCoordinator {
         guard let index = queue.firstIndex(where: { $0.request.id == requestID }) else {
             return
         }
+        let now = clock()
+        _ = try? outboxStore?.markRejected(id: requestID, at: now)
         let entry = queue.remove(at: index)
+        markResolved(requestID)
         entry.continuation.resume(returning: .failure)
-        recordHistory(
-            outcome: .rejected,
-            keyName: entry.request.keyName,
-            payloadBadge: entry.request.payloadSummary.badgeTitle,
-            peerLabel: entry.request.peer.displayLabel
-        )
+        recordHistory(from: entry.request, outcome: .rejected, at: now)
         await notifyObservers()
     }
 
@@ -394,38 +586,125 @@ public actor ApprovalQueueCoordinator {
         }
     }
 
+    /// Idempotent client disconnect cancellation (never pollutes preCancelledIDs for already-resolved requests).
     public func cancelDisconnectedRequest(id: UUID) async {
-        guard let index = queue.firstIndex(where: { $0.request.id == id }) else {
-            // Remember cancellation if it raced ahead of enqueue continuation registration.
-            preCancelledIDs.insert(id)
-            if preCancelledIDs.count > maxPendingRequests * 2 {
-                preCancelledIDs.removeAll()
-            }
+        if let index = queue.firstIndex(where: { $0.request.id == id }) {
+            let now = clock()
+            _ = try? outboxStore?.markDisconnected(id: id, at: now)
+            let entry = queue.remove(at: index)
+            markResolved(id)
+            entry.continuation.resume(returning: .failure)
+            recordHistory(from: entry.request, outcome: .clientDisconnected, at: now)
+            await notifyObservers()
             return
         }
-        let entry = queue.remove(at: index)
-        entry.continuation.resume(returning: .failure)
-        recordHistory(
-            outcome: .clientDisconnected,
-            keyName: entry.request.keyName,
-            payloadBadge: entry.request.payloadSummary.badgeTitle,
-            peerLabel: entry.request.peer.displayLabel
-        )
-        await notifyObservers()
+        // If this request was already approved/rejected/disconnected, ignore duplicate cancellation cleanly.
+        if resolvedIDsSet.contains(id) {
+            return
+        }
+        preCancelledIDs.insert(id)
+        if preCancelledIDs.count > maxPendingRequests * 4 {
+            // Trim only when abnormally high while preserving recent pre-cancellations.
+            preCancelledIDs.removeFirst()
+        }
     }
 
-    private func recordHistory(
-        outcome: DecisionOutcome,
-        keyName: String,
-        payloadBadge: String,
-        peerLabel: String
-    ) {
+    private func enrichTerminalTitle(requestID: UUID, terminalWindow: String) async {
+        let now = clock()
+        try? outboxStore?.updateTerminalWindow(id: requestID, terminalWindow: terminalWindow, at: now)
+        if let idx = queue.firstIndex(where: { $0.request.id == requestID }) {
+            queue[idx].request = queue[idx].request.withTerminalWindow(terminalWindow)
+            await notifyObservers()
+            return
+        }
+        if let hIdx = history.firstIndex(where: { $0.id == requestID }) {
+            let old = history[hIdx]
+            history[hIdx] = AuditLogEntry(
+                id: old.id,
+                timestamp: old.timestamp,
+                outcome: old.outcome,
+                keyName: old.keyName,
+                payloadBadge: old.payloadBadge,
+                overviewText: old.overviewText,
+                callerKind: old.callerKind,
+                sessionID: old.sessionID,
+                terminalWindow: terminalWindow,
+                peerLabel: old.peerLabel
+            )
+            await notifyObservers()
+        }
+    }
+
+    private func performHardwareSignOffActor(
+        keyId: UUID,
+        payload: Data,
+        authToken: (any AuthSessionToken)?
+    ) async throws -> Data {
+        let signerRef = self.signer
+        let queueRef = self.hardwareSignQueue
+        return try await withCheckedThrowingContinuation { continuation in
+            queueRef.async {
+                do {
+                    let sig = try signerRef.sign(keyId: keyId, payload: payload, authToken: authToken)
+                    continuation.resume(returning: sig)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func markResolved(_ id: UUID) {
+        preCancelledIDs.remove(id)
+        if resolvedIDsSet.insert(id).inserted {
+            resolvedIDsOrder.append(id)
+            if resolvedIDsOrder.count > maxHistoryEntries * 4 {
+                let evicted = resolvedIDsOrder.removeFirst()
+                resolvedIDsSet.remove(evicted)
+            }
+        }
+    }
+
+    private func makeOutboxRecord(
+        from req: PendingSignRequest,
+        status: OutboxStatus,
+        at now: Date,
+        failureReason: String? = nil
+    ) -> OutboxRecord {
+        OutboxRecord(
+            id: req.id,
+            status: status,
+            keyId: req.keyId,
+            keyName: req.keyName,
+            keyFingerprint: req.keyFingerprint,
+            keyPolicy: req.approvalPolicy,
+            summaryTitle: req.payloadSummary.badgeTitle,
+            summaryDetail: req.payloadSummary.detailText,
+            commandSummary: req.commandSummary,
+            workingDirectory: req.workingDirectory,
+            sessionID: req.sessionID,
+            terminalWindow: req.terminalWindow,
+            callerKind: req.callerKind,
+            peerPID: req.peer.pid,
+            peerLabel: req.peer.displayLabel,
+            createdAt: req.createdAt,
+            updatedAt: now,
+            failureReason: failureReason
+        )
+    }
+
+    private func recordHistory(from req: PendingSignRequest, outcome: DecisionOutcome, at now: Date) {
         let item = AuditLogEntry(
-            timestamp: clock(),
+            id: req.id,
+            timestamp: now,
             outcome: outcome,
-            keyName: keyName,
-            payloadBadge: payloadBadge,
-            peerLabel: peerLabel
+            keyName: req.keyName,
+            payloadBadge: req.payloadSummary.badgeTitle,
+            overviewText: req.overviewLine,
+            callerKind: req.callerKind,
+            sessionID: req.sessionID,
+            terminalWindow: req.terminalWindow,
+            peerLabel: req.peer.displayLabel
         )
         history.insert(item, at: 0)
         if history.count > maxHistoryEntries {
