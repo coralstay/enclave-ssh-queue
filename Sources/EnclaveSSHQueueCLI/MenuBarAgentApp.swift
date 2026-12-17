@@ -28,6 +28,7 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
     private var outboxStore: OutboxStore?
     private var coordinator: ApprovalQueueCoordinator?
     private var server: SSHAgentSocketServer?
+    private var gateServer: PreConnectGateServer?
     private var viewModel: QueueViewModel?
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
@@ -65,6 +66,11 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
             coordinator: coordinator,
             identitiesProvider: { keyStoreRef.listIdentities() }
         )
+        let gateSocketURL = PreConnectGateServer.siblingGateSocketURL(forAgentSocketURL: socketURL)
+        let gateServer = PreConnectGateServer(
+            socketURL: gateSocketURL,
+            coordinator: coordinator
+        )
 
         do {
             try server.start()
@@ -73,9 +79,15 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
             NSApplication.shared.terminate(nil)
             return
         }
+        do {
+            try gateServer.start()
+        } catch {
+            fputs("경고: 연결 전 게이트 소켓(gate.sock) 시작 실패(일반 에이전트 모드로 계속): \(error.localizedDescription)\n", stderr)
+        }
 
         self.coordinator = coordinator
         self.server = server
+        self.gateServer = gateServer
 
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = statusItem
@@ -143,6 +155,7 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         if let coordinator {
             Task { await coordinator.lockNow() }
         }
+        gateServer?.stop()
         server?.stop()
     }
 
@@ -156,6 +169,7 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
             popover.performClose(sender)
         } else {
             viewModel?.reloadKeys()
+            viewModel?.refreshAll(silent: true)
             showPopover()
         }
     }

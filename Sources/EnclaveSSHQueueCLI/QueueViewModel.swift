@@ -35,6 +35,7 @@ final class QueueViewModel: ObservableObject {
     @Published var newKeyPolicy: KeyApprovalPolicy = .toggleClick
     @Published var errorBanner: String?
     @Published var toastMessage: String?
+    @Published var isRefreshing: Bool = false
     @Published var now = Date()
 
     let socketPath: String
@@ -190,6 +191,44 @@ final class QueueViewModel: ObservableObject {
         Task {
             await coordinator.rejectAll()
             showToast("대기 중인 요청을 모두 거절했습니다.")
+        }
+    }
+
+    /// Read-only refresh (allowed even while Touch ID toggle is OFF): recomputes latest 1-depth blast radius,
+    /// latest LLM/Git 1-line reason summary, iTerm2 title, and prunes any exited peer cleanly.
+    func refreshAll(silent: Bool = false) {
+        guard !isRefreshing else { return }
+        guard !pending.isEmpty else {
+            if !silent {
+                showToast("새로고침할 대기 요청이 없습니다.")
+            }
+            return
+        }
+        isRefreshing = true
+        Task {
+            defer { isRefreshing = false }
+            let result = await coordinator.refreshPending(requestID: nil)
+            if !silent {
+                if result.prunedCount > 0 {
+                    showToast("아웃박스 \(result.refreshedCount)건 새로고침 · 종료된 요청 \(result.prunedCount)건 정리")
+                } else if result.refreshedCount > 0 {
+                    showToast("아웃박스 \(result.refreshedCount)건의 폭발 반경·요청 사유를 새로고침했습니다.")
+                }
+            }
+        }
+    }
+
+    func refresh(requestID: UUID) {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            defer { isRefreshing = false }
+            let result = await coordinator.refreshPending(requestID: requestID)
+            if result.prunedCount > 0 {
+                showToast("이미 종료된 요청을 정리했습니다.")
+            } else if result.refreshedCount > 0 {
+                showToast("최신 1-depth 폭발 반경·요청 사유를 새로고침했습니다.")
+            }
         }
     }
 

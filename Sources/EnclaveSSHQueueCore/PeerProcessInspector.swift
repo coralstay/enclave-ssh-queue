@@ -538,6 +538,11 @@ public enum PeerProcessInspector {
         guard FileManager.default.fileExists(atPath: logURL.path) else { return ("", "") }
         let fileLink = logURL.absoluteString
         let tail = readTailUTF8(url: logURL, maxBytes: 524_288)
+        let prompt = parseLatestAntigravityUserPrompt(tail)
+        return (prompt, fileLink)
+    }
+
+    private static func parseLatestAntigravityUserPrompt(_ tail: String) -> String {
         for line in tail.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
             guard line.contains("\"USER_INPUT\""),
                   let data = line.data(using: .utf8),
@@ -548,10 +553,10 @@ public enum PeerProcessInspector {
             else { continue }
             let cleaned = cleanOneLinePrompt(rawContent)
             if !cleaned.isEmpty {
-                return (cleaned, fileLink)
+                return cleaned
             }
         }
-        return ("", fileLink)
+        return ""
     }
 
     /// Extracts the most recent user message from Claude Code's session `.jsonl` tail.
@@ -593,6 +598,11 @@ public enum PeerProcessInspector {
         guard let logURL = candidateURL else { return ("", "") }
         let fileLink = logURL.absoluteString
         let tail = readTailUTF8(url: logURL, maxBytes: 524_288)
+        let prompt = parseLatestClaudeUserPrompt(tail)
+        return (prompt, fileLink)
+    }
+
+    private static func parseLatestClaudeUserPrompt(_ tail: String) -> String {
         for line in tail.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
             guard line.contains("\"user\""),
                   let data = line.data(using: .utf8),
@@ -609,10 +619,10 @@ public enum PeerProcessInspector {
             }
             let cleaned = cleanOneLinePrompt(text)
             if !cleaned.isEmpty {
-                return (cleaned, fileLink)
+                return cleaned
             }
         }
-        return ("", fileLink)
+        return ""
     }
 
     public static func buildReasonSummary(
@@ -774,11 +784,47 @@ public enum PeerProcessInspector {
     }
 
     private static func isHigherPriorityCommand(candidateName: String, currentBest: String) -> Bool {
-        // Prefer `git ...` over low-level `ssh-keygen` / `ssh` child command for human-readable overview.
-        if candidateName == "git" && (currentBest.hasPrefix("ssh-keygen") || currentBest.hasPrefix("ssh ")) {
+        // Prefer `git ...` over low-level `ssh-keygen` / `ssh` / `enclave-ssh-queue` child command for human-readable overview.
+        if candidateName == "git"
+            && (currentBest.hasPrefix("ssh-keygen")
+                || currentBest.hasPrefix("ssh ")
+                || currentBest.hasPrefix("enclave-ssh-queue"))
+        {
             return true
         }
         return false
+    }
+
+    /// Re-evaluates the latest 1-line reason summary and repository web URL for a still-waiting peer.
+    /// Used by the popover `[리프레시]` action to reflect newly amended commits or updated session context.
+    public static func refreshReasonAndLink(
+        workingDirectory: String,
+        commandSummary: String,
+        sessionLinkURL: String,
+        existingReason: String,
+        existingContextLink: String
+    ) -> (reasonSummary: String, contextLinkURL: String) {
+        let expanded = (workingDirectory as NSString).expandingTildeInPath
+        let gitCtx = resolveGitContext(workingDirectory: expanded)
+        var llmPrompt = ""
+        if sessionLinkURL.hasPrefix("file://"), let url = URL(string: sessionLinkURL) {
+            let tail = readTailUTF8(url: url, maxBytes: 524_288)
+            if url.lastPathComponent == "transcript.jsonl" {
+                llmPrompt = parseLatestAntigravityUserPrompt(tail)
+            } else if url.pathExtension.lowercased() == "jsonl" {
+                llmPrompt = parseLatestClaudeUserPrompt(tail)
+            }
+        }
+        let reason = buildReasonSummary(
+            explicitReason: "",
+            llmPrompt: llmPrompt,
+            gitRepo: gitCtx.repoLabel,
+            gitBranch: gitCtx.branch,
+            gitCommit: gitCtx.latestCommitSubject,
+            commandSummary: commandSummary
+        )
+        let link = !gitCtx.remoteWebURL.isEmpty ? gitCtx.remoteWebURL : existingContextLink
+        return (reason.isEmpty ? existingReason : reason, link)
     }
 
     private static func summarizeCommand(argv: [String], fallbackName: String) -> String {
@@ -806,7 +852,7 @@ public enum PeerProcessInspector {
             }
             return cleaned.joined(separator: " ")
         }
-        if base == "ssh" || base == "ssh-keygen" {
+        if base == "ssh" || base == "ssh-keygen" || base == "enclave-ssh-queue" {
             let tail = argv.dropFirst().prefix(5).map { tok in
                 tok.count > 40 ? URL(fileURLWithPath: tok).lastPathComponent : tok
             }

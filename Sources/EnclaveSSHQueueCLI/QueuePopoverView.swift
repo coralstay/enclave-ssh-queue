@@ -180,11 +180,26 @@ struct QueuePopoverView: View {
     private var queueTabView: some View {
         VStack(spacing: 0) {
             if !viewModel.pending.isEmpty {
-                HStack {
+                HStack(spacing: 6) {
                     Text("승인 대기 아웃박스 \(viewModel.pending.count)건")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer()
+                    Button {
+                        viewModel.refreshAll()
+                    } label: {
+                        if viewModel.isRefreshing {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Label("리프레시", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(viewModel.isRefreshing)
+                    .help("대기 중인 요청의 최신 수정 파일·1-depth 폭발 반경·요청 사유·연결 생존 여부를 새로고침합니다.")
+
                     Button("모두 거절") {
                         viewModel.rejectAll()
                     }
@@ -271,10 +286,18 @@ struct QueuePopoverView: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.purple.opacity(0.14)))
+                if item.requestKind == .preConnectGate {
+                    Text("유휴 만료 없음")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.teal)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.teal.opacity(0.14)))
+                }
                 Spacer()
                 Text("\(elapsed)초 경과")
                     .font(.caption2.monospacedDigit())
-                    .foregroundStyle(elapsed >= 30 ? .orange : .secondary)
+                    .foregroundStyle(item.requestKind != .preConnectGate && elapsed >= 30 ? Color.orange : Color.secondary)
             }
 
             // 1. 요청 사유 (세션 LLM 한 줄 요약 / 최신 커밋)
@@ -317,6 +340,16 @@ struct QueuePopoverView: View {
                     .help(item.sessionLinkURL)
                 }
                 Spacer()
+                Button {
+                    viewModel.refresh(requestID: item.id)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isRefreshing)
+                .help("이 요청의 최신 수정 파일·1-depth 폭발 반경·요청 사유를 즉시 새로고침합니다.")
+
                 Button("거절") {
                     viewModel.reject(requestID: item.id)
                 }

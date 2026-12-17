@@ -370,6 +370,37 @@ public final class OutboxStore: @unchecked Sendable {
         }
     }
 
+    public func updateReasonContext(
+        id: UUID,
+        reasonSummary: String,
+        contextLinkURL: String,
+        terminalWindow: String,
+        at now: Date
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try withImmediateTransactionLocked {
+            let sql = """
+            UPDATE outbox_requests
+            SET reason_summary = ?, context_link_url = ?, terminal_window = ?, updated_at = ?
+            WHERE id = ?;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                throw lastErrorLocked("updateReasonContext prepare")
+            }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, reasonSummary)
+            bindText(stmt, 2, contextLinkURL)
+            bindText(stmt, 3, terminalWindow)
+            sqlite3_bind_double(stmt, 4, now.timeIntervalSince1970)
+            bindText(stmt, 5, id.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw lastErrorLocked("updateReasonContext step")
+            }
+        }
+    }
+
     public func fetchRecord(id: UUID) throws -> OutboxRecord? {
         lock.lock()
         defer { lock.unlock() }

@@ -16,6 +16,23 @@ updated_date: '2026-12-17'
 
 # Changelog
 
+## v0.4.0 (2026-12-17)
+
+### 주요 추가 기능
+- **연결 전 승인 대기 게이트 (`PreConnectGateServer`, `gate.sock`, `enclave-ssh-queue gate install` / `ssh-gate`)**:
+  - `git config --global core.sshCommand "<enclave-ssh-queue> ssh-gate"`를 통해 `git push`/`fetch`/`pull`이 GitHub `TCP` 연결을 열기 **전에** 먼저 아웃박스에 적재하고 `self-pipe` + `poll(-1)`로 무제한(중앙 처리 장치 점유율 `0%`) 대기합니다.
+  - GitHub 서버 측 `LoginGraceTime`(약 120초) 자체가 시작되지 않으므로 5분·30분 뒤에 승인하러 와도 유휴 끊김 `0`건으로 원래 터미널·에이전트의 `git push`가 종료 코드 `0`으로 완료됩니다.
+  - `[승인]` 클릭 시 단일 사용 `PID` 바인딩 승인 티켓(`GateApprovalGrant`, 30초 만료·잠금 시 즉시 회수)을 발급하고, `ssh-gate`가 POSIX `execv("/usr/bin/ssh", ...)`로 같은 프로세스 식별자(`PID`)를 유지한 채 교체 실행하므로 **추가 승인 팝업 없이 1회 클릭으로** `Secure Enclave` 서명과 푸시가 완결됩니다.
+  - `ssh -V` / `-G` / `-O` 프로브와 데몬 중지 시 자동 우회, `Ctrl+C` 이탈 즉시 `DISCONNECTED` 회수, `getpeereid` 동일 사용자 검증을 적용했습니다.
+- **메뉴바 아웃박스 `[리프레시]` 기능 (`ApprovalQueueCoordinator.refreshPending`)**:
+  - 팝오버 상단 `[리프레시]` 버튼·카드별 새로고침 버튼·팝오버 열림 시 자동 새로고침을 추가했습니다.
+  - Touch ID 토글이 `OFF`일 때도 읽기 전용 `[리프레시]`는 항상 활성화되어, 승인 직전에 최신 `git diff -U0` 함수 단위 1-depth 폭발 반경·최신 거대 언어 모델 요청 사유·`iTerm2` 창 제목·피어 프로세스 생존 여부를 즉시 갱신(종료된 고아 프로세스 자동 정리)합니다.
+
+### 검증
+- 기존 16개 테스트 + 연결 전 게이트 단일 티켓 왕복·2회차 재사용 차단·토글 잠금 시 티켓 즉시 회수·`refreshPending` 최신 폭발 반경/커밋 사유 갱신 및 종료 PID 자동 정리 테스트 **18/18 통과**.
+
+---
+
 ## v0.3.0 (2026-12-17)
 
 ### 주요 추가 기능

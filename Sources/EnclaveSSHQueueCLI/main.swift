@@ -18,7 +18,7 @@ import Darwin
 import EnclaveSSHQueueCore
 import Foundation
 
-private let appVersion = "0.3.0"
+private let appVersion = "0.4.0"
 
 private struct CLIParseError: Error {
     let message: String
@@ -39,8 +39,10 @@ private func printHelp() {
       enclave-ssh-queue <서브커맨드> [옵션]
 
     서브커맨드:
-      serve        메뉴바 아웃박스 UI와 유닉스 도메인 소켓 SSH 에이전트를 실행합니다.
+      serve        메뉴바 아웃박스 UI와 유닉스 도메인 소켓 SSH 에이전트·사전 승인 게이트를 실행합니다.
       autostart    macOS 로그인 시 자동 실행(LaunchAgent)을 설치·해제·조회합니다.
+      gate         Git 연결 전 승인 대기 게이트(core.sshCommand = enclave-ssh-queue ssh-gate)를 설치·해제·점검합니다.
+      ssh-gate     core.sshCommand 내부 진입점 (연결 전 승인 대기 후 동일 PID로 /usr/bin/ssh 실행).
       identity     사람·기계(AI) GitHub 인증·서명 키 세트 전 생애주기를 선언적으로 관리합니다.
       keygen       Apple Secure Enclave P-256 키를 생성하고 OpenSSH 공개키를 출력합니다.
       keys         관리 중인 Secure Enclave 키 목록과 승인 정책을 출력합니다.
@@ -64,6 +66,11 @@ private func printHelp() {
       enclave-ssh-queue autostart install    로그인 시 자동 실행(KeepAlive) 등록 및 즉시 기동
       enclave-ssh-queue autostart uninstall  자동 실행 해제 및 중지
       enclave-ssh-queue autostart status     LaunchAgent 등록 및 실행 상태 확인
+
+    gate 사용법 (GitHub 120초 유휴 만료 원천 차단):
+      enclave-ssh-queue gate install         git config --global core.sshCommand에 ssh-gate 자동 등록
+      enclave-ssh-queue gate uninstall       git config --global --unset core.sshCommand 해제
+      enclave-ssh-queue gate status          gate.sock 실행 여부 및 core.sshCommand 설정 상태 확인
 
     identity 사용법:
       enclave-ssh-queue identity init [--agents a,b] [--human-signing-policy toggle-click|biometry-timed] [--human-signers-file <경로>] [--force]
@@ -98,6 +105,10 @@ private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
     }
     if first == "-V" || first == "--version" {
         return .success(CLIArgs(command: "version", positional: [], options: [:], flags: []))
+    }
+    if first == "ssh-gate" {
+        // Pass every SSH flag verbatim (e.g. -o, -p, -i, host, remote command) untouched.
+        return .success(CLIArgs(command: "ssh-gate", positional: Array(filteredArgs.dropFirst()), options: [:], flags: []))
     }
     if first.hasPrefix("-") {
         return .failure(CLIParseError(message: "알 수 없는 옵션입니다: \(first) (--help 참조)"))
@@ -471,6 +482,128 @@ private func handleIdentity(args: CLIArgs, dataDir: URL, socketURL: URL) throws 
     }
 }
 
+private func readGitCoreSSHCommand() -> String {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    proc.arguments = ["config", "--global", "--get", "core.sshCommand"]
+    let outPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = FileHandle.nullDevice
+    guard (try? proc.run()) != nil else { return "" }
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0 else { return "" }
+    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+    return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private func handleSSHGate(sshArgs: [String], defaultGateURL: URL) -> Int32 {
+    let env = ProcessInfo.processInfo.environment
+    let sshBinary = env["ENCLAVE_SSH_QUEUE_SSH_BIN"] ?? "/usr/bin/ssh"
+
+    if PreConnectGateClient.shouldBypassGate(sshArgs: sshArgs, environment: env) {
+        PreConnectGateClient.execSSH(sshArgs: sshArgs, sshBinary: sshBinary)
+    }
+
+    let gateSocketPath: String
+    if let explicitGate = env["ENCLAVE_SSH_QUEUE_GATE_SOCK"], !explicitGate.isEmpty {
+        gateSocketPath = explicitGate
+    } else if let agentSock = env["SSH_AUTH_SOCK"], agentSock.hasSuffix("/agent.sock") {
+        gateSocketPath = PreConnectGateServer.siblingGateSocketURL(
+            forAgentSocketURL: URL(fileURLWithPath: agentSock)
+        ).path
+    } else {
+        gateSocketPath = defaultGateURL.path
+    }
+
+    guard let reply = PreConnectGateClient.requestApproval(socketPath: gateSocketPath, sshArgs: sshArgs) else {
+        // Daemon not running or gate.sock unavailable: fall through to standard ssh cleanly.
+        PreConnectGateClient.execSSH(sshArgs: sshArgs, sshBinary: sshBinary)
+    }
+
+    switch reply.decision {
+    case .approved, .bypass:
+        PreConnectGateClient.execSSH(sshArgs: sshArgs, sshBinary: sshBinary)
+    case .rejected:
+        let detail = reply.message.isEmpty ? "사용자가 원격 연결 승인 요청을 거절했습니다." : reply.message
+        fputs("enclave-ssh-queue: \(detail)\n", stderr)
+        return 1
+    case .error:
+        let detail = reply.message.isEmpty ? "게이트 승인 대기 중 오류가 발생했습니다." : reply.message
+        fputs("enclave-ssh-queue: \(detail)\n", stderr)
+        return 1
+    }
+}
+
+private func handleGateConfig(args: CLIArgs, gateURL: URL) throws -> Int32 {
+    let action = args.positional.first ?? "status"
+    switch action {
+    case "install":
+        let preferredAppBin = "/Applications/EnclaveSSHQueue.app/Contents/MacOS/enclave-ssh-queue"
+        let binPath: String
+        if FileManager.default.isExecutableFile(atPath: preferredAppBin) {
+            binPath = preferredAppBin
+        } else {
+            binPath = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+        }
+        let escapedBin = binPath.contains(" ") ? "\"\(binPath)\"" : binPath
+        let value = "\(escapedBin) ssh-gate"
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = ["config", "--global", "core.sshCommand", value]
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            fputs("오류: git config --global core.sshCommand 등록에 실패했습니다.\n", stderr)
+            return 1
+        }
+        print("연결 전 승인 게이트 등록 완료: core.sshCommand = \(value)")
+        print("이제 git push / pull / fetch 시 GitHub 연결 전 아웃박스에서 무제한 대기하며, 승인 즉시 접속합니다.")
+        return 0
+
+    case "uninstall":
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = ["config", "--global", "--unset", "core.sshCommand"]
+        try proc.run()
+        proc.waitUntilExit()
+        print("연결 전 승인 게이트 해제 완료 (git config --global core.sshCommand 제거).")
+        return 0
+
+    case "status":
+        let listening = PreConnectGateClient.isGateListening(socketPath: gateURL.path)
+        let configured = readGitCoreSSHCommand()
+        let active = configured.contains("ssh-gate")
+        if args.flags.contains("--json") {
+            struct GateStatusDTO: Encodable {
+                let gate_socket_path: String
+                let gate_listening: Bool
+                let git_core_ssh_command: String
+                let git_gate_installed: Bool
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(
+                GateStatusDTO(
+                    gate_socket_path: gateURL.path,
+                    gate_listening: listening,
+                    git_core_ssh_command: configured,
+                    git_gate_installed: active
+                )
+            )
+            print(String(decoding: data, as: UTF8.self))
+        } else {
+            print("게이트 소켓: \(gateURL.path) (\(listening ? "실행 중" : "중지됨"))")
+            print("Git core.sshCommand: \(configured.isEmpty ? "미설정" : configured)")
+        }
+        return (listening && active) ? 0 : 1
+
+    default:
+        fputs("오류: 알 수 없는 gate 명령입니다: \(action) (install | uninstall | status)\n", stderr)
+        return 2
+    }
+}
+
 private func runCLI() -> Int32 {
     let rawArgs = Array(CommandLine.arguments.dropFirst())
     let args: CLIArgs
@@ -505,6 +638,12 @@ private func runCLI() -> Int32 {
 
         case "autostart":
             return try handleAutostart(args: args, socketURL: socketURL)
+
+        case "ssh-gate":
+            return handleSSHGate(sshArgs: args.positional, defaultGateURL: PreConnectGateServer.siblingGateSocketURL(forAgentSocketURL: socketURL))
+
+        case "gate":
+            return try handleGateConfig(args: args, gateURL: PreConnectGateServer.siblingGateSocketURL(forAgentSocketURL: socketURL))
 
         case "identity":
             return try handleIdentity(args: args, dataDir: dataDir, socketURL: socketURL)
@@ -620,26 +759,36 @@ private func runCLI() -> Int32 {
 
         case "status":
             let probe = probeAgentSocket(socketPath: socketURL.path)
+            let gateURL = PreConnectGateServer.siblingGateSocketURL(forAgentSocketURL: socketURL)
+            let gateRunning = PreConnectGateClient.isGateListening(socketPath: gateURL.path)
+            let configuredGate = readGitCoreSSHCommand()
             if args.flags.contains("--json") {
                 struct StatusDTO: Encodable {
                     let running: Bool
                     let socket_path: String
                     let identity_count: Int
+                    let gate_running: Bool
+                    let gate_socket_path: String
+                    let git_core_ssh_command: String
                     let error: String?
                 }
                 let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
                 let data = try encoder.encode(
                     StatusDTO(
                         running: probe.running,
                         socket_path: socketURL.path,
                         identity_count: probe.identityCount,
+                        gate_running: gateRunning,
+                        gate_socket_path: gateURL.path,
+                        git_core_ssh_command: configuredGate,
                         error: probe.error
                     )
                 )
                 print(String(decoding: data, as: UTF8.self))
             } else if probe.running {
-                print("실행 중: \(socketURL.path) (노출 공개키 \(probe.identityCount)개)")
+                let gateState = gateRunning ? "실행 중" : "중지됨"
+                print("실행 중: \(socketURL.path) (노출 공개키 \(probe.identityCount)개 · 사전 게이트: \(gateState))")
             } else {
                 print("중지됨: \(socketURL.path)")
             }

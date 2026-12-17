@@ -28,8 +28,9 @@ updated_date: '2026-12-17'
   1. **자동 팝업 0건 · 영속 트랜잭션 아웃박스**: 사람 키 요청이 들어오면 Touch ID를 자동으로 띄우지 않고 `outbox.db`(`SQLite3` 선행 쓰기 로그, 권한 `0600`)에 `ENQUEUED` 상태로 원자 적재하며 메뉴바 배지로 알립니다.
   2. **Touch ID 1회 ON/OFF 토글 → 마우스 클릭 승인 (토글 `OFF` 시 승인·거절 전면 잠금)**: 메뉴바 팝오버에서 Touch ID 1회로 승인 토글을 `ON`으로 켜 두면 사용자가 직접 `OFF`로 끄거나 macOS 자리 비움 이벤트(화면 잠금·화면 보호기·디스플레이 절전·시스템 잠자기·빠른 사용자 전환)가 발생할 때까지 유지됩니다. 토글이 `OFF`일 때는 `[승인]`·`[거절]`·`[모두 승인]`·`[모두 거절]`을 모두 비활성화하고 토글을 먼저 켜 달라는 안내 배너를 띄우며, 토글이 `ON`일 때도 **마우스 클릭 `[승인]` 시에만** `ENQUEUED → SIGNING` 원자 단일 점유 후 전용 직렬 큐에서 하드웨어 서명을 실행합니다.
   3. **한 줄 승인 사유 · 클릭 링크 · 함수 단위 1-depth 폭발 반경 추적**: 피어 프로세스 커널 검사(`KERN_PROCARGS2` · `PROC_PIDVNODEPATHINFO` · `PROC_PIDTBSDINFO`), 세션 LLM 최신 요청 문맥(Antigravity · Claude Code 또는 `ENCLAVE_SSH_QUEUE_REASON`/`LINK`), 대상 Git 저장소의 원격 웹 주소·최신 커밋, **`git diff -U0`에서 수정된 함수·파일과 이를 직접 참조하는 1-depth 파일만 정확히 잘라낸 폭발 반경(`BlastRadiusAnalyzer`)**, 시간 제한 `iTerm2` 창·탭 제목을 결합해 아웃박스 카드와 승인 버튼(`승인 (수정 N · 함수 F · 1-depth M)`)에 직접 표시합니다. 또한 `pending-summary.md` · `outbox --pending`으로 세션 LLM도 대기 이유·폭발 반경·링크를 즉시 확인할 수 있습니다.
-  4. **사람·기계(AI) GitHub 키 전 생애주기 모듈 (`identity`)**: `enclave-ssh-queue identity init | apply | verify | status`로 사람 인증·서명 키(`toggle-click` / `biometry-timed`)와 AI 에이전트 서명 키(`auto-sign`)의 생성·`.pub` 내보내기·비파괴 `allowed_signers` / `~/.ssh/config` 갱신·`human-signers` 혼입 차단 검증까지 단일 도구에서 완결합니다.
-  5. **이벤트 기반 소켓(`self-pipe`) 및 분할 읽기(`short read`) 방어**: 4바이트 프레임 완전 조립과 `poll([clientFD, wakeReadFD], -1)` 이벤트 기반 대기로 대기 중 중앙 처리 장치 점유율 `0%`, 승인 즉시 `0ms` 응답, 클라이언트 이탈(`EOF`/`POLLHUP`) 즉시 회수를 보장합니다.
+  4. **연결 전 승인 대기 게이트(`gate.sock` · `ssh-gate`) 및 팝오버 `[리프레시]`**: `enclave-ssh-queue gate install`로 `core.sshCommand`에 연결 전 게이트를 등록하면 `git push`가 GitHub에 접속하기 전에 먼저 아웃박스에서 **유휴 만료 없이 무제한 대기**합니다. 팝오버 `[리프레시]` 버튼(토글 `OFF`에서도 사용 가능)으로 승인 직전 최신 1-depth 폭발 반경·요청 사유를 새로고침할 수 있으며, `[승인]` 시 단일 사용 `PID` 바인딩 티켓 + `execv("/usr/bin/ssh")`로 1회 클릭 푸시를 완결합니다.
+  5. **사람·기계(AI) GitHub 키 전 생애주기 모듈 (`identity`)**: `enclave-ssh-queue identity init | apply | verify | status`로 사람 인증·서명 키(`toggle-click` / `biometry-timed`)와 AI 에이전트 서명 키(`auto-sign`)의 생성·`.pub` 내보내기·비파괴 `allowed_signers` / `~/.ssh/config` 갱신·`human-signers` 혼입 차단 검증까지 단일 도구에서 완결합니다.
+  6. **이벤트 기반 소켓(`self-pipe`) 및 분할 읽기(`short read`) 방어**: 4바이트 프레임 완전 조립과 `poll([clientFD, wakeReadFD], -1)` 이벤트 기반 대기로 대기 중 중앙 처리 장치 점유율 `0%`, 승인 즉시 `0ms` 응답, 클라이언트 이탈(`EOF`/`POLLHUP`) 즉시 회수를 보장합니다.
 
 ---
 
@@ -73,11 +74,12 @@ brew trust --cask coralstay/tap/enclave-ssh-queue
 brew install --cask coralstay/tap/enclave-ssh-queue
 xattr -dr com.apple.quarantine /Applications/EnclaveSSHQueue.app
 /Applications/EnclaveSSHQueue.app/Contents/MacOS/enclave-ssh-queue autostart install
+/Applications/EnclaveSSHQueue.app/Contents/MacOS/enclave-ssh-queue gate install
 ```
 
 > 배포 아카이브의 GitHub Actions 빌드 출처 증명(`SLSA v1`)은 아래 명령으로 검증할 수 있습니다:
 > ```bash
-> gh attestation verify EnclaveSSHQueue-0.3.0-macos-arm64.zip --repo coralstay/enclave-ssh-queue
+> gh attestation verify EnclaveSSHQueue-0.4.0-macos-arm64.zip --repo coralstay/enclave-ssh-queue
 > ```
 
 ### 2. 소스 빌드 및 테스트 (macOS 14+, Apple Silicon / T2, Xcode Command Line Tools)

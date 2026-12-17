@@ -49,6 +49,7 @@ public enum SSHAgentResponse: Equatable, Sendable {
 public enum SSHSignPayloadSummary: Equatable, Sendable {
     case sshUserAuth(username: String, service: String, algorithm: String)
     case gitOrSSHSig(namespace: String, hashAlgorithm: String)
+    case preConnectGate(host: String, remoteCommand: String)
     case unknown(byteCount: Int)
 
     public var badgeTitle: String {
@@ -57,6 +58,8 @@ public enum SSHSignPayloadSummary: Equatable, Sendable {
             return "SSH 인증 (\(username))"
         case let .gitOrSSHSig(namespace, _):
             return "SSHSIG 서명 (\(namespace))"
+        case let .preConnectGate(host, _):
+            return host.isEmpty ? "Git 원격 연결 (무제한 대기)" : "Git 연결 (\(host))"
         case let .unknown(byteCount):
             return "서명 요청 (\(byteCount)B)"
         }
@@ -68,6 +71,11 @@ public enum SSHSignPayloadSummary: Equatable, Sendable {
             return "사용자 \(username) · \(service) · \(algorithm)"
         case let .gitOrSSHSig(namespace, hashAlgorithm):
             return "네임스페이스 \(namespace) · 해시 \(hashAlgorithm)"
+        case let .preConnectGate(host, remoteCommand):
+            if !host.isEmpty && !remoteCommand.isEmpty {
+                return "\(host) · \(remoteCommand)"
+            }
+            return !remoteCommand.isEmpty ? remoteCommand : (host.isEmpty ? "연결 전 승인 대기" : host)
         case let .unknown(byteCount):
             return "비표준 페이로드 \(byteCount) 바이트"
         }

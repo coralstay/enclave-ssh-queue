@@ -14,6 +14,7 @@
 // [한계] 실제 GitHub API(gh ssh-key add) 호출과 Apple Secure Enclave 칩 호출은 호스트 실측 범위다.
 
 import CryptoKit
+import Darwin
 import EnclaveSSHQueueCore
 import Foundation
 import SQLite3
@@ -441,5 +442,297 @@ struct IdentityAndReasonContextTests {
         #expect(fetched.blastRadiusJSON.contains("Tests/LedgerTests.swift"))
         let decoded = try JSONDecoder().decode(BlastRadiusReport.self, from: Data(fetched.blastRadiusJSON.utf8))
         #expect(decoded == report)
+    }
+
+    @Test("PreConnectGateServer handles real Unix socket approval, single-use PID grant handoff, lock revocation, and rejection")
+    func preConnectGateSingleUseTicketLockRevocationAndRealSocket() async throws {
+        // 1) Pure CLI flag parsing & bypass checks
+        #expect(PreConnectGateClient.shouldBypassGate(sshArgs: ["-V"], environment: [:]))
+        #expect(PreConnectGateClient.shouldBypassGate(sshArgs: ["-G", "github.com"], environment: [:]))
+        #expect(PreConnectGateClient.shouldBypassGate(sshArgs: ["-O", "check", "git@github.com"], environment: [:]))
+        #expect(PreConnectGateClient.shouldBypassGate(sshArgs: ["git@github.com", "git-receive-pack"], environment: ["ENCLAVE_SSH_QUEUE_BYPASS_GATE": "1"]))
+        #expect(!PreConnectGateClient.shouldBypassGate(sshArgs: ["-o", "SendEnv=GIT_PROTOCOL", "git@github.com", "git-receive-pack 'coralstay/x.git'"], environment: [:]))
+
+        let parsed = PreConnectGateClient.extractHostAndCommand(from: ["-o", "BatchMode=yes", "-p", "22", "git@github.com", "git-receive-pack 'coralstay/x.git'"])
+        #expect(parsed.host == "git@github.com")
+        #expect(parsed.remoteCommand == "git-receive-pack 'coralstay/x.git'")
+
+        // 2) Live Unix domain socket PreConnectGateServer + single-use PID grant handoff
+        let tmpDir = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("eq-gate-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let clock = TestClock()
+        let signer = try InMemoryP256Signer(name: "github-auth", approvalPolicy: .toggleClick)
+        let unlocker = FakeBiometricUnlocker()
+        let unlock = UnlockSessionManager(unlocker: unlocker, clock: { clock.now() })
+        let store = try OutboxStore(databasePath: tmpDir.appendingPathComponent("outbox.db").path)
+        let coord = ApprovalQueueCoordinator(
+            signer: signer,
+            unlockSession: unlock,
+            outboxStore: store,
+            gateGrantTTLSeconds: 30.0,
+            resolveITermTitles: false,
+            clock: { clock.now() }
+        )
+
+        let gateSocketURL = tmpDir.appendingPathComponent("gate.sock")
+        let gateServer = PreConnectGateServer(socketURL: gateSocketURL, coordinator: coord)
+        try gateServer.start()
+        defer { gateServer.stop() }
+        #expect(PreConnectGateClient.isGateListening(socketPath: gateSocketURL.path))
+
+        // Spawn a real gate client waiting over gate.sock
+        let clientTask = Task.detached(priority: .userInitiated) {
+            PreConnectGateClient.requestApproval(
+                socketPath: gateSocketURL.path,
+                sshArgs: ["git@github.com", "git-receive-pack 'coralstay/demo.git'"]
+            )
+        }
+
+        // Wait until gate request appears in outbox queue
+        var pendingReq: PendingSignRequest?
+        for _ in 0 ..< 50 {
+            let snap = await coord.snapshot()
+            if let first = snap.pending.first {
+                pendingReq = first
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let req = try #require(pendingReq)
+        #expect(req.requestKind == .preConnectGate)
+        #expect(req.peer.pid == getpid())
+
+        // While toggle is OFF, approve must fail with .sessionLocked
+        let lockedRes = await coord.approve(requestID: req.id)
+        if case .failure(.sessionLocked) = lockedRes {
+            // expected
+        } else {
+            Issue.record("Expected .failure(.sessionLocked), got \(lockedRes)")
+        }
+
+        // Turn toggle ON and approve -> gate client receives .approved immediately
+        _ = try await coord.unlockToggle()
+        let okRes = await coord.approve(requestID: req.id)
+        if case .success = okRes {
+            // expected
+        } else {
+            Issue.record("Expected .success, got \(okRes)")
+        }
+
+        let gateReply = await clientTask.value
+        #expect(gateReply?.decision == .approved)
+
+        // Next, same PID (simulating execv("/usr/bin/ssh")) sends SSH_AGENTC_SIGN_REQUEST -> consumes single-use grant!
+        let selfPeer = PeerProcessInfo(pid: getpid(), executableName: "ssh", executablePath: "/usr/bin/ssh")
+        let signResp = await coord.enqueueSignRequest(
+            keyBlob: signer.metadata.publicKeyBlob,
+            payload: Data("userauth-challenge-1".utf8),
+            peer: selfPeer
+        )
+        if case let .signResponse(sigBlob) = signResp {
+            #expect(!sigBlob.isEmpty)
+        } else {
+            Issue.record("Expected immediate signResponse from single-use gate grant, got \(signResp)")
+        }
+
+        let persistedApproved = try #require(try store.fetchRecord(id: req.id))
+        #expect(persistedApproved.status == .approved)
+
+        // Second sign request from same PID must NOT reuse the consumed grant; it must enqueue normally
+        let secondReqID = UUID()
+        let secondSignTask = Task {
+            await coord.enqueueSignRequest(
+                requestID: secondReqID,
+                keyBlob: signer.metadata.publicKeyBlob,
+                payload: Data("userauth-challenge-2".utf8),
+                peer: selfPeer
+            )
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let snapAfterSecond = await coord.snapshot()
+        #expect(snapAfterSecond.pending.contains(where: { $0.id == secondReqID }))
+        await coord.reject(requestID: secondReqID)
+        let secondResp = await secondSignTask.value
+        #expect(secondResp == .failure)
+
+        // Fail-Closed: approving a gate request then locking before ssh signs revokes the unconsumed grant
+        let revokeGateID = UUID()
+        let revokeTask = Task {
+            await coord.enqueuePreConnectGate(
+                requestID: revokeGateID,
+                hostSummary: "git@github.com",
+                remoteCommand: "git-receive-pack 'coralstay/revoke.git'",
+                peer: selfPeer
+            )
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let approveRevoke = await coord.approve(requestID: revokeGateID)
+        if case .success = approveRevoke {
+            // expected
+        } else {
+            Issue.record("Expected .success on revoke gate approve, got \(approveRevoke)")
+        }
+        _ = await revokeTask.value
+        await coord.lockNow()
+        let revokedRec = try #require(try store.fetchRecord(id: revokeGateID))
+        #expect(revokedRec.status == .failed)
+
+        // Rejection over real gate.sock returns .rejected
+        let rejectClientTask = Task.detached(priority: .userInitiated) {
+            PreConnectGateClient.requestApproval(
+                socketPath: gateSocketURL.path,
+                sshArgs: ["git@github.com", "git-receive-pack 'coralstay/reject.git'"]
+            )
+        }
+        var rejectReqID: UUID?
+        for _ in 0 ..< 50 {
+            let snap = await coord.snapshot()
+            if let first = snap.pending.first {
+                rejectReqID = first.id
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let targetRejectID = try #require(rejectReqID)
+        await coord.reject(requestID: targetRejectID)
+        let rejectReply = await rejectClientTask.value
+        #expect(rejectReply?.decision == .rejected)
+    }
+
+    @Test("refreshPending recomputes live 1-depth blast radius, updates commit reason, and prunes dead peers")
+    func refreshPendingUpdatesBlastRadiusReasonAndPrunesDeadPeers() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-refresh-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        func git(_ args: [String]) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = ["-C", tmp.path, "-c", "commit.gpgsign=false"] + args
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            p.waitUntilExit()
+            #expect(p.terminationStatus == 0)
+        }
+
+        try git(["init", "-b", "main"])
+        try git(["config", "user.name", "Test User"])
+        try git(["config", "user.email", "test@example.com"])
+        try git(["remote", "add", "origin", "git@github.com:coralstay/refresh-demo.git"])
+
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent("app"), withIntermediateDirectories: true)
+        try """
+        def calcTax(amount):
+            return amount * 0.10
+        """.write(to: tmp.appendingPathComponent("app/calc.py"), atomically: true, encoding: .utf8)
+        try git(["add", "."])
+        try git(["commit", "-m", "init: initial calcTax"])
+
+        // Create a second commit modifying calcTax (so HEAD has 1 modified file, 0 referencers initially)
+        try """
+        def calcTax(amount):
+            return amount * 0.12
+        """.write(to: tmp.appendingPathComponent("app/calc.py"), atomically: true, encoding: .utf8)
+        try git(["add", "app/calc.py"])
+        try git(["commit", "-m", "feat: first tax tweak"])
+
+        let clock = TestClock()
+        let signer = try InMemoryP256Signer(name: "github-auth", approvalPolicy: .toggleClick)
+        let unlock = UnlockSessionManager(unlocker: FakeBiometricUnlocker(), clock: { clock.now() })
+        let store = try OutboxStore(databasePath: tmp.appendingPathComponent("outbox.db").path)
+        let coord = ApprovalQueueCoordinator(
+            signer: signer,
+            unlockSession: unlock,
+            outboxStore: store,
+            resolveITermTitles: false,
+            clock: { clock.now() }
+        )
+
+        let liveID = UUID()
+        let livePeer = PeerProcessInfo(
+            pid: getpid(),
+            executableName: "enclave-ssh-queue",
+            executablePath: "/usr/local/bin/enclave-ssh-queue",
+            sessionContext: PeerSessionContext(
+                callerKind: "사람 터미널",
+                sessionID: "tty:ttys001",
+                terminalWindow: "iTerm2",
+                workingDirectory: tmp.path,
+                commandSummary: "git push origin main",
+                reasonSummary: "최신 커밋: feat: first tax tweak"
+            )
+        )
+        let liveTask = Task {
+            await coord.enqueuePreConnectGate(
+                requestID: liveID,
+                hostSummary: "git@github.com",
+                remoteCommand: "git-receive-pack 'coralstay/refresh-demo.git'",
+                peer: livePeer
+            )
+        }
+
+        // Pick a guaranteed non-existent PID for dead-peer pruning check
+        var deadPID: Int32 = 999_991
+        while kill(deadPID, 0) == 0 || errno != ESRCH {
+            deadPID += 1
+        }
+        let deadID = UUID()
+        let deadPeer = PeerProcessInfo(
+            pid: deadPID,
+            executableName: "enclave-ssh-queue",
+            executablePath: "/usr/local/bin/enclave-ssh-queue",
+            sessionContext: PeerSessionContext(workingDirectory: tmp.path, commandSummary: "git push origin main")
+        )
+        let deadTask = Task {
+            await coord.enqueuePreConnectGate(
+                requestID: deadID,
+                hostSummary: "git@github.com",
+                remoteCommand: "git-receive-pack 'coralstay/dead.git'",
+                peer: deadPeer
+            )
+        }
+
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let beforeSnap = await coord.snapshot()
+        #expect(beforeSnap.pending.count == 2)
+
+        // While waiting in outbox, add a NEW 1-depth caller file referencing calcTax() and amend commit!
+        try """
+        from app.calc import calcTax
+
+        def buildInvoice():
+            return calcTax(500)
+        """.write(to: tmp.appendingPathComponent("app/invoice.py"), atomically: true, encoding: .utf8)
+        try git(["add", "app/invoice.py"])
+        try git(["commit", "--amend", "-m", "feat: tax tweak plus invoice caller"])
+
+        let refreshResult = await coord.refreshPending(requestID: nil, checkPeerLiveness: true)
+        #expect(refreshResult.prunedCount == 1)
+        #expect(refreshResult.refreshedCount == 1)
+
+        let afterSnap = await coord.snapshot()
+        #expect(afterSnap.pending.count == 1)
+        let refreshed = try #require(afterSnap.pending.first)
+        #expect(refreshed.id == liveID)
+        #expect(refreshed.blastRadius.referencingFiles.contains("app/invoice.py"))
+        #expect(refreshed.reasonSummary.contains("tax tweak plus invoice caller"))
+        #expect(refreshed.contextLinkURL == "https://github.com/coralstay/refresh-demo/tree/main")
+
+        // Verify persistence in outbox.db
+        let dbLive = try #require(try store.fetchRecord(id: liveID))
+        #expect(dbLive.blastRadiusJSON.contains("app/invoice.py"))
+        #expect(dbLive.reasonSummary.contains("tax tweak plus invoice caller"))
+        let dbDead = try #require(try store.fetchRecord(id: deadID))
+        #expect(dbDead.status == .disconnected)
+
+        // Cleanup tasks
+        await coord.reject(requestID: liveID)
+        _ = await liveTask.value
+        _ = await deadTask.value
     }
 }

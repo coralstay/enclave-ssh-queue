@@ -460,7 +460,7 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
     }
 }
 
-private final class WakePipeSignal: @unchecked Sendable {
+internal final class WakePipeSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var writeFD: Int32
 

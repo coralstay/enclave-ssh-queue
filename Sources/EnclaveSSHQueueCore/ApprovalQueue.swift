@@ -14,6 +14,7 @@
 // [확인] Tests/EnclaveSSHQueueCoreTests에서 동시 다중 요청, 중복 클릭 단일 서명, AI 자동 서명, 이탈 멱등성, 재시작 복구를 검증한다.
 // [한계] 동시 수동 대기 요청 상한 64건, UI 표시 최근 감사 이력 100건으로 메모리를 고정한다.
 
+import Darwin
 import Foundation
 
 public struct PeerProcessInfo: Equatable, Sendable {
@@ -105,8 +106,24 @@ public protocol HardwareKeySigner: Sendable {
     func sign(keyId: UUID, payload: Data, authToken: (any AuthSessionToken)?) throws -> Data
 }
 
+public enum PendingRequestKind: String, Codable, Equatable, Sendable {
+    case sshSign
+    case preConnectGate
+}
+
+public struct RefreshPendingResult: Equatable, Sendable {
+    public let refreshedCount: Int
+    public let prunedCount: Int
+
+    public init(refreshedCount: Int, prunedCount: Int) {
+        self.refreshedCount = refreshedCount
+        self.prunedCount = prunedCount
+    }
+}
+
 public struct PendingSignRequest: Identifiable, Equatable, Sendable {
     public let id: UUID
+    public let requestKind: PendingRequestKind
     public let keyId: UUID
     public let keyName: String
     public let keyFingerprint: String
@@ -114,6 +131,8 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
     public let payloadSummary: SSHSignPayloadSummary
     public let peer: PeerProcessInfo
     public let terminalWindow: String
+    public let reasonSummary: String
+    public let contextLinkURL: String
     public let blastRadius: BlastRadiusReport
     public let createdAt: Date
 
@@ -125,8 +144,6 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
     public var sessionID: String { peer.sessionContext.sessionID }
     public var workingDirectory: String { peer.sessionContext.workingDirectory }
     public var commandSummary: String { peer.sessionContext.commandSummary }
-    public var reasonSummary: String { peer.sessionContext.reasonSummary }
-    public var contextLinkURL: String { peer.sessionContext.contextLinkURL }
     public var sessionLinkURL: String { peer.sessionContext.sessionLinkURL }
 
     public var overviewLine: String {
@@ -145,6 +162,7 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
 
     public init(
         id: UUID,
+        requestKind: PendingRequestKind = .sshSign,
         keyId: UUID,
         keyName: String,
         keyFingerprint: String,
@@ -152,10 +170,13 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
         payloadSummary: SSHSignPayloadSummary,
         peer: PeerProcessInfo,
         terminalWindow: String? = nil,
+        reasonSummary: String? = nil,
+        contextLinkURL: String? = nil,
         blastRadius: BlastRadiusReport = BlastRadiusReport(),
         createdAt: Date
     ) {
         self.id = id
+        self.requestKind = requestKind
         self.keyId = keyId
         self.keyName = keyName
         self.keyFingerprint = keyFingerprint
@@ -163,6 +184,8 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
         self.payloadSummary = payloadSummary
         self.peer = peer
         self.terminalWindow = terminalWindow ?? peer.sessionContext.terminalWindow
+        self.reasonSummary = reasonSummary ?? peer.sessionContext.reasonSummary
+        self.contextLinkURL = contextLinkURL ?? peer.sessionContext.contextLinkURL
         self.blastRadius = blastRadius
         self.createdAt = createdAt
     }
@@ -170,6 +193,7 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
     public func withTerminalWindow(_ updatedTitle: String) -> PendingSignRequest {
         PendingSignRequest(
             id: id,
+            requestKind: requestKind,
             keyId: keyId,
             keyName: keyName,
             keyFingerprint: keyFingerprint,
@@ -177,6 +201,8 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
             payloadSummary: payloadSummary,
             peer: peer,
             terminalWindow: updatedTitle,
+            reasonSummary: reasonSummary,
+            contextLinkURL: contextLinkURL,
             blastRadius: blastRadius,
             createdAt: createdAt
         )
@@ -185,6 +211,7 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
     public func withBlastRadius(_ updatedReport: BlastRadiusReport) -> PendingSignRequest {
         PendingSignRequest(
             id: id,
+            requestKind: requestKind,
             keyId: keyId,
             keyName: keyName,
             keyFingerprint: keyFingerprint,
@@ -192,7 +219,32 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
             payloadSummary: payloadSummary,
             peer: peer,
             terminalWindow: terminalWindow,
+            reasonSummary: reasonSummary,
+            contextLinkURL: contextLinkURL,
             blastRadius: updatedReport,
+            createdAt: createdAt
+        )
+    }
+
+    public func withRefreshedMetadata(
+        terminalWindow: String,
+        reasonSummary: String,
+        contextLinkURL: String,
+        blastRadius: BlastRadiusReport
+    ) -> PendingSignRequest {
+        PendingSignRequest(
+            id: id,
+            requestKind: requestKind,
+            keyId: keyId,
+            keyName: keyName,
+            keyFingerprint: keyFingerprint,
+            approvalPolicy: approvalPolicy,
+            payloadSummary: payloadSummary,
+            peer: peer,
+            terminalWindow: terminalWindow,
+            reasonSummary: reasonSummary,
+            contextLinkURL: contextLinkURL,
+            blastRadius: blastRadius,
             createdAt: createdAt
         )
     }
@@ -339,11 +391,31 @@ public enum ApprovalError: Error, Equatable, Sendable {
 public actor ApprovalQueueCoordinator {
     public static let defaultMaxPendingRequests = 64
     public static let defaultMaxHistoryEntries = 100
+    public static let defaultGateGrantTTLSeconds: TimeInterval = 30.0
+
+    private enum EntryDelivery {
+        case sshSign(payload: Data, continuation: CheckedContinuation<SSHAgentResponse, Never>)
+        case preConnectGate(continuation: CheckedContinuation<GateServerReply, Never>)
+
+        func resumeFailureOrRejected(reason: String) {
+            switch self {
+            case let .sshSign(_, cont):
+                cont.resume(returning: .failure)
+            case let .preConnectGate(cont):
+                cont.resume(returning: GateServerReply(decision: .rejected, message: reason))
+            }
+        }
+    }
 
     private struct QueuedEntry {
         var request: PendingSignRequest
-        let payload: Data
-        let continuation: CheckedContinuation<SSHAgentResponse, Never>
+        let delivery: EntryDelivery
+    }
+
+    private struct GateApprovalGrant {
+        let originRequest: PendingSignRequest
+        let boundPID: Int32
+        let expiresAt: Date
     }
 
     private let signer: any HardwareKeySigner
@@ -351,12 +423,14 @@ public actor ApprovalQueueCoordinator {
     private let outboxStore: OutboxStore?
     private let maxPendingRequests: Int
     private let maxHistoryEntries: Int
+    private let gateGrantTTLSeconds: TimeInterval
     private let clock: @Sendable () -> Date
     private let resolveITermTitles: Bool
     /// Dedicated serial queue so blocking Secure Enclave IPC never stalls Swift's cooperative pool.
     private let hardwareSignQueue = DispatchQueue(label: "com.coralstay.enclave-ssh-queue.hardware-sign")
 
     private var queue: [QueuedEntry] = []
+    private var gateGrants: [GateApprovalGrant] = []
     private var preCancelledIDs: Set<UUID> = []
     private var resolvedIDsOrder: [UUID] = []
     private var resolvedIDsSet: Set<UUID> = []
@@ -369,6 +443,7 @@ public actor ApprovalQueueCoordinator {
         outboxStore: OutboxStore? = nil,
         maxPendingRequests: Int = ApprovalQueueCoordinator.defaultMaxPendingRequests,
         maxHistoryEntries: Int = ApprovalQueueCoordinator.defaultMaxHistoryEntries,
+        gateGrantTTLSeconds: TimeInterval = ApprovalQueueCoordinator.defaultGateGrantTTLSeconds,
         resolveITermTitles: Bool = true,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -377,6 +452,7 @@ public actor ApprovalQueueCoordinator {
         self.outboxStore = outboxStore
         self.maxPendingRequests = maxPendingRequests
         self.maxHistoryEntries = maxHistoryEntries
+        self.gateGrantTTLSeconds = max(1.0, gateGrantTTLSeconds)
         self.resolveITermTitles = resolveITermTitles
         self.clock = clock
 
@@ -409,6 +485,7 @@ public actor ApprovalQueueCoordinator {
     }
 
     public func snapshot() async -> QueueSnapshot {
+        sweepExpiredGateGrants(at: clock())
         let unlockState = await unlockSession.state()
         return QueueSnapshot(
             pending: queue.map(\.request),
@@ -433,10 +510,92 @@ public actor ApprovalQueueCoordinator {
 
     public func lockNow() async {
         await unlockSession.lockNow()
+        let now = clock()
+        // Fail-Closed: purge any unconsumed pre-connect gate grants immediately when locked.
+        if !gateGrants.isEmpty {
+            let revoked = gateGrants
+            gateGrants.removeAll()
+            let reason = "서명 전 토글이 잠겨 게이트 승인을 회수했습니다."
+            for grant in revoked {
+                _ = try? outboxStore?.completeFailed(id: grant.originRequest.id, reason: reason, at: now)
+                recordHistory(from: grant.originRequest, outcome: .signingFailed(reason), at: now)
+            }
+        }
         await notifyObservers()
     }
 
+    /// Suspends a `git` pre-connect gate (`core.sshCommand = enclave-ssh-queue ssh-gate`) BEFORE opening
+    /// any TCP connection to GitHub — completely eliminating GitHub's ~120s LoginGraceTime idle timeout.
+    public func enqueuePreConnectGate(
+        requestID: UUID = UUID(),
+        hostSummary: String,
+        remoteCommand: String,
+        peer: PeerProcessInfo
+    ) async -> GateServerReply {
+        let now = clock()
+        sweepExpiredGateGrants(at: now)
+
+        let keys = signer.listKeys()
+        let selectedKey = keys.first(where: { $0.name == "github-auth" && $0.approvalPolicy.requiresUnlockedSession })
+            ?? keys.first(where: { $0.approvalPolicy.requiresUnlockedSession })
+        guard let key = selectedKey else {
+            return GateServerReply(decision: .bypass, message: "수동 승인 키가 없어 일반 SSH 경로로 진행합니다.")
+        }
+
+        let summary = SSHSignPayloadSummary.preConnectGate(host: hostSummary, remoteCommand: remoteCommand)
+        let pendingRequest = PendingSignRequest(
+            id: requestID,
+            requestKind: .preConnectGate,
+            keyId: key.id,
+            keyName: key.name,
+            keyFingerprint: key.fingerprint,
+            approvalPolicy: key.approvalPolicy,
+            payloadSummary: summary,
+            peer: peer,
+            createdAt: now
+        )
+
+        guard queue.count < maxPendingRequests else {
+            let msg = "대기열 상한(\(maxPendingRequests)) 초과"
+            let failRecord = makeOutboxRecord(from: pendingRequest, status: .failed, at: now, failureReason: msg)
+            try? outboxStore?.insert(failRecord)
+            markResolved(requestID)
+            recordHistory(from: pendingRequest, outcome: .signingFailed(msg), at: now)
+            await notifyObservers()
+            return GateServerReply(decision: .error, message: msg)
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || preCancelledIDs.remove(requestID) != nil {
+                    let discRecord = makeOutboxRecord(from: pendingRequest, status: .disconnected, at: now)
+                    try? outboxStore?.insert(discRecord)
+                    markResolved(requestID)
+                    continuation.resume(returning: GateServerReply(decision: .rejected, message: "클라이언트 연결 종료"))
+                    recordHistory(from: pendingRequest, outcome: .clientDisconnected, at: now)
+                    Task { await self.notifyObservers() }
+                    return
+                }
+
+                let enqueuedRecord = makeOutboxRecord(from: pendingRequest, status: .enqueued, at: now)
+                try? outboxStore?.insert(enqueuedRecord)
+
+                let entry = QueuedEntry(
+                    request: pendingRequest,
+                    delivery: .preConnectGate(continuation: continuation)
+                )
+                queue.append(entry)
+                Task { await self.notifyObservers() }
+                spawnAsyncEnrichment(for: pendingRequest)
+            }
+        } onCancel: {
+            Task { await self.cancelDisconnectedRequest(id: requestID) }
+        }
+    }
+
     /// Suspends manual-approval keys in the durable outbox; immediately signs auto-sign AI keys with audit logging.
+    /// When an already-approved `ssh-gate` process execv'd into `/usr/bin/ssh` with the exact same PID,
+    /// consumes its single-use PID-bound grant atomically so the user never approves twice.
     public func enqueueSignRequest(
         requestID: UUID = UUID(),
         keyBlob: Data,
@@ -449,8 +608,11 @@ public actor ApprovalQueueCoordinator {
 
         let summary = SSHPayloadInspector.inspect(payload)
         let now = clock()
+        sweepExpiredGateGrants(at: now)
+
         let pendingRequest = PendingSignRequest(
             id: requestID,
+            requestKind: .sshSign,
             keyId: key.id,
             keyName: key.name,
             keyFingerprint: key.fingerprint,
@@ -459,6 +621,36 @@ public actor ApprovalQueueCoordinator {
             peer: peer,
             createdAt: now
         )
+
+        // Single-use PID-bound handoff from an already-approved `ssh-gate` request (exact same PID via execv).
+        if key.approvalPolicy.requiresUnlockedSession,
+           peer.pid > 1,
+           let grantIndex = gateGrants.firstIndex(where: { $0.boundPID == peer.pid && $0.expiresAt > now }),
+           let authToken = await unlockSession.validToken()
+        {
+            let grant = gateGrants.remove(at: grantIndex)
+            do {
+                let signatureBlob = try await performHardwareSignOffActor(
+                    keyId: key.id,
+                    payload: payload,
+                    authToken: authToken
+                )
+                let doneAt = clock()
+                _ = try? outboxStore?.completeApproved(id: grant.originRequest.id, at: doneAt)
+                markResolved(requestID)
+                recordHistory(from: grant.originRequest, outcome: .approved, at: doneAt)
+                await notifyObservers()
+                return .signResponse(signatureBlob: signatureBlob)
+            } catch {
+                let failAt = clock()
+                let msg = error.localizedDescription
+                _ = try? outboxStore?.completeFailed(id: grant.originRequest.id, reason: msg, at: failAt)
+                markResolved(requestID)
+                recordHistory(from: grant.originRequest, outcome: .signingFailed(msg), at: failAt)
+                await notifyObservers()
+                return .failure
+            }
+        }
 
         // Fast path for AI auto-sign keys: execute hardware signing off-actor immediately and log to durable outbox.
         if key.approvalPolicy == .autoSign {
@@ -515,46 +707,50 @@ public actor ApprovalQueueCoordinator {
 
                 let entry = QueuedEntry(
                     request: pendingRequest,
-                    payload: payload,
-                    continuation: continuation
+                    delivery: .sshSign(payload: payload, continuation: continuation)
                 )
                 queue.append(entry)
                 Task { await self.notifyObservers() }
-
-                // Best-effort async enrichment of live iTerm2 window/tab title without blocking enqueue.
-                if resolveITermTitles, let itermUUID = peer.sessionContext.itermSessionUUID {
-                    let baseTitle = pendingRequest.terminalWindow
-                    Task.detached(priority: .utility) {
-                        if let liveTitle = PeerProcessInspector.resolveITerm2WindowTitle(sessionUUID: itermUUID) {
-                            let enriched = "\(baseTitle) — \(liveTitle)"
-                            await self.enrichTerminalTitle(requestID: requestID, terminalWindow: enriched)
-                        }
-                    }
-                }
-
-                // Best-effort async blast-radius computation (modified files + all referencing files in repo).
-                let cwdForBlast = pendingRequest.workingDirectory
-                let cmdForBlast = pendingRequest.commandSummary
-                let isCommitSign = pendingRequest.payloadSummary.badgeTitle.contains("SSHSIG")
-                if !cwdForBlast.isEmpty {
-                    Task.detached(priority: .utility) {
-                        let report = BlastRadiusAnalyzer.analyze(
-                            workingDirectory: cwdForBlast,
-                            commandSummary: cmdForBlast,
-                            isCommitSigning: isCommitSign
-                        )
-                        if !report.isEmpty {
-                            await self.enrichBlastRadius(requestID: requestID, report: report)
-                        }
-                    }
-                }
+                spawnAsyncEnrichment(for: pendingRequest)
             }
         } onCancel: {
             Task { await self.cancelDisconnectedRequest(id: requestID) }
         }
     }
 
+    private func spawnAsyncEnrichment(for pendingRequest: PendingSignRequest) {
+        let requestID = pendingRequest.id
+        // Best-effort async enrichment of live iTerm2 window/tab title without blocking enqueue.
+        if resolveITermTitles, let itermUUID = pendingRequest.peer.sessionContext.itermSessionUUID {
+            let baseTitle = pendingRequest.terminalWindow
+            Task.detached(priority: .utility) {
+                if let liveTitle = PeerProcessInspector.resolveITerm2WindowTitle(sessionUUID: itermUUID) {
+                    let enriched = "\(baseTitle) — \(liveTitle)"
+                    await self.enrichTerminalTitle(requestID: requestID, terminalWindow: enriched)
+                }
+            }
+        }
+
+        // Best-effort async blast-radius computation (modified files + modified functions + 1-depth referencers).
+        let cwdForBlast = pendingRequest.workingDirectory
+        let cmdForBlast = pendingRequest.commandSummary
+        let isCommitSign = pendingRequest.payloadSummary.badgeTitle.contains("SSHSIG")
+        if !cwdForBlast.isEmpty {
+            Task.detached(priority: .utility) {
+                let report = BlastRadiusAnalyzer.analyze(
+                    workingDirectory: cwdForBlast,
+                    commandSummary: cmdForBlast,
+                    isCommitSigning: isCommitSign
+                )
+                if !report.isEmpty {
+                    await self.enrichBlastRadius(requestID: requestID, report: report)
+                }
+            }
+        }
+    }
+
     public func approve(requestID: UUID) async -> Result<Void, ApprovalError> {
+        sweepExpiredGateGrants(at: clock())
         guard let index = queue.firstIndex(where: { $0.request.id == requestID }) else {
             return .failure(.requestNotFound(requestID))
         }
@@ -579,28 +775,43 @@ public actor ApprovalQueueCoordinator {
         }
         queue.remove(at: index)
         markResolved(requestID)
-        await notifyObservers()
 
-        do {
-            let signatureBlob = try await performHardwareSignOffActor(
-                keyId: entry.request.keyId,
-                payload: entry.payload,
-                authToken: token
+        switch entry.delivery {
+        case let .preConnectGate(gateContinuation):
+            // Mint a single-use PID-bound grant so the execv'd `/usr/bin/ssh` signs seamlessly ~0.3s later.
+            let grant = GateApprovalGrant(
+                originRequest: entry.request,
+                boundPID: entry.request.peer.pid,
+                expiresAt: claimTime.addingTimeInterval(gateGrantTTLSeconds)
             )
-            let doneAt = clock()
-            _ = try? outboxStore?.completeApproved(id: requestID, at: doneAt)
-            entry.continuation.resume(returning: .signResponse(signatureBlob: signatureBlob))
-            recordHistory(from: entry.request, outcome: .approved, at: doneAt)
+            gateGrants.append(grant)
+            gateContinuation.resume(returning: GateServerReply(decision: .approved, message: "승인됨"))
             await notifyObservers()
             return .success(())
-        } catch {
-            let failAt = clock()
-            let message = error.localizedDescription
-            _ = try? outboxStore?.completeFailed(id: requestID, reason: message, at: failAt)
-            entry.continuation.resume(returning: .failure)
-            recordHistory(from: entry.request, outcome: .signingFailed(message), at: failAt)
+
+        case let .sshSign(payload, signContinuation):
             await notifyObservers()
-            return .failure(.signingFailed(message))
+            do {
+                let signatureBlob = try await performHardwareSignOffActor(
+                    keyId: entry.request.keyId,
+                    payload: payload,
+                    authToken: token
+                )
+                let doneAt = clock()
+                _ = try? outboxStore?.completeApproved(id: requestID, at: doneAt)
+                signContinuation.resume(returning: .signResponse(signatureBlob: signatureBlob))
+                recordHistory(from: entry.request, outcome: .approved, at: doneAt)
+                await notifyObservers()
+                return .success(())
+            } catch {
+                let failAt = clock()
+                let message = error.localizedDescription
+                _ = try? outboxStore?.completeFailed(id: requestID, reason: message, at: failAt)
+                signContinuation.resume(returning: .failure)
+                recordHistory(from: entry.request, outcome: .signingFailed(message), at: failAt)
+                await notifyObservers()
+                return .failure(.signingFailed(message))
+            }
         }
     }
 
@@ -612,7 +823,7 @@ public actor ApprovalQueueCoordinator {
         _ = try? outboxStore?.markRejected(id: requestID, at: now)
         let entry = queue.remove(at: index)
         markResolved(requestID)
-        entry.continuation.resume(returning: .failure)
+        entry.delivery.resumeFailureOrRejected(reason: "사용자가 요청을 거절했습니다.")
         recordHistory(from: entry.request, outcome: .rejected, at: now)
         await notifyObservers()
     }
@@ -641,6 +852,107 @@ public actor ApprovalQueueCoordinator {
         }
     }
 
+    /// Refreshes live 1-depth blast radius, 1-line LLM/Git reason summary, iTerm2 title, and peer liveness
+    /// for one or all pending outbox items. Strictly read-only (never signs or approves).
+    public func refreshPending(requestID: UUID? = nil, checkPeerLiveness: Bool = true) async -> RefreshPendingResult {
+        sweepExpiredGateGrants(at: clock())
+        let targets: [PendingSignRequest]
+        if let requestID {
+            targets = queue.map(\.request).filter { $0.id == requestID }
+        } else {
+            targets = queue.map(\.request)
+        }
+        guard !targets.isEmpty else {
+            return RefreshPendingResult(refreshedCount: 0, prunedCount: 0)
+        }
+
+        var refreshedCount = 0
+        var prunedCount = 0
+
+        for target in targets {
+            // 1. Prune any dead peer whose PID vanished without clean EOF.
+            if checkPeerLiveness, target.peer.pid > 1 {
+                if kill(target.peer.pid, 0) != 0 && errno == ESRCH {
+                    await cancelDisconnectedRequest(id: target.id)
+                    prunedCount += 1
+                    continue
+                }
+            }
+
+            // 2. Recompute blast radius + latest 1-line reason/link + live iTerm2 title off-actor.
+            let resolveITerm = resolveITermTitles
+            let refreshed = await Task.detached(priority: .userInitiated) { () -> (BlastRadiusReport, String, String, String) in
+                let isCommitSign = target.payloadSummary.badgeTitle.contains("SSHSIG")
+                let blast: BlastRadiusReport
+                if !target.workingDirectory.isEmpty {
+                    blast = BlastRadiusAnalyzer.analyze(
+                        workingDirectory: target.workingDirectory,
+                        commandSummary: target.commandSummary,
+                        isCommitSigning: isCommitSign
+                    )
+                } else {
+                    blast = target.blastRadius
+                }
+
+                let (newReason, newLink) = PeerProcessInspector.refreshReasonAndLink(
+                    workingDirectory: target.workingDirectory,
+                    commandSummary: target.commandSummary,
+                    sessionLinkURL: target.sessionLinkURL,
+                    existingReason: target.reasonSummary,
+                    existingContextLink: target.contextLinkURL
+                )
+
+                var newTitle = target.terminalWindow
+                if resolveITerm, let itermUUID = target.peer.sessionContext.itermSessionUUID {
+                    if let liveTitle = PeerProcessInspector.resolveITerm2WindowTitle(sessionUUID: itermUUID) {
+                        let base = target.peer.sessionContext.terminalWindow
+                        newTitle = base.isEmpty ? liveTitle : "\(base) — \(liveTitle)"
+                    }
+                }
+                return (blast, newReason, newLink, newTitle)
+            }.value
+
+            guard let idx = queue.firstIndex(where: { $0.request.id == target.id }) else {
+                continue
+            }
+            let (newBlast, newReason, newLink, newTitle) = refreshed
+            let updatedReq = queue[idx].request.withRefreshedMetadata(
+                terminalWindow: newTitle,
+                reasonSummary: newReason,
+                contextLinkURL: newLink,
+                blastRadius: newBlast
+            )
+            queue[idx].request = updatedReq
+
+            let now = clock()
+            let blastJSON = Self.encodeBlastRadiusJSON(newBlast)
+            try? outboxStore?.updateBlastRadius(id: target.id, summary: newBlast.summaryLine, json: blastJSON, at: now)
+            try? outboxStore?.updateReasonContext(
+                id: target.id,
+                reasonSummary: newReason,
+                contextLinkURL: newLink,
+                terminalWindow: newTitle,
+                at: now
+            )
+            refreshedCount += 1
+        }
+
+        await notifyObservers()
+        return RefreshPendingResult(refreshedCount: refreshedCount, prunedCount: prunedCount)
+    }
+
+    private func sweepExpiredGateGrants(at now: Date) {
+        guard !gateGrants.isEmpty else { return }
+        let expired = gateGrants.filter { $0.expiresAt <= now }
+        guard !expired.isEmpty else { return }
+        gateGrants.removeAll { $0.expiresAt <= now }
+        let reason = "게이트 승인 후 \(Int(gateGrantTTLSeconds))초 내 SSH 서명 요청이 도착하지 않았습니다."
+        for grant in expired {
+            _ = try? outboxStore?.completeFailed(id: grant.originRequest.id, reason: reason, at: now)
+            recordHistory(from: grant.originRequest, outcome: .signingFailed(reason), at: now)
+        }
+    }
+
     /// Idempotent client disconnect cancellation (never pollutes preCancelledIDs for already-resolved requests).
     public func cancelDisconnectedRequest(id: UUID) async {
         if let index = queue.firstIndex(where: { $0.request.id == id }) {
@@ -648,7 +960,7 @@ public actor ApprovalQueueCoordinator {
             _ = try? outboxStore?.markDisconnected(id: id, at: now)
             let entry = queue.remove(at: index)
             markResolved(id)
-            entry.continuation.resume(returning: .failure)
+            entry.delivery.resumeFailureOrRejected(reason: "클라이언트 연결 종료")
             recordHistory(from: entry.request, outcome: .clientDisconnected, at: now)
             await notifyObservers()
             return

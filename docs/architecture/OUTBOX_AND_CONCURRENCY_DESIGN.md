@@ -10,7 +10,7 @@ updated_date: '2026-12-17'
 <!--
 [왜] 다중 터미널 동시 서명 요청에서 중복 서명·고아 요청·폴링 CPU 낭비·액터 재진입 레이스를 원천 차단하는 데이터 모델과 동시성 불변식을 명문화한다.
 [동작] outbox.db 테이블·상태 전이 머신·BEGIN IMMEDIATE CAS·self-pipe 소켓 수명주기·generation 방어·iTerm2 서킷 브레이커를 기술한다.
-[확인] ApprovalQueueAndSessionTests.swift, EndToEndOpenSSHAgentTests.swift, IdentityAndReasonContextTests.swift의 16개 단위·종단간 테스트로 불변식을 실측 검증한다.
+[확인] ApprovalQueueAndSessionTests.swift, EndToEndOpenSSHAgentTests.swift, IdentityAndReasonContextTests.swift의 18개 단위·종단간 테스트로 불변식을 실측 검증한다.
 [한계] 단일 호스트 단일 데몬 프로세스(SQLite3 WAL, busy_timeout=5000ms)를 전제로 하며 다중 데몬 동시 쓰기는 지원하지 않는다.
 -->
 

@@ -36,22 +36,24 @@ flowchart TB
     end
 
     subgraph CORE["EnclaveSSHQueueCore (코어 라이브러리 · 하드웨어/UI 추상화)"]
-        SRV["SSHAgentSocketServer.swift<br/>AF_UNIX(0600) · getpeereid · self-pipe poll"]
+        SRV["SSHAgentSocketServer.swift<br/>AF_UNIX(0600) agent.sock · getpeereid · self-pipe poll"]
+        GATE["PreConnectGateServer.swift<br/>AF_UNIX(0600) gate.sock · 연결 전 무제한 대기 · execv PID 승계"]
         PROTO["SSHAgentFraming / Protocol / WireFormat<br/>4B 프레임 조립 · OpenSSH ECDSA P-256"]
         INSP["PeerProcessInspector.swift<br/>KERN_PROCARGS2 · 세션 LLM 한 줄 사유 · 링크"]
         BLAST["BlastRadiusAnalyzer.swift<br/>git diff -U0 수정 함수 추출 · 1-depth 역추적"]
-        QUEUE["ApprovalQueueCoordinator (actor)<br/>정책 분기 · 전용 직렬 서명 큐"]
+        QUEUE["ApprovalQueueCoordinator (actor)<br/>정책 분기 · 단일 PID 티켓 · 리프레시 · 직렬 서명 큐"]
         OUTBOX["OutboxStore.swift<br/>SQLite3 WAL outbox.db (0600) · pending-summary.md"]
         UNLOCK["UnlockSessionManager (actor)<br/>Touch ID 단일 실행 · generation 재진입 차단"]
         KEY["SecureEnclaveKeyStore.swift<br/>SigningKeyStore · BiometricUnlocker 구현"]
         IDENT["IdentityManager.swift<br/>사람·기계 GitHub 키 선언형 수명주기"]
     end
 
-    MAIN --> APP & KEY & OUTBOX & IDENT
-    APP --> SRV & QUEUE & VM & OUTBOX
+    MAIN --> APP & KEY & OUTBOX & IDENT & GATE
+    APP --> SRV & GATE & QUEUE & VM & OUTBOX
     VM --> QUEUE & KEY
     VIEW --> VM
     SRV --> PROTO & INSP & QUEUE
+    GATE --> INSP & QUEUE
     QUEUE --> OUTBOX & UNLOCK & KEY & BLAST
     IDENT --> KEY
 ```
