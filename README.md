@@ -133,6 +133,19 @@ enclave-ssh-queue keygen --name ai-claude-code --policy auto-sign
 
 ---
 
+## 독립성 및 외부 워크스페이스 관계 (`dev-toolchain` · `homebrew-tap`)
+
+- **완전 독립 산출물 (역방향 종속 `0`)**: `enclave-ssh-queue`는 제3자 Swift 패키지·`Secretive`·`dev-toolchain`에 **어떠한 빌드·런타임 종속성도 갖지 않으며**, macOS 기본 내장 프레임워크 9종(`CryptoKit`, `LocalAuthentication`, `Security`, `SQLite3`, `AppKit`, `SwiftUI`, `Combine`, `Foundation`, `Darwin`)만으로 단독 동작합니다.
+- **외부 연동 방향 (단방향 참조)**:
+  ```text
+  dev-toolchain (workspace/tools.tsv prereq: cask:enclave-ssh-queue · workspace/repos.tsv)
+     └──▶ coralstay/homebrew-tap (Casks/enclave-ssh-queue.rb 배포)
+             └──▶ enclave-ssh-queue (독립 GitHub Release · SLSA v1 출처 증명)
+  ```
+  - [`dev-toolchain`](https://github.com/coralstay/dev-toolchain)은 새 Mac 부트스트랩 선행 도구 목록(`workspace/tools.tsv`)에서 `enclave-ssh-queue` 설치 여부만 읽기 전용으로 점검할 뿐, `enclave-ssh-queue`는 `dev-toolchain` 없이도 [`coralstay/homebrew-tap`](https://github.com/coralstay/homebrew-tap) 또는 소스 빌드로 단독 사용할 수 있습니다.
+
+---
+
 ## 설계 · 운영 · 보안 문서 (`docs/`)
 
 - **전체 문서 색인**: [`docs/README.md`](./docs/README.md)

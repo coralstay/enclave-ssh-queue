@@ -78,3 +78,13 @@ flowchart TB
 - `BiometricUnlocker` (`UnlockSession.swift`):
   - 실운영 구현: `MacOSBiometricUnlocker` (`LAContext.evaluatePolicy` / `evaluateAccessControl`)
   - 테스트 대역: `MockBiometricUnlocker` (지연·재진입·취소 시나리오 결정론적 제어)
+
+---
+
+## 5. 외부 워크스페이스와의 의존 방향 (`dev-toolchain` · `homebrew-tap`)
+
+| 대상 저장소 | 관계 방향 | 설명 |
+| :--- | :--- | :--- |
+| **`enclave-ssh-queue` → 외부** | **종속 없음 (`0`)** | 제3자 Swift 의존성·`Secretive`·`dev-toolchain` 참조 `0`건. Apple 기본 프레임워크만으로 단독 빌드·실행 가능. |
+| **`coralstay/homebrew-tap` → `enclave-ssh-queue`** | 단방향 배포 참조 | GitHub Release(`v*`) 아카이브와 `SHA-256`을 Cask(`Casks/enclave-ssh-queue.rb`)로 배포. |
+| **`coralstay/dev-toolchain` → `enclave-ssh-queue`** | 단방향 선행 도구 점검 | `workspace/tools.tsv`(`prereq: cask:enclave-ssh-queue`)에서 Homebrew Cask 설치 여부만 점검하고, `workspace/repos.tsv`에서 저장소 배치를 추적. |
