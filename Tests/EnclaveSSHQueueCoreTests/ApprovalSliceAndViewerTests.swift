@@ -815,4 +815,26 @@ struct ApprovalSliceAndViewerTests {
         #expect(QueueActionPolicy.shouldAutoLockOnPopoverClose(unlockState: unlockedState, lockOnClose: true, isInspectingInternalDiffWindow: true) == false)
         #expect(QueueActionPolicy.shouldAutoLockOnPopoverClose(unlockState: unlockedState, lockOnClose: true, isInspectingInternalDiffWindow: false) == true)
     }
+
+    // MARK: 14. Zero-Omission Guarantee Beyond 256 Modified Files
+
+    @Test("BlastRadiusAnalyzer preserves 100% of modified files in impacts even beyond 256 modified files (zero omission)")
+    func zeroOmissionBeyond256ModifiedFiles() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-300files-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let threeHundred = (1...300).map { String(format: "mod/file_%03d.swift", $0) }
+        let report = BlastRadiusAnalyzer.computeReferences(
+            repoRoot: tmp.path,
+            scopeLabel: "대형 변경",
+            modifiedFiles: threeHundred,
+            candidateFiles: []
+        )
+        #expect(report.truncated == true)
+        #expect(report.modifiedFiles.count == 300)
+        #expect(report.impacts.count == 300)
+        #expect(Set(report.impacts.map(\.modifiedFile)) == Set(threeHundred))
+    }
 }

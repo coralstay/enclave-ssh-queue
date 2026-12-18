@@ -263,7 +263,7 @@ public struct ResolvedBlastScope: Equatable, Sendable {
 }
 
 public enum BlastRadiusAnalyzer {
-    private static let maxModifiedFilesToTrace = 128
+    private static let maxModifiedFilesToTrace = 256
     private static let maxSymbolsPerFile = 24
     private static let maxTrackedFilesToScan = 1_500
     private static let maxFileBytes = 512 * 1024
@@ -772,6 +772,24 @@ public enum BlastRadiusAnalyzer {
                     references: refs
                 )
             )
+        }
+        // Zero-omission guarantee: even if modifiedFiles exceeds maxModifiedFilesToTrace, EVERY modified file
+        // still appears in `impacts` so popover/CLI listings NEVER silently drop files #257+.
+        if truncatedModified {
+            for overflowPath in modifiedFiles.dropFirst(maxModifiedFilesToTrace) {
+                let syms = (modifiedSymbolsByFile[overflowPath] ?? []).filter { isUsefulSymbol($0) }
+                allModifiedSymbols.formUnion(syms)
+                impacts.append(
+                    BlastRadiusFileImpact(
+                        modifiedFile: overflowPath,
+                        changeKind: changeKinds[overflowPath] ?? .modified,
+                        oldPath: renameOldPaths[overflowPath],
+                        modifiedSymbols: syms,
+                        referencedBy: [],
+                        references: []
+                    )
+                )
+            }
         }
 
         return BlastRadiusReport(
