@@ -121,19 +121,24 @@ struct EndToEndOpenSSHAgentTests {
         #expect(await coordinator.snapshot().pending.isEmpty)
 
         // 2) Two concurrent human toggle-click sign requests enqueue cleanly with 0 Touch ID popups.
-        let signTask1 = Task.detached {
-            try runExternalProcess(
-                executable: "/usr/bin/ssh-keygen",
-                arguments: ["-Y", "sign", "-f", humanPubURL.path, "-n", "git", file1.path],
-                environment: ["SSH_AUTH_SOCK": socketPath]
-            )
+        // Run blocking ssh-keygen subprocesses off the Swift cooperative pool to avoid 3-core CI starvation.
+        let signTask1 = Task {
+            try await runOffCooperativePool {
+                try runExternalProcess(
+                    executable: "/usr/bin/ssh-keygen",
+                    arguments: ["-Y", "sign", "-f", humanPubURL.path, "-n", "git", file1.path],
+                    environment: ["SSH_AUTH_SOCK": socketPath]
+                )
+            }
         }
-        let signTask2 = Task.detached {
-            try runExternalProcess(
-                executable: "/usr/bin/ssh-keygen",
-                arguments: ["-Y", "sign", "-f", humanPubURL.path, "-n", "git", file2.path],
-                environment: ["SSH_AUTH_SOCK": socketPath]
-            )
+        let signTask2 = Task {
+            try await runOffCooperativePool {
+                try runExternalProcess(
+                    executable: "/usr/bin/ssh-keygen",
+                    arguments: ["-Y", "sign", "-f", humanPubURL.path, "-n", "git", file2.path],
+                    environment: ["SSH_AUTH_SOCK": socketPath]
+                )
+            }
         }
 
         var pending: [PendingSignRequest] = []

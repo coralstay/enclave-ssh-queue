@@ -33,6 +33,7 @@ permissions:
 jobs:
   release:
     runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - name: Resolve release tag and version
         id: meta

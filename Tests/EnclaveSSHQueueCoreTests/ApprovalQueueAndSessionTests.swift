@@ -18,6 +18,32 @@ import EnclaveSSHQueueCore
 import Foundation
 import Testing
 
+/// Executes blocking POSIX/Process calls on a dedicated GCD queue so they NEVER starve
+/// Swift's fixed-size cooperative concurrency thread pool (e.g. 3-core macOS CI runners).
+func runOffCooperativePool<T: Sendable>(
+    _ work: @escaping @Sendable () throws -> T
+) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                continuation.resume(returning: try work())
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+}
+
+func runOffCooperativePool<T: Sendable>(
+    _ work: @escaping @Sendable () -> T
+) async -> T {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            continuation.resume(returning: work())
+        }
+    }
+}
+
 final class TestClock: @unchecked Sendable {
     private let lock = NSLock()
     private var current: Date

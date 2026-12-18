@@ -428,6 +428,12 @@ public actor ApprovalQueueCoordinator {
     private let resolveITermTitles: Bool
     /// Dedicated serial queue so blocking Secure Enclave IPC never stalls Swift's cooperative pool.
     private let hardwareSignQueue = DispatchQueue(label: "com.coralstay.enclave-ssh-queue.hardware-sign")
+    /// Dedicated concurrent GCD queue so blocking git/osascript metadata subprocesses never stall Swift's cooperative pool.
+    private let metadataIOQueue = DispatchQueue(
+        label: "com.coralstay.enclave-ssh-queue.metadata-io",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     private var queue: [QueuedEntry] = []
     private var gateGrants: [GateApprovalGrant] = []
@@ -725,30 +731,31 @@ public actor ApprovalQueueCoordinator {
 
     private func spawnAsyncEnrichment(for pendingRequest: PendingSignRequest) {
         let requestID = pendingRequest.id
-        // Best-effort async enrichment of live iTerm2 window/tab title without blocking enqueue.
+        let ioQueue = metadataIOQueue
+        // Best-effort async enrichment of live iTerm2 window/tab title off the Swift cooperative pool.
         if resolveITermTitles, let itermUUID = pendingRequest.peer.sessionContext.itermSessionUUID {
             let baseTitle = pendingRequest.terminalWindow
-            Task.detached(priority: .utility) {
+            ioQueue.async {
                 if let liveTitle = PeerProcessInspector.resolveITerm2WindowTitle(sessionUUID: itermUUID) {
                     let enriched = "\(baseTitle) — \(liveTitle)"
-                    await self.enrichTerminalTitle(requestID: requestID, terminalWindow: enriched)
+                    Task { await self.enrichTerminalTitle(requestID: requestID, terminalWindow: enriched) }
                 }
             }
         }
 
-        // Best-effort async blast-radius computation (modified files + modified functions + 1-depth referencers).
+        // Best-effort async blast-radius computation off the Swift cooperative pool.
         let cwdForBlast = pendingRequest.workingDirectory
         let cmdForBlast = pendingRequest.commandSummary
         let isCommitSign = pendingRequest.payloadSummary.badgeTitle.contains("SSHSIG")
         if !cwdForBlast.isEmpty {
-            Task.detached(priority: .utility) {
+            ioQueue.async {
                 let report = BlastRadiusAnalyzer.analyze(
                     workingDirectory: cwdForBlast,
                     commandSummary: cmdForBlast,
                     isCommitSigning: isCommitSign
                 )
                 if !report.isEmpty {
-                    await self.enrichBlastRadius(requestID: requestID, report: report)
+                    Task { await self.enrichBlastRadius(requestID: requestID, report: report) }
                 }
             }
         }
@@ -891,38 +898,41 @@ public actor ApprovalQueueCoordinator {
                 }
             }
 
-            // 2. Recompute blast radius + latest 1-line reason/link + live iTerm2 title off-actor.
+            // 2. Recompute blast radius + latest 1-line reason/link + live iTerm2 title off the Swift cooperative pool.
             let resolveITerm = resolveITermTitles
-            let refreshed = await Task.detached(priority: .userInitiated) { () -> (BlastRadiusReport, String, String, String) in
-                let isCommitSign = target.payloadSummary.badgeTitle.contains("SSHSIG")
-                let blast: BlastRadiusReport
-                if !target.workingDirectory.isEmpty {
-                    blast = BlastRadiusAnalyzer.analyze(
+            let ioQueue = metadataIOQueue
+            let refreshed = await withCheckedContinuation { (continuation: CheckedContinuation<(BlastRadiusReport, String, String, String), Never>) in
+                ioQueue.async {
+                    let isCommitSign = target.payloadSummary.badgeTitle.contains("SSHSIG")
+                    let blast: BlastRadiusReport
+                    if !target.workingDirectory.isEmpty {
+                        blast = BlastRadiusAnalyzer.analyze(
+                            workingDirectory: target.workingDirectory,
+                            commandSummary: target.commandSummary,
+                            isCommitSigning: isCommitSign
+                        )
+                    } else {
+                        blast = target.blastRadius
+                    }
+
+                    let (newReason, newLink) = PeerProcessInspector.refreshReasonAndLink(
                         workingDirectory: target.workingDirectory,
                         commandSummary: target.commandSummary,
-                        isCommitSigning: isCommitSign
+                        sessionLinkURL: target.sessionLinkURL,
+                        existingReason: target.reasonSummary,
+                        existingContextLink: target.contextLinkURL
                     )
-                } else {
-                    blast = target.blastRadius
-                }
 
-                let (newReason, newLink) = PeerProcessInspector.refreshReasonAndLink(
-                    workingDirectory: target.workingDirectory,
-                    commandSummary: target.commandSummary,
-                    sessionLinkURL: target.sessionLinkURL,
-                    existingReason: target.reasonSummary,
-                    existingContextLink: target.contextLinkURL
-                )
-
-                var newTitle = target.terminalWindow
-                if resolveITerm, let itermUUID = target.peer.sessionContext.itermSessionUUID {
-                    if let liveTitle = PeerProcessInspector.resolveITerm2WindowTitle(sessionUUID: itermUUID) {
-                        let base = target.peer.sessionContext.terminalWindow
-                        newTitle = base.isEmpty ? liveTitle : "\(base) — \(liveTitle)"
+                    var newTitle = target.terminalWindow
+                    if resolveITerm, let itermUUID = target.peer.sessionContext.itermSessionUUID {
+                        if let liveTitle = PeerProcessInspector.resolveITerm2WindowTitle(sessionUUID: itermUUID) {
+                            let base = target.peer.sessionContext.terminalWindow
+                            newTitle = base.isEmpty ? liveTitle : "\(base) — \(liveTitle)"
+                        }
                     }
+                    continuation.resume(returning: (blast, newReason, newLink, newTitle))
                 }
-                return (blast, newReason, newLink, newTitle)
-            }.value
+            }
 
             guard let idx = queue.firstIndex(where: { $0.request.id == target.id }) else {
                 continue

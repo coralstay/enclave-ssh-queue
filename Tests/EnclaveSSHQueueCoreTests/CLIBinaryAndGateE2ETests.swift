@@ -170,17 +170,19 @@ struct CLIBinaryAndGateE2ETests {
             agentServer.stop()
         }
 
-        // Launch the REAL compiled binary: `enclave-ssh-queue ssh-gate git@github.com "git-receive-pack 'coralstay/e2e.git'"`
-        let procTask = Task.detached(priority: .userInitiated) {
-            try Self.runBinary(
-                binaryURL,
-                args: ["ssh-gate", "-o", "BatchMode=yes", "git@github.com", "git-receive-pack 'coralstay/e2e.git'"],
-                envOverrides: [
-                    "SSH_AUTH_SOCK": agentSockURL.path,
-                    "ENCLAVE_SSH_QUEUE_GATE_SOCK": gateSockURL.path,
-                    "ENCLAVE_SSH_QUEUE_SSH_BIN": fakeSSHURL.path,
-                ]
-            )
+        // Launch the REAL compiled binary off Swift's cooperative pool (prevents 3-core CI pool starvation!)
+        let procTask = Task {
+            try await runOffCooperativePool {
+                try Self.runBinary(
+                    binaryURL,
+                    args: ["ssh-gate", "-o", "BatchMode=yes", "git@github.com", "git-receive-pack 'coralstay/e2e.git'"],
+                    envOverrides: [
+                        "SSH_AUTH_SOCK": agentSockURL.path,
+                        "ENCLAVE_SSH_QUEUE_GATE_SOCK": gateSockURL.path,
+                        "ENCLAVE_SSH_QUEUE_SSH_BIN": fakeSSHURL.path,
+                    ]
+                )
+            }
         }
 
         // Wait until gate request arrives in outbox
@@ -249,15 +251,17 @@ struct CLIBinaryAndGateE2ETests {
         #expect((await coord.snapshot()).pending.isEmpty)
 
         // 2) Rejection over real gate.sock exits 1 and NEVER runs fake SSH
-        let rejectTask = Task.detached(priority: .userInitiated) {
-            try Self.runBinary(
-                binaryURL,
-                args: ["ssh-gate", "git@github.com", "git-receive-pack 'coralstay/nope.git'"],
-                envOverrides: [
-                    "ENCLAVE_SSH_QUEUE_GATE_SOCK": gateSockURL.path,
-                    "ENCLAVE_SSH_QUEUE_SSH_BIN": fakeSSHURL.path,
-                ]
-            )
+        let rejectTask = Task {
+            try await runOffCooperativePool {
+                try Self.runBinary(
+                    binaryURL,
+                    args: ["ssh-gate", "git@github.com", "git-receive-pack 'coralstay/nope.git'"],
+                    envOverrides: [
+                        "ENCLAVE_SSH_QUEUE_GATE_SOCK": gateSockURL.path,
+                        "ENCLAVE_SSH_QUEUE_SSH_BIN": fakeSSHURL.path,
+                    ]
+                )
+            }
         }
         var targetID: UUID?
         for _ in 0 ..< 80 {
@@ -303,7 +307,7 @@ struct CLIBinaryAndGateE2ETests {
 
         let verRes = try Self.runBinary(binaryURL, args: ["--version"])
         #expect(verRes.exitCode == 0)
-        #expect(verRes.stdout.contains("enclave-ssh-queue 0.5.0"))
+        #expect(verRes.stdout.contains("enclave-ssh-queue 0.5.1"))
 
         let badRes = try Self.runBinary(binaryURL, args: ["--definitely-unknown-flag"])
         #expect(badRes.exitCode == 2)

@@ -16,6 +16,16 @@ updated_date: '2026-12-17'
 
 # Changelog
 
+## v0.5.1 (2026-12-17)
+
+### 동시성 · 지속적 통합 안정성 수정
+- **Swift 협동 스레드 풀 고갈 교착 원천 제거 (`ApprovalQueue`, 1~3계층 테스트 스위트)**:
+  - `ApprovalQueueCoordinator`의 `git diff`(폭발 반경)·`osascript`(`iTerm2` 제목)·리프레시 서브프로세스를 `Task.detached` 대신 전용 비협동 `DispatchQueue`(`metadataIOQueue`)로 격리해 코어 수가 적은 환경에서도 협동 스레드 풀 고갈을 원천 차단했습니다.
+  - 종단간 테스트(`EndToEndOpenSSHAgentTests`, `IdentityAndReasonContextTests`, `CLIBinaryAndGateE2ETests`)의 모든 블로킹 서브프로세스·유닉스 소켓 대기를 `runOffCooperativePool`로 분리해 3코어 `macos-15` GitHub Actions 러너에서도 26/26 테스트가 2초 이내 완료되도록 수정했습니다.
+- **워크플로 안전 시간 상한**: `ci.yml` · `release.yml` 작업에 `timeout-minutes: 15`를 명시했습니다.
+
+---
+
 ## v0.5.0 (2026-12-17)
 
 ### 주요 추가 기능

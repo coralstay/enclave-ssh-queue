@@ -483,12 +483,14 @@ struct IdentityAndReasonContextTests {
         defer { gateServer.stop() }
         #expect(PreConnectGateClient.isGateListening(socketPath: gateSocketURL.path))
 
-        // Spawn a real gate client waiting over gate.sock
-        let clientTask = Task.detached(priority: .userInitiated) {
-            PreConnectGateClient.requestApproval(
-                socketPath: gateSocketURL.path,
-                sshArgs: ["git@github.com", "git-receive-pack 'coralstay/demo.git'"]
-            )
+        // Spawn a real gate client waiting over gate.sock off Swift's cooperative pool
+        let clientTask = Task {
+            await runOffCooperativePool {
+                PreConnectGateClient.requestApproval(
+                    socketPath: gateSocketURL.path,
+                    sshArgs: ["git@github.com", "git-receive-pack 'coralstay/demo.git'"]
+                )
+            }
         }
 
         // Wait until gate request appears in outbox queue
@@ -581,11 +583,13 @@ struct IdentityAndReasonContextTests {
         #expect(revokedRec.status == .failed)
 
         // Rejection over real gate.sock returns .rejected
-        let rejectClientTask = Task.detached(priority: .userInitiated) {
-            PreConnectGateClient.requestApproval(
-                socketPath: gateSocketURL.path,
-                sshArgs: ["git@github.com", "git-receive-pack 'coralstay/reject.git'"]
-            )
+        let rejectClientTask = Task {
+            await runOffCooperativePool {
+                PreConnectGateClient.requestApproval(
+                    socketPath: gateSocketURL.path,
+                    sshArgs: ["git@github.com", "git-receive-pack 'coralstay/reject.git'"]
+                )
+            }
         }
         var rejectReqID: UUID?
         for _ in 0 ..< 50 {
