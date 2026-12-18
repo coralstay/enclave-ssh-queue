@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-18'
 // ---
 // [왜] GUI 메뉴바 데몬 실행(serve), Secure Enclave 키 정책별 생성(toggle-click/auto-sign), 영속 아웃박스 조회(outbox),
 //   상태 점검과 설정 출력을 표준 POSIX/GNU CLI 계약(--help, --version, --json)으로 단일 바이너리에서 제공해야 한다.
@@ -43,7 +43,8 @@ private func printHelp() {
       autostart    macOS 로그인 시 자동 실행(LaunchAgent)을 설치·해제·조회합니다.
       gate         Git 연결 전 승인 대기 게이트(core.sshCommand = enclave-ssh-queue ssh-gate)를 설치·해제·점검합니다.
       ssh-gate     core.sshCommand 내부 진입점 (연결 전 승인 대기 후 동일 PID로 /usr/bin/ssh 실행).
-      blast        Git 수정 파일·수정 함수 및 1-depth 참조 파일(폭발 반경)을 사전 점검합니다.
+      blast        Git 수정 파일·수정 함수·1-depth 참조 파일(전수 표시) 및 3~5파일 [업무이름] 분할 계획을 점검합니다.
+      diff         특정 수정/참조 파일의 불변 Git Diff를 터미널·VS Code·iTerm2+nvim 뷰어로 엽니다.
       identity     사람·기계(AI) GitHub 인증·서명 키 세트 전 생애주기를 선언적으로 관리합니다.
       keygen       Apple Secure Enclave P-256 키를 생성하고 OpenSSH 공개키를 출력합니다.
       keys         관리 중인 Secure Enclave 키 목록과 승인 정책을 출력합니다.
@@ -73,8 +74,11 @@ private func printHelp() {
       enclave-ssh-queue gate uninstall       git config --global --unset core.sshCommand 해제
       enclave-ssh-queue gate status          gate.sock 실행 여부 및 core.sshCommand 설정 상태 확인
 
-    blast 사용법 (커밋·푸시 전 1-depth 폭발 반경 사전 점검):
-      enclave-ssh-queue blast [--repo <경로>] [--staged | --unpushed | --head] [--max-files N] [--max-refs M] [--fail-on-large] [--json]
+    blast 사용법 (3~5파일 압축 폭발 반경 사전 점검 및 [업무이름] 분할 계획):
+      enclave-ssh-queue blast [--repo <경로>] [--staged | --unpushed | --head] [--max-files N] [--max-refs M] [--work <업무이름>] [--plan-split] [--fail-on-large] [--json]
+
+    diff 사용법 (승인 대상 파일의 불변 Git Diff 열기):
+      enclave-ssh-queue diff <상대경로> [--repo <경로>] [--staged | --unpushed | --head] [--viewer builtin|vscode|iterm-nvim|system] [--ref]
 
     identity 사용법:
       enclave-ssh-queue identity init [--agents a,b] [--human-signing-policy toggle-click|biometry-timed] [--human-signers-file <경로>] [--force]
@@ -121,12 +125,13 @@ private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
     let valueOptions: Set<String> = [
         "--data-dir", "--socket", "--name", "--policy", "--limit",
         "--config", "--agents", "--human-signing-policy", "--human-signers-file",
-        "--repo", "--max-files", "--max-refs",
+        "--repo", "--max-files", "--max-refs", "--work", "--viewer",
     ]
     let boolFlags: Set<String> = [
         "--json", "--no-biometry", "--open-window", "--pending",
         "--dry-run", "--force", "--register-github", "-h", "--help",
         "--staged", "--unpushed", "--head", "--fail-on-large",
+        "--plan-split", "--ref",
     ]
 
     var positional: [String] = []
@@ -624,36 +629,69 @@ private func handleBlast(args: CLIArgs) throws -> Int32 {
     }
     let maxFiles = args.options["--max-files"].flatMap(Int.init) ?? BlastRadiusReport.defaultLargeModifiedFileThreshold
     let maxRefs = args.options["--max-refs"].flatMap(Int.init) ?? BlastRadiusReport.defaultLargeReferencingFileThreshold
-    let report = BlastRadiusAnalyzer.analyze(workingDirectory: repoPath, scope: scope)
+    let explicitWork = args.options["--work"]
+    let planSplit = args.flags.contains("--plan-split")
+    let report = BlastRadiusAnalyzer.analyze(
+        workingDirectory: repoPath,
+        scope: scope,
+        explicitWorkName: explicitWork,
+        maxModifiedFiles: maxFiles
+    )
     let isLarge = report.isLargeChange(maxModifiedFiles: maxFiles, maxReferencingFiles: maxRefs)
+    let splitBuckets: [SplitSliceBucket]
+    if planSplit || isLarge {
+        let label = explicitWork ?? report.workSlice.primaryWorkTag?.workName ?? "작업이름"
+        splitBuckets = ApprovalSlicePolicy.suggestSplitPlan(
+            modifiedFiles: report.modifiedFiles,
+            impacts: report.impacts,
+            workName: label,
+            maxFilesPerSlice: maxFiles
+        )
+    } else {
+        splitBuckets = []
+    }
 
     if args.flags.contains("--json") {
         struct BlastDTO: Encodable {
             let repo_root: String
             let scope: String
+            let base_ref: String
+            let head_ref: String
             let summary: String
             let button_badge: String
+            let work_tag: String?
             let large_change: Bool
             let max_modified_files: Int
             let max_referencing_files: Int
+            let human_modified_files: [String]
+            let generated_modified_files: [String]
             let modified_files: [String]
             let modified_symbols: [String]
             let referencing_files: [String]
             let impacts: [BlastRadiusFileImpact]
+            let commits: [SliceCommitInfo]
+            let suggested_splits: [SplitSliceBucket]
             let truncated: Bool
         }
         let dto = BlastDTO(
             repo_root: report.repoRoot,
             scope: report.scopeLabel,
+            base_ref: report.baseRef,
+            head_ref: report.headRef,
             summary: report.summaryLine,
             button_badge: report.buttonBadge,
+            work_tag: report.workTagBadge,
             large_change: isLarge,
             max_modified_files: maxFiles,
             max_referencing_files: maxRefs,
+            human_modified_files: report.workSlice.humanModifiedFiles,
+            generated_modified_files: report.workSlice.generatedModifiedFiles,
             modified_files: report.modifiedFiles,
             modified_symbols: report.modifiedSymbols,
             referencing_files: report.referencingFiles,
             impacts: report.impacts,
+            commits: report.workSlice.commits,
+            suggested_splits: splitBuckets,
             truncated: report.truncated
         )
         let encoder = JSONEncoder()
@@ -665,11 +703,21 @@ private func handleBlast(args: CLIArgs) throws -> Int32 {
     } else {
         print(report.summaryLine)
         if isLarge {
-            print("경고: 대규모 변경 임계치 초과 (수정 \(report.modifiedFiles.count)/\(maxFiles), 1-depth 참조 \(report.referencingFiles.count)/\(maxRefs))")
+            print("경고: 대규모 변경 임계치 초과 — 폭발 반경 3~5파일 압축 권장 (사람 수정 \(report.workSlice.humanModifiedFiles.count)/\(maxFiles), 생성물 \(report.workSlice.generatedModifiedFiles.count)개, 1-depth 참조 \(report.referencingFiles.count)/\(maxRefs))")
+        }
+        if !report.workSlice.commits.isEmpty {
+            print("커밋 목록 (\(report.workSlice.commits.count)건 · 전수 표시):")
+            for c in report.workSlice.commits {
+                let tagPart = c.workTag.map { "\($0.badgeLabel) " } ?? ""
+                let budgetMark = c.exceedsBudget ? " [상한초과]" : ""
+                print("  \(c.shortSHA) \(tagPart)\(c.subject) (\(c.humanFileCount)파일\(budgetMark))")
+            }
         }
         for impact in report.impacts {
-            let syms = impact.modifiedSymbols.isEmpty ? "" : " [\(impact.modifiedSymbols.joined(separator: ", "))]"
-            print("M \(impact.modifiedFile)\(syms)")
+            let isGen = ApprovalSlicePolicy.isGeneratedPath(impact.modifiedFile)
+            let marker = isGen ? "G" : "M"
+            let syms = impact.modifiedSymbols.isEmpty ? (isGen ? " [generated]" : "") : " [\(impact.modifiedSymbols.joined(separator: ", "))]"
+            print("\(marker) \(impact.modifiedFile)\(syms)")
             if impact.references.isEmpty {
                 print("  ↳ 1-depth 참조 파일 없음")
             } else {
@@ -679,12 +727,81 @@ private func handleBlast(args: CLIArgs) throws -> Int32 {
                 }
             }
         }
+        if !splitBuckets.isEmpty {
+            print("")
+            print("3~5파일 분할 승인 계획 (\(splitBuckets.count)개 슬라이스 · 전수 파일 포함):")
+            for bucket in splitBuckets {
+                print("  \(bucket.suggestedCommitSubject)")
+                for f in bucket.files {
+                    print("    - \(f)")
+                }
+            }
+        }
     }
 
     if args.flags.contains("--fail-on-large") && isLarge {
         return 3
     }
     return 0
+}
+
+private func handleDiff(args: CLIArgs) throws -> Int32 {
+    guard let relativePath = args.positional.first, !relativePath.isEmpty else {
+        fputs("오류: diff 대상 파일 상대 경로를 지정하세요. 예: enclave-ssh-queue diff Sources/Foo.swift\n", stderr)
+        return 2
+    }
+    let repoPath = args.options["--repo"] ?? FileManager.default.currentDirectoryPath
+    let scope: BlastScope
+    if args.flags.contains("--staged") {
+        scope = .staged
+    } else if args.flags.contains("--unpushed") {
+        scope = .unpushed
+    } else if args.flags.contains("--head") {
+        scope = .head
+    } else {
+        scope = .auto
+    }
+    let modeStr = args.options["--viewer"] ?? FileViewerMode.builtinDiff.rawValue
+    guard let viewerMode = FileViewerMode(rawValue: modeStr) else {
+        fputs("오류: 지원하지 않는 --viewer 값입니다: \(modeStr) (builtin | vscode | iterm-nvim | system)\n", stderr)
+        return 2
+    }
+    let isRef = args.flags.contains("--ref")
+    let report = BlastRadiusAnalyzer.analyze(workingDirectory: repoPath, scope: scope)
+    let repoRoot = report.repoRoot.isEmpty ? repoPath : report.repoRoot
+
+    if viewerMode == .builtinDiff {
+        let preview = DiffViewerLauncher.buildPreview(
+            repoRoot: repoRoot,
+            relativePath: relativePath,
+            baseRef: report.baseRef,
+            headRef: report.headRef,
+            isReferenceOnly: isRef
+        )
+        if let err = preview.errorMessage {
+            fputs("오류: \(err)\n", stderr)
+            return 1
+        }
+        print(preview.diffText)
+        return 0
+    }
+
+    let result = DiffViewerLauncher.launchExternal(
+        mode: viewerMode,
+        repoRoot: repoRoot,
+        relativePath: relativePath,
+        baseRef: report.baseRef,
+        headRef: report.headRef,
+        isReferenceOnly: isRef
+    )
+    switch result {
+    case let .success(summary):
+        print("뷰어 열기 완료: \(summary)")
+        return 0
+    case let .failure(err):
+        fputs("오류: \(err.localizedDescription)\n", stderr)
+        return 1
+    }
 }
 
 private func runCLI() -> Int32 {
@@ -730,6 +847,9 @@ private func runCLI() -> Int32 {
 
         case "blast":
             return try handleBlast(args: args)
+
+        case "diff":
+            return try handleDiff(args: args)
 
         case "identity":
             return try handleIdentity(args: args, dataDir: dataDir, socketURL: socketURL)

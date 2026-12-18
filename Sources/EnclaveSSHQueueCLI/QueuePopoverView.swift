@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-18'
 // ---
 // [왜] 자동 Touch ID 팝업 없이 아웃박스 대기열에서 요청 개요·세션 ID·터미널 창 이름을 눈으로 확인하고,
 //   Touch ID 1회로 켠 ON/OFF 토글 상태에서 마우스 클릭만으로 승인·거절할 수 있어야 한다.
@@ -52,7 +52,24 @@ struct QueuePopoverView: View {
             Divider()
             footerSection
         }
-        .frame(width: 490, height: 600)
+        .frame(width: 540, height: 640)
+        .sheet(item: $viewModel.activeDiffPreview) { payload in
+            DiffInspectorSheet(
+                payload: payload,
+                onLaunchExternal: { mode in
+                    viewModel.launchExternalFromActivePreview(mode: mode)
+                },
+                onCopyPath: {
+                    let abs = URL(fileURLWithPath: payload.repoRoot)
+                        .appendingPathComponent(payload.relativePath)
+                        .path
+                    viewModel.copyToClipboard(abs, toast: "파일 경로를 복사했습니다.")
+                },
+                onClose: {
+                    viewModel.activeDiffPreview = nil
+                }
+            )
+        }
     }
 
     private var headerSection: some View {
@@ -141,6 +158,21 @@ struct QueuePopoverView: View {
                 Toggle("창 닫을 때 자동 OFF", isOn: $viewModel.lockOnClose)
                     .font(.caption)
                     .toggleStyle(.checkbox)
+                Spacer()
+                HStack(spacing: 4) {
+                    Text("파일 뷰어")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Picker("파일 뷰어", selection: $viewModel.viewerMode) {
+                        ForEach(FileViewerMode.allCases) { mode in
+                            Text(mode.shortBadge).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.mini)
+                    .frame(width: 108)
+                }
             }
         }
         .padding(10)
@@ -286,6 +318,14 @@ struct QueuePopoverView: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.purple.opacity(0.14)))
+                if let workTag = item.blastRadius.workTagBadge {
+                    Text(workTag)
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(.indigo)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.indigo.opacity(0.14)))
+                }
                 if item.requestKind == .preConnectGate {
                     Text("유휴 만료 없음")
                         .font(.caption2.weight(.medium))
@@ -618,37 +658,90 @@ struct QueuePopoverView: View {
     }
 
     private func blastRadiusDisclosure(_ report: BlastRadiusReport) -> some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(report.impacts.prefix(10), id: \.modifiedFile) { impact in
+        let slice = report.workSlice
+        return DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                if let guidance = slice.budgetGuidance {
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: "scissors")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                        Text(guidance)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.red.opacity(0.10)))
+                }
+
+                if slice.commits.count > 1 {
                     VStack(alignment: .leading, spacing: 2) {
-                        blastFileLinkRow(repoRoot: report.repoRoot, relativePath: impact.modifiedFile, prefix: "M", detail: impact.modifiedSymbols.isEmpty ? "" : "[\(impact.modifiedSymbols.prefix(4).joined(separator: ", "))]")
-                        if impact.references.isEmpty {
-                            Text("    ↳ 1-depth 참조 파일 없음")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        } else {
-                            ForEach(impact.references.prefix(8), id: \.file) { ref in
-                                blastFileLinkRow(
-                                    repoRoot: report.repoRoot,
-                                    relativePath: ref.file,
-                                    prefix: "  ↳",
-                                    detail: ref.matchedSymbols.isEmpty ? "" : "(\(ref.matchedSymbols.prefix(3).joined(separator: ", ")))"
-                                )
-                            }
-                            if impact.references.count > 8 {
-                                Text("    … 외 1-depth 참조 \(impact.references.count - 8)개")
+                        Text("분할 커밋 목록 (\(slice.commits.count)건 · 전수 표시)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(slice.commits, id: \.shortSHA) { commit in
+                            HStack(spacing: 4) {
+                                Text(commit.shortSHA)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                if let tag = commit.workTag {
+                                    Text(tag.badgeLabel)
+                                        .font(.caption2.monospaced().weight(.semibold))
+                                        .foregroundStyle(.indigo)
+                                }
+                                Text(commit.subject)
                                     .font(.caption2)
-                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer()
+                                Text("\(commit.humanFileCount)파일")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(commit.exceedsBudget ? .red : .secondary)
                             }
                         }
                     }
+                    .padding(.bottom, 2)
                 }
-                if report.impacts.count > 10 {
-                    Text("… 외 수정 파일 \(report.impacts.count - 10)개")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+
+                // Zero truncation: EVERY modified file, EVERY symbol, and EVERY 1-depth reference is listed explicitly (never "외 N건").
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(report.impacts, id: \.modifiedFile) { impact in
+                            let isGen = ApprovalSlicePolicy.isGeneratedPath(impact.modifiedFile)
+                            VStack(alignment: .leading, spacing: 2) {
+                                blastFileLinkRow(
+                                    report: report,
+                                    relativePath: impact.modifiedFile,
+                                    prefix: isGen ? "G" : "M",
+                                    detail: impact.modifiedSymbols.isEmpty
+                                        ? (isGen ? "[generated]" : "")
+                                        : "[\(impact.modifiedSymbols.joined(separator: ", "))]",
+                                    isReferenceOnly: false,
+                                    matchedSymbols: impact.modifiedSymbols
+                                )
+                                if impact.references.isEmpty {
+                                    Text("    ↳ 1-depth 참조 파일 없음")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                } else {
+                                    ForEach(impact.references, id: \.file) { ref in
+                                        blastFileLinkRow(
+                                            report: report,
+                                            relativePath: ref.file,
+                                            prefix: "  ↳",
+                                            detail: ref.matchedSymbols.isEmpty ? "" : "(\(ref.matchedSymbols.joined(separator: ", ")))",
+                                            isReferenceOnly: true,
+                                            matchedSymbols: ref.matchedSymbols
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxHeight: 240)
             }
             .padding(.top, 4)
         } label: {
@@ -656,13 +749,13 @@ struct QueuePopoverView: View {
                 Image(systemName: report.isLargeChange() ? "exclamationmark.triangle.fill" : "burst.fill")
                     .font(.caption2)
                     .foregroundStyle(report.isLargeChange() ? .red : .orange)
-                Text("폭발 반경(1-depth): \(report.summaryLine)")
+                Text("폭발 반경(전수 \(report.modifiedFiles.count)수정·\(report.referencingFiles.count)참조): \(report.summaryLine)")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 if report.isLargeChange() {
-                    Text("대규모 주의")
+                    Text("분할 권장")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.red)
                         .padding(.horizontal, 4)
@@ -678,44 +771,60 @@ struct QueuePopoverView: View {
         )
     }
 
-    private func blastFileLinkRow(repoRoot: String, relativePath: String, prefix: String, detail: String = "") -> some View {
-        Button {
-            if !repoRoot.isEmpty {
-                let url = URL(fileURLWithPath: repoRoot).appendingPathComponent(relativePath)
-                NSWorkspace.shared.open(url)
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(prefix)
-                    .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(prefix == "M" ? Color.accentColor : Color.orange)
-                Text(relativePath)
-                    .font(.caption2.monospaced())
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if !detail.isEmpty {
-                    Text(detail)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+    private func blastFileLinkRow(
+        report: BlastRadiusReport,
+        relativePath: String,
+        prefix: String,
+        detail: String = "",
+        isReferenceOnly: Bool,
+        matchedSymbols: [String] = []
+    ) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                viewModel.openBlastFile(
+                    report: report,
+                    relativePath: relativePath,
+                    isReferenceOnly: isReferenceOnly,
+                    matchedSymbols: matchedSymbols
+                )
+            } label: {
+                HStack(spacing: 4) {
+                    Text(prefix)
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(prefix == "M" ? Color.accentColor : (prefix == "G" ? Color.secondary : Color.orange))
+                    Text(relativePath)
+                        .font(.caption2.monospaced())
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .truncationMode(.middle)
+                    if !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
+            .buttonStyle(.link)
+            .help("클릭 시 '\(viewModel.viewerMode.displayName)' 뷰어로 불변 Diff/파일 열기: \(relativePath)")
+            Spacer(minLength: 2)
         }
-        .buttonStyle(.link)
     }
 
     private func blastRadiusTooltip(_ report: BlastRadiusReport) -> String {
         guard !report.isEmpty else { return "이 서명 요청을 승인합니다." }
         var lines = [report.summaryLine]
+        if let guidance = report.workSlice.budgetGuidance {
+            lines.append(guidance)
+        }
         if !report.modifiedSymbols.isEmpty {
-            lines.append("수정 함수: " + report.modifiedSymbols.prefix(8).joined(separator: ", "))
+            lines.append("수정 함수(\(report.modifiedSymbols.count)): " + report.modifiedSymbols.joined(separator: ", "))
         }
         if !report.modifiedFiles.isEmpty {
-            lines.append("수정 파일: " + report.modifiedFiles.prefix(6).joined(separator: ", "))
+            lines.append("수정 파일(\(report.modifiedFiles.count)): " + report.modifiedFiles.joined(separator: ", "))
         }
         if !report.referencingFiles.isEmpty {
-            lines.append("1-depth 참조: " + report.referencingFiles.prefix(8).joined(separator: ", "))
+            lines.append("1-depth 참조(\(report.referencingFiles.count)): " + report.referencingFiles.joined(separator: ", "))
         }
         return lines.joined(separator: "\n")
     }

@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-18'
 // ---
 // [왜] Dock 아이콘 없이 상주하면서 대기열 요청 수와 Touch ID 토글 ON/OFF 상태를 메뉴바에 표시하고,
 //   Touch ID 창 종료 직후 팝오버 자동 복원과 macOS 화면 잠금·잠자기 시 토글 자동 OFF를 보장해야 한다.
@@ -117,7 +117,7 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         let pop = NSPopover()
         pop.behavior = .transient
         pop.delegate = self
-        pop.contentSize = NSSize(width: 490, height: 600)
+        pop.contentSize = NSSize(width: 540, height: 640)
         pop.contentViewController = NSHostingController(
             rootView: QueuePopoverView(viewModel: vm) { [weak self] in
                 self?.gracefulQuit()

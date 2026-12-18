@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-18'
 // ---
 // [왜] 백그라운드 아웃박스·소켓 스냅샷과 1초 경과 타이머를 안전하게 MainActor로 전달하고,
 //   Touch ID 토글 ON/OFF·인증 완료 후 팝오버 복원·화면 잠금 자동 OFF를 일관되게 제어해야 한다.
@@ -36,6 +36,15 @@ final class QueueViewModel: ObservableObject {
     @Published var errorBanner: String?
     @Published var toastMessage: String?
     @Published var isRefreshing: Bool = false
+    @Published var viewerMode: FileViewerMode = {
+        let saved = UserDefaults.standard.string(forKey: "enclave_ssh_queue.file_viewer_mode")
+        return saved.flatMap(FileViewerMode.init(rawValue:)) ?? .builtinDiff
+    }() {
+        didSet {
+            UserDefaults.standard.set(viewerMode.rawValue, forKey: "enclave_ssh_queue.file_viewer_mode")
+        }
+    }
+    @Published var activeDiffPreview: DiffPreviewPayload?
     @Published var now = Date()
 
     let socketPath: String
@@ -247,6 +256,89 @@ final class QueueViewModel: ObservableObject {
             keys = keyStore.listKeys()
         } catch {
             errorBanner = describe(error)
+        }
+    }
+
+    func openBlastFile(
+        report: BlastRadiusReport,
+        relativePath: String,
+        isReferenceOnly: Bool,
+        matchedSymbols: [String] = [],
+        overrideMode: FileViewerMode? = nil
+    ) {
+        let mode = overrideMode ?? viewerMode
+        errorBanner = nil
+        if mode == .builtinDiff {
+            Task.detached(priority: .userInitiated) {
+                let preview = DiffViewerLauncher.buildPreview(
+                    repoRoot: report.repoRoot,
+                    relativePath: relativePath,
+                    baseRef: report.baseRef,
+                    headRef: report.headRef,
+                    isReferenceOnly: isReferenceOnly,
+                    matchedSymbols: matchedSymbols
+                )
+                await MainActor.run { [weak self] in
+                    self?.activeDiffPreview = preview
+                }
+            }
+            return
+        }
+
+        Task.detached(priority: .userInitiated) {
+            var matchedLine: Int?
+            if isReferenceOnly && !matchedSymbols.isEmpty {
+                let preview = DiffViewerLauncher.buildPreview(
+                    repoRoot: report.repoRoot,
+                    relativePath: relativePath,
+                    baseRef: report.baseRef,
+                    headRef: report.headRef,
+                    isReferenceOnly: true,
+                    matchedSymbols: matchedSymbols
+                )
+                matchedLine = preview.firstMatchedLine
+            }
+            let result = DiffViewerLauncher.launchExternal(
+                mode: mode,
+                repoRoot: report.repoRoot,
+                relativePath: relativePath,
+                baseRef: report.baseRef,
+                headRef: report.headRef,
+                isReferenceOnly: isReferenceOnly,
+                matchedLine: matchedLine
+            )
+            await MainActor.run { [weak self] in
+                switch result {
+                case let .success(summary):
+                    self?.showToast("뷰어 열기: \(summary)")
+                case let .failure(err):
+                    self?.errorBanner = err.localizedDescription
+                }
+            }
+        }
+    }
+
+    func launchExternalFromActivePreview(mode: FileViewerMode) {
+        guard let payload = activeDiffPreview else { return }
+        errorBanner = nil
+        Task.detached(priority: .userInitiated) {
+            let result = DiffViewerLauncher.launchExternal(
+                mode: mode,
+                repoRoot: payload.repoRoot,
+                relativePath: payload.relativePath,
+                baseRef: payload.baseRef,
+                headRef: payload.headRef,
+                isReferenceOnly: payload.isReferenceOnly,
+                matchedLine: payload.firstMatchedLine
+            )
+            await MainActor.run { [weak self] in
+                switch result {
+                case let .success(summary):
+                    self?.showToast("외부 뷰어 열기: \(summary)")
+                case let .failure(err):
+                    self?.errorBanner = err.localizedDescription
+                }
+            }
         }
     }
 
