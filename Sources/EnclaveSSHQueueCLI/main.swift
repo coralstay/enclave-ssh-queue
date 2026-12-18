@@ -1,6 +1,6 @@
 // ---
 // title: main
-// description: enclave-ssh-queue 명령줄 인터페이스 진입점 (serve · autostart · keygen · keys · outbox · export-pub · delete-key · status · ssh-config)
+// description: enclave-ssh-queue 명령줄 인터페이스 진입점 (serve · autostart · gate · ssh-gate · blast · diff · identity · keygen · keys · outbox · status · ssh-config)
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
@@ -57,7 +57,7 @@ private func printHelp() {
     공통 옵션:
       --data-dir <경로>    키·소켓·아웃박스 기본 디렉터리 (기본: ~/Library/Application Support/enclave-ssh-queue)
       --socket <경로>      SSH 에이전트 소켓 경로 지정 (기본: <data-dir>/agent.sock)
-      --json               기계 판독용 JSON 출력 (keys, outbox, status, identity)
+      --json               기계 판독용 JSON 출력 (blast, gate status, keys, outbox, status, identity verify/status)
       -h, --help           도움말 출력
       -V, --version        버전 출력
 
@@ -76,9 +76,11 @@ private func printHelp() {
 
     blast 사용법 (3~5파일 압축 폭발 반경 사전 점검 및 [업무이름] 분할 계획):
       enclave-ssh-queue blast [--repo <경로>] [--staged | --unpushed | --head] [--max-files N] [--max-refs M] [--work <업무이름>] [--plan-split] [--fail-on-large] [--json]
+      (기본 상한: --max-files 5, --max-refs 15 · --fail-on-large 초과 시 종료 코드 3 · 기본 범위: 미푸시→브랜치→최신 커밋)
 
     diff 사용법 (승인 대상 파일의 불변 Git Diff 열기):
       enclave-ssh-queue diff <상대경로> [--repo <경로>] [--staged | --unpushed | --head] [--viewer builtin|vscode|iterm-nvim|system] [--ref]
+      (기본 뷰어: --viewer builtin · --ref 지정 시 1-depth 참조 파일의 매칭 심볼 줄을 읽기 전용으로 열기)
 
     identity 사용법:
       enclave-ssh-queue identity init [--agents a,b] [--human-signing-policy toggle-click|biometry-timed] [--human-signers-file <경로>] [--force]
@@ -139,13 +141,38 @@ private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
     var flags: Set<String> = []
 
     var index = 1
+    var endOfOptions = false
     while index < filteredArgs.count {
         let token = filteredArgs[index]
+        if endOfOptions {
+            positional.append(token)
+            index += 1
+            continue
+        }
+        if token == "--" {
+            endOfOptions = true
+            index += 1
+            continue
+        }
+        if token.hasPrefix("--"), let eqIdx = token.firstIndex(of: "=") {
+            let key = String(token[..<eqIdx])
+            let val = String(token[token.index(after: eqIdx)...])
+            if valueOptions.contains(key) {
+                options[key] = val
+                index += 1
+                continue
+            }
+            return .failure(CLIParseError(message: "알 수 없는 옵션입니다: \(key) (--help 참조)"))
+        }
         if valueOptions.contains(token) {
             guard index + 1 < filteredArgs.count else {
                 return .failure(CLIParseError(message: "옵션 \(token)에 값이 필요합니다."))
             }
-            options[token] = filteredArgs[index + 1]
+            let nextVal = filteredArgs[index + 1]
+            if valueOptions.contains(nextVal) || boolFlags.contains(nextVal) || nextVal == "--" {
+                return .failure(CLIParseError(message: "옵션 \(token)에 값이 필요합니다 (다음 토큰이 옵션 '\(nextVal)'입니다)."))
+            }
+            options[token] = nextVal
             index += 2
         } else if boolFlags.contains(token) {
             flags.insert(token)
@@ -556,7 +583,9 @@ private func handleGateConfig(args: CLIArgs, gateURL: URL) throws -> Int32 {
         } else {
             binPath = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
         }
-        let escapedBin = binPath.contains(" ") ? "\"\(binPath)\"" : binPath
+        let safeShellChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-")
+        let needsQuoting = !binPath.unicodeScalars.allSatisfy { safeShellChars.contains($0) }
+        let escapedBin = needsQuoting ? DiffViewerLauncher.shellSingleQuote(binPath) : binPath
         let value = "\(escapedBin) ssh-gate"
 
         let proc = Process()
@@ -615,20 +644,83 @@ private func handleGateConfig(args: CLIArgs, gateURL: URL) throws -> Int32 {
     }
 }
 
-private func handleBlast(args: CLIArgs) throws -> Int32 {
-    let repoPath = args.options["--repo"] ?? FileManager.default.currentDirectoryPath
-    let scope: BlastScope
-    if args.flags.contains("--staged") {
-        scope = .staged
-    } else if args.flags.contains("--unpushed") {
-        scope = .unpushed
-    } else if args.flags.contains("--head") {
-        scope = .head
-    } else {
-        scope = .auto
+private func sanitizeTerminalText(_ raw: String) -> String {
+    // Strip ANSI CSI/OSC escape sequences and dangerous C0 control characters (keep tab/newline intact).
+    var out = ""
+    out.reserveCapacity(raw.count)
+    let scalars = Array(raw.unicodeScalars)
+    var i = 0
+    while i < scalars.count {
+        let sc = scalars[i]
+        if sc.value == 0x1B {
+            i += 1
+            if i < scalars.count && scalars[i].value == 0x5B { // CSI: ESC [ ... final byte
+                i += 1
+                while i < scalars.count && !(scalars[i].value >= 0x40 && scalars[i].value <= 0x7E) {
+                    i += 1
+                }
+                if i < scalars.count { i += 1 }
+            }
+            continue
+        }
+        if (sc.value < 0x20 && sc.value != 0x09 && sc.value != 0x0A) || sc.value == 0x7F {
+            i += 1
+            continue
+        }
+        out.unicodeScalars.append(sc)
+        i += 1
     }
-    let maxFiles = args.options["--max-files"].flatMap(Int.init) ?? BlastRadiusReport.defaultLargeModifiedFileThreshold
-    let maxRefs = args.options["--max-refs"].flatMap(Int.init) ?? BlastRadiusReport.defaultLargeReferencingFileThreshold
+    return out
+}
+
+private func parseBlastScope(flags: Set<String>) -> Result<BlastScope, CLIParseError> {
+    let scopeFlags = ["--staged", "--unpushed", "--head"].filter { flags.contains($0) }
+    if scopeFlags.count > 1 {
+        return .failure(CLIParseError(message: "범위 옵션은 하나만 지정할 수 있습니다: \(scopeFlags.joined(separator: ", "))"))
+    }
+    if flags.contains("--staged") { return .success(.staged) }
+    if flags.contains("--unpushed") { return .success(.unpushed) }
+    if flags.contains("--head") { return .success(.head) }
+    return .success(.auto)
+}
+
+private func handleBlast(args: CLIArgs) throws -> Int32 {
+    if !args.positional.isEmpty {
+        fputs("오류: blast 서브커맨드는 위치 인자를 받지 않습니다: \(args.positional.joined(separator: " "))\n", stderr)
+        return 2
+    }
+    let scope: BlastScope
+    switch parseBlastScope(flags: args.flags) {
+    case let .success(parsed):
+        scope = parsed
+    case let .failure(err):
+        fputs("오류: \(err.message)\n", stderr)
+        return 2
+    }
+
+    let maxFiles: Int
+    if let rawMaxFiles = args.options["--max-files"] {
+        guard let parsed = Int(rawMaxFiles), parsed >= 0 else {
+            fputs("오류: --max-files는 0 이상의 정수여야 합니다: \(rawMaxFiles)\n", stderr)
+            return 2
+        }
+        maxFiles = parsed
+    } else {
+        maxFiles = BlastRadiusReport.defaultLargeModifiedFileThreshold
+    }
+
+    let maxRefs: Int
+    if let rawMaxRefs = args.options["--max-refs"] {
+        guard let parsed = Int(rawMaxRefs), parsed >= 0 else {
+            fputs("오류: --max-refs는 0 이상의 정수여야 합니다: \(rawMaxRefs)\n", stderr)
+            return 2
+        }
+        maxRefs = parsed
+    } else {
+        maxRefs = BlastRadiusReport.defaultLargeReferencingFileThreshold
+    }
+
+    let repoPath = args.options["--repo"] ?? FileManager.default.currentDirectoryPath
     let explicitWork = args.options["--work"]
     let planSplit = args.flags.contains("--plan-split")
     let report = BlastRadiusAnalyzer.analyze(
@@ -637,10 +729,15 @@ private func handleBlast(args: CLIArgs) throws -> Int32 {
         explicitWorkName: explicitWork,
         maxModifiedFiles: maxFiles
     )
+    if report.repoRoot.isEmpty {
+        fputs("오류: 유효한 Git 저장소가 아닙니다: \(repoPath)\n", stderr)
+        return 1
+    }
+
     let isLarge = report.isLargeChange(maxModifiedFiles: maxFiles, maxReferencingFiles: maxRefs)
     let splitBuckets: [SplitSliceBucket]
     if planSplit || isLarge {
-        let label = explicitWork ?? report.workSlice.primaryWorkTag?.workName ?? "작업이름"
+        let label = explicitWork ?? report.workSlice.primaryWorkTag?.workName ?? ApprovalSlicePolicy.defaultWorkName
         splitBuckets = ApprovalSlicePolicy.suggestSplitPlan(
             modifiedFiles: report.modifiedFiles,
             impacts: report.impacts,
@@ -660,6 +757,8 @@ private func handleBlast(args: CLIArgs) throws -> Int32 {
             let summary: String
             let button_badge: String
             let work_tag: String?
+            let distinct_work_names: [String]
+            let budget_guidance: String?
             let large_change: Bool
             let max_modified_files: Int
             let max_referencing_files: Int
@@ -681,6 +780,8 @@ private func handleBlast(args: CLIArgs) throws -> Int32 {
             summary: report.summaryLine,
             button_badge: report.buttonBadge,
             work_tag: report.workTagBadge,
+            distinct_work_names: report.workSlice.distinctWorkNames,
+            budget_guidance: report.workSlice.budgetGuidance,
             large_change: isLarge,
             max_modified_files: maxFiles,
             max_referencing_files: maxRefs,
@@ -699,31 +800,35 @@ private func handleBlast(args: CLIArgs) throws -> Int32 {
         let data = try encoder.encode(dto)
         print(String(decoding: data, as: UTF8.self))
     } else if report.isEmpty {
-        print("수정된 추적 파일이 없습니다 (\(repoPath)).")
+        print("수정된 추적 파일이 없습니다 (\(sanitizeTerminalText(repoPath))).")
     } else {
-        print(report.summaryLine)
+        print(sanitizeTerminalText(report.summaryLine))
         if isLarge {
             print("경고: 대규모 변경 임계치 초과 — 폭발 반경 3~5파일 압축 권장 (사람 수정 \(report.workSlice.humanModifiedFiles.count)/\(maxFiles), 생성물 \(report.workSlice.generatedModifiedFiles.count)개, 1-depth 참조 \(report.referencingFiles.count)/\(maxRefs))")
+        }
+        if let guidance = report.workSlice.budgetGuidance {
+            print("안내: \(sanitizeTerminalText(guidance))")
         }
         if !report.workSlice.commits.isEmpty {
             print("커밋 목록 (\(report.workSlice.commits.count)건 · 전수 표시):")
             for c in report.workSlice.commits {
                 let tagPart = c.workTag.map { "\($0.badgeLabel) " } ?? ""
                 let budgetMark = c.exceedsBudget ? " [상한초과]" : ""
-                print("  \(c.shortSHA) \(tagPart)\(c.subject) (\(c.humanFileCount)파일\(budgetMark))")
+                print("  \(c.shortSHA) \(sanitizeTerminalText(tagPart))\(sanitizeTerminalText(c.subject)) (\(c.humanFileCount)파일\(budgetMark))")
             }
         }
         for impact in report.impacts {
             let isGen = ApprovalSlicePolicy.isGeneratedPath(impact.modifiedFile)
-            let marker = isGen ? "G" : "M"
+            let marker = isGen ? "G" : impact.changeKind.rawValue
             let syms = impact.modifiedSymbols.isEmpty ? (isGen ? " [generated]" : "") : " [\(impact.modifiedSymbols.joined(separator: ", "))]"
-            print("\(marker) \(impact.modifiedFile)\(syms)")
+            let renameNote = impact.oldPath.map { " ← \($0)" } ?? ""
+            print(sanitizeTerminalText("\(marker) \(impact.modifiedFile)\(syms)\(renameNote)"))
             if impact.references.isEmpty {
                 print("  ↳ 1-depth 참조 파일 없음")
             } else {
                 for ref in impact.references {
                     let matched = ref.matchedSymbols.isEmpty ? "" : " (\(ref.matchedSymbols.joined(separator: ", ")))"
-                    print("  ↳ \(ref.file)\(matched)")
+                    print(sanitizeTerminalText("  ↳ \(ref.file)\(matched)"))
                 }
             }
         }
@@ -731,9 +836,9 @@ private func handleBlast(args: CLIArgs) throws -> Int32 {
             print("")
             print("3~5파일 분할 승인 계획 (\(splitBuckets.count)개 슬라이스 · 전수 파일 포함):")
             for bucket in splitBuckets {
-                print("  \(bucket.suggestedCommitSubject)")
+                print("  \(sanitizeTerminalText(bucket.suggestedCommitSubject))")
                 for f in bucket.files {
-                    print("    - \(f)")
+                    print("    - \(sanitizeTerminalText(f))")
                 }
             }
         }
@@ -750,53 +855,112 @@ private func handleDiff(args: CLIArgs) throws -> Int32 {
         fputs("오류: diff 대상 파일 상대 경로를 지정하세요. 예: enclave-ssh-queue diff Sources/Foo.swift\n", stderr)
         return 2
     }
-    let repoPath = args.options["--repo"] ?? FileManager.default.currentDirectoryPath
+    if args.positional.count > 1 {
+        fputs("오류: diff 대상 파일은 하나만 지정할 수 있습니다.\n", stderr)
+        return 2
+    }
     let scope: BlastScope
-    if args.flags.contains("--staged") {
-        scope = .staged
-    } else if args.flags.contains("--unpushed") {
-        scope = .unpushed
-    } else if args.flags.contains("--head") {
-        scope = .head
-    } else {
-        scope = .auto
+    switch parseBlastScope(flags: args.flags) {
+    case let .success(parsed):
+        scope = parsed
+    case let .failure(err):
+        fputs("오류: \(err.message)\n", stderr)
+        return 2
     }
     let modeStr = args.options["--viewer"] ?? FileViewerMode.builtinDiff.rawValue
     guard let viewerMode = FileViewerMode(rawValue: modeStr) else {
         fputs("오류: 지원하지 않는 --viewer 값입니다: \(modeStr) (builtin | vscode | iterm-nvim | system)\n", stderr)
         return 2
     }
+
+    let repoPath = args.options["--repo"] ?? FileManager.default.currentDirectoryPath
     let isRef = args.flags.contains("--ref")
-    let report = BlastRadiusAnalyzer.analyze(workingDirectory: repoPath, scope: scope)
-    let repoRoot = report.repoRoot.isEmpty ? repoPath : report.repoRoot
+
+    let repoRoot: String
+    let baseRef: String
+    let headRef: String
+    let oldRelativePath: String?
+    let matchedSymbols: [String]
+    let knownChanged: Bool
+
+    if isRef {
+        let report = BlastRadiusAnalyzer.analyze(workingDirectory: repoPath, scope: scope)
+        guard !report.repoRoot.isEmpty else {
+            fputs("오류: 유효한 Git 저장소가 아닙니다: \(repoPath)\n", stderr)
+            return 1
+        }
+        repoRoot = report.repoRoot
+        baseRef = report.baseRef
+        headRef = report.headRef
+        oldRelativePath = nil
+        var syms: Set<String> = []
+        for impact in report.impacts {
+            for ref in impact.references where ref.file == relativePath {
+                syms.formUnion(ref.matchedSymbols)
+            }
+        }
+        matchedSymbols = Array(syms).sorted()
+        knownChanged = true
+    } else {
+        guard let resolved = BlastRadiusAnalyzer.resolveScope(workingDirectory: repoPath, scope: scope) else {
+            fputs("오류: 유효한 Git 저장소가 아닙니다: \(repoPath)\n", stderr)
+            return 1
+        }
+        repoRoot = resolved.repoRoot
+        baseRef = resolved.baseRef
+        headRef = resolved.headRef
+        oldRelativePath = resolved.renameOldPaths[relativePath]
+        matchedSymbols = []
+        knownChanged = resolved.changeKinds[relativePath] != nil
+    }
 
     if viewerMode == .builtinDiff {
         let preview = DiffViewerLauncher.buildPreview(
             repoRoot: repoRoot,
             relativePath: relativePath,
-            baseRef: report.baseRef,
-            headRef: report.headRef,
-            isReferenceOnly: isRef
+            oldRelativePath: oldRelativePath,
+            baseRef: baseRef,
+            headRef: headRef,
+            isReferenceOnly: isRef,
+            matchedSymbols: matchedSymbols
         )
         if let err = preview.errorMessage {
             fputs("오류: \(err)\n", stderr)
             return 1
         }
+        if !isRef && preview.contentKind == .emptyNoChanges && !knownChanged {
+            let diskPath = URL(fileURLWithPath: repoRoot).appendingPathComponent(relativePath).path
+            if !FileManager.default.fileExists(atPath: diskPath) {
+                fputs("오류: 대상 파일을 찾을 수 없습니다: \(relativePath)\n", stderr)
+                return 1
+            }
+        }
         print(preview.diffText)
         return 0
     }
+
+    let matchedLine = isRef
+        ? DiffViewerLauncher.firstMatchedLine(
+            repoRoot: repoRoot,
+            relativePath: relativePath,
+            headRef: headRef,
+            matchedSymbols: matchedSymbols
+        )
+        : nil
 
     let result = DiffViewerLauncher.launchExternal(
         mode: viewerMode,
         repoRoot: repoRoot,
         relativePath: relativePath,
-        baseRef: report.baseRef,
-        headRef: report.headRef,
-        isReferenceOnly: isRef
+        oldRelativePath: oldRelativePath,
+        baseRef: baseRef,
+        headRef: headRef,
+        isReferenceOnly: isRef,
+        matchedLine: matchedLine
     )
     switch result {
     case let .success(summary):
-        print("뷰어 열기 완료: \(summary)")
+        print("뷰어 열기 완료: \(sanitizeTerminalText(summary))")
         return 0
     case let .failure(err):
         fputs("오류: \(err.localizedDescription)\n", stderr)
