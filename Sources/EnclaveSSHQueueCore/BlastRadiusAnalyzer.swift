@@ -1,20 +1,29 @@
 // ---
 // title: BlastRadiusAnalyzer
-// description: Git diff 수정 함수·심볼 추출 및 1-depth 참조 파일(폭발 반경) 역추적 분석기
+// description: 불변 Git 스냅샷 기반 수정 함수·심볼 추출, 이름변경/삭제/머지/한글경로 대응 및 1-depth 폭발 반경 분석기
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
 // updated_date: '2026-12-18'
 // ---
-// [왜] 파일 A의 특정 함수를 수정했을 때 파일명만 검색하면 그 함수를 호출하는 다른 파일 B를 놓칠 수 있다.
-//   diff 헝크에서 수정된 함수·심볼을 직접 추출하고, 그 함수·파일을 직접 참조하는 1-depth 파일만 정확히 잘라 승인 버튼과 카드에 표시해야 한다.
-// [동작] --no-optional-locks 읽기 전용 git diff -U0 헝크 범위와 소스 파일 상향 선언 탐색으로 수정된 함수·타입 심볼을 추출하고,
-//   저장소 추적 파일 전체에서 수정 함수(단어 경계·호출/임포트 문맥)와 파일 경로를 1-depth로만 역추적한다(2-depth 전이 배제).
-// [확인] Tests/EnclaveSSHQueueCoreTests에서 파일명 미언급 함수 호출자(1-depth 포함) 및 2-depth 차단 테스트로 검증한다.
-// [한계] 동적 리플렉션·런타임 문자열 조합·저장소 외부 참조는 정적 분석 대상 밖이며, 바이너리·*.bak·512KiB 초과 파일은 제외한다.
+// [왜] 파일 A의 함수를 수정·삭제하거나 이름을 바꿨을 때 파일명만 보거나 작업 트리 디스크를 그대로 읽으면
+//   TOCTOU 변조·심볼릭 링크 탈출·머지 커밋 누락·한글 경로 깨짐·헝크 헤더 위조로 1-depth 참조가 빠질 수 있다.
+// [동작] 하드닝된 git 환경(-c core.quotePath=false -z --no-ext-diff -m --first-parent, merge-base SHA 고정)으로
+//   수정/삭제/이름변경 파일과 커밋 목록을 추출하고, ls-tree/cat-file 불변 블롭(또는 O_NOFOLLOW 정규 파일)에서 1-depth 참조를 역추적한다.
+// [확인] Tests/EnclaveSSHQueueCoreTests의 다국어·한글·삭제·이름변경·머지·심볼릭링크·헝크위조·TOCTOU 테스트로 검증한다.
+// [한계] 동적 리플렉션·런타임 문자열 조합·저장소 외부 참조는 정적 분석 대상 밖이며, 바이너리·*.bak·512KiB 초과 파일은 본문 스캔에서 제외한다.
 
+import Darwin
 import Foundation
+
+public enum FileChangeKind: String, Codable, Equatable, Sendable {
+    case added = "A"
+    case modified = "M"
+    case deleted = "D"
+    case renamed = "R"
+    case unknown = "?"
+}
 
 public struct BlastRadiusReference: Codable, Equatable, Sendable {
     public let file: String
@@ -28,20 +37,45 @@ public struct BlastRadiusReference: Codable, Equatable, Sendable {
 
 public struct BlastRadiusFileImpact: Codable, Equatable, Sendable {
     public let modifiedFile: String
+    public let changeKind: FileChangeKind
+    public let oldPath: String?
     public let modifiedSymbols: [String]
     public let referencedBy: [String]
     public let references: [BlastRadiusReference]
 
     public init(
         modifiedFile: String,
+        changeKind: FileChangeKind = .modified,
+        oldPath: String? = nil,
         modifiedSymbols: [String] = [],
         referencedBy: [String] = [],
         references: [BlastRadiusReference] = []
     ) {
         self.modifiedFile = modifiedFile
+        self.changeKind = changeKind
+        self.oldPath = oldPath
         self.modifiedSymbols = modifiedSymbols
         self.referencedBy = referencedBy
         self.references = references
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case modifiedFile
+        case changeKind
+        case oldPath
+        case modifiedSymbols
+        case referencedBy
+        case references
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.modifiedFile = try c.decode(String.self, forKey: .modifiedFile)
+        self.changeKind = try c.decodeIfPresent(FileChangeKind.self, forKey: .changeKind) ?? .modified
+        self.oldPath = try c.decodeIfPresent(String.self, forKey: .oldPath)
+        self.modifiedSymbols = try c.decodeIfPresent([String].self, forKey: .modifiedSymbols) ?? []
+        self.referencedBy = try c.decodeIfPresent([String].self, forKey: .referencedBy) ?? []
+        self.references = try c.decodeIfPresent([BlastRadiusReference].self, forKey: .references) ?? []
     }
 }
 
@@ -85,6 +119,40 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
         self.truncated = truncated
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case repoRoot
+        case scopeLabel
+        case baseRef
+        case headRef
+        case modifiedFiles
+        case modifiedSymbols
+        case referencingFiles
+        case impacts
+        case workSlice
+        case truncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.repoRoot = try c.decodeIfPresent(String.self, forKey: .repoRoot) ?? ""
+        self.scopeLabel = try c.decodeIfPresent(String.self, forKey: .scopeLabel) ?? ""
+        self.baseRef = try c.decodeIfPresent(String.self, forKey: .baseRef) ?? ""
+        self.headRef = try c.decodeIfPresent(String.self, forKey: .headRef) ?? ""
+        let modFiles = try c.decodeIfPresent([String].self, forKey: .modifiedFiles) ?? []
+        self.modifiedFiles = modFiles
+        self.modifiedSymbols = try c.decodeIfPresent([String].self, forKey: .modifiedSymbols) ?? []
+        self.referencingFiles = try c.decodeIfPresent([String].self, forKey: .referencingFiles) ?? []
+        let decodedImpacts = try c.decodeIfPresent([BlastRadiusFileImpact].self, forKey: .impacts) ?? []
+        self.impacts = decodedImpacts
+        self.workSlice = try c.decodeIfPresent(WorkSliceSummary.self, forKey: .workSlice)
+            ?? ApprovalSlicePolicy.evaluate(
+                modifiedFiles: modFiles,
+                impacts: decodedImpacts,
+                maxModifiedFiles: BlastRadiusReport.defaultLargeModifiedFileThreshold
+            )
+        self.truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+
     public static let defaultLargeModifiedFileThreshold = ApprovalSlicePolicy.defaultMaxModifiedFiles
     public static let defaultLargeReferencingFileThreshold = 15
 
@@ -97,22 +165,43 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
     }
 
     public var workTagBadge: String? {
-        workSlice.primaryWorkTag?.badgeLabel
+        workSlice.aggregatedBadgeLabel ?? workSlice.primaryWorkTag?.badgeLabel
     }
 
-    /// 3~5 file compression budget check (counts human-edited files separately from generated lockfiles/snapshots).
+    /// 3~5 file compression budget check (counts human-edited files separately from non-executable lockfiles/raw reports).
     public func isLargeChange(
         maxModifiedFiles: Int = BlastRadiusReport.defaultLargeModifiedFileThreshold,
         maxReferencingFiles: Int = BlastRadiusReport.defaultLargeReferencingFileThreshold
     ) -> Bool {
-        let effectiveHumanCount = workSlice.humanModifiedFiles.isEmpty && !modifiedFiles.isEmpty
-            ? modifiedFiles.count
-            : workSlice.humanModifiedFiles.count
-        let commitExceeded = workSlice.commits.contains { $0.humanFileCount > maxModifiedFiles }
+        guard !modifiedFiles.isEmpty else { return false }
+        let unpopulatedSlice = workSlice.humanModifiedFiles.isEmpty && workSlice.generatedModifiedFiles.isEmpty
+        let effectiveHumanCount = unpopulatedSlice ? modifiedFiles.count : workSlice.humanModifiedFiles.count
+
+        let limit = max(0, maxModifiedFiles)
+        let refLimit = max(0, maxReferencingFiles)
+
+        let commitExceeded = workSlice.commits.contains { $0.humanFileCount > limit }
+        let mixedWorks = workSlice.hasMixedWorkNames
+        let aggregateCap = max(1, limit) * ApprovalSlicePolicy.maxMultiCommitHumanAggregateMultiplier
+
+        var seenSteps: Set<String> = []
+        var hasDuplicateSteps = false
+        for c in workSlice.commits {
+            if let tag = c.workTag, let idx = tag.stepIndex, let tot = tag.stepTotal {
+                if !seenSteps.insert("\(idx)/\(tot)").inserted {
+                    hasDuplicateSteps = true
+                }
+            }
+        }
+
         let allTaggedCompact = !workSlice.commits.isEmpty
-            && workSlice.commits.allSatisfy { $0.workTag != nil && $0.humanFileCount <= maxModifiedFiles }
-        let filesExceeded = commitExceeded || (!allTaggedCompact && effectiveHumanCount > maxModifiedFiles)
-        return filesExceeded || referencingFiles.count > maxReferencingFiles
+            && !mixedWorks
+            && !hasDuplicateSteps
+            && workSlice.commits.allSatisfy { $0.workTag != nil && $0.humanFileCount <= limit }
+            && effectiveHumanCount <= aggregateCap
+
+        let filesExceeded = commitExceeded || mixedWorks || (!allTaggedCompact && effectiveHumanCount > limit)
+        return filesExceeded || referencingFiles.count > refLimit
     }
 
     public var warningLabel: String? {
@@ -120,7 +209,7 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
         return "대규모 변경 주의 (수정 \(modifiedFiles.count) · 사람 \(workSlice.humanModifiedFiles.count)/\(BlastRadiusReport.defaultLargeModifiedFileThreshold) · 1-depth \(referencingFiles.count))"
     }
 
-    /// Compact label embedded directly inside the approval button (e.g., "[업무] 1/3 · 수정 4 · 함수 3 · 1-depth 2").
+    /// Compact label embedded directly inside the approval button (e.g., "[업무] 1~2/2 · 수정 4 · 함수 3 · 1-depth 2").
     public var buttonBadge: String {
         guard !modifiedFiles.isEmpty else { return "" }
         let tagPart = workTagBadge.map { "\($0) · " } ?? ""
@@ -148,12 +237,54 @@ public enum BlastScope: String, Sendable {
     case head
 }
 
+public struct ResolvedBlastScope: Equatable, Sendable {
+    public let repoRoot: String
+    public let scopeLabel: String
+    public let baseRef: String
+    public let headRef: String
+    public let renameOldPaths: [String: String]
+    public let changeKinds: [String: FileChangeKind]
+
+    public init(
+        repoRoot: String,
+        scopeLabel: String,
+        baseRef: String,
+        headRef: String,
+        renameOldPaths: [String: String] = [:],
+        changeKinds: [String: FileChangeKind] = [:]
+    ) {
+        self.repoRoot = repoRoot
+        self.scopeLabel = scopeLabel
+        self.baseRef = baseRef
+        self.headRef = headRef
+        self.renameOldPaths = renameOldPaths
+        self.changeKinds = changeKinds
+    }
+}
+
 public enum BlastRadiusAnalyzer {
     private static let maxModifiedFilesToTrace = 128
     private static let maxSymbolsPerFile = 24
     private static let maxTrackedFilesToScan = 1_500
     private static let maxFileBytes = 512 * 1024
-    private static let gitTimeoutSeconds: TimeInterval = 2.0
+    private static let maxGitOutputBytes = 4 * 1024 * 1024
+    private static let maxBatchOutputBytes = 32 * 1024 * 1024
+    private static let gitTimeoutSeconds: TimeInterval = 2.5
+
+    private static let dangerousGitEnvKeys: Set<String> = [
+        "GIT_EXTERNAL_DIFF",
+        "GIT_TEXTCONV",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_PAGER",
+    ]
 
     private static let genericStemStoplist: Set<String> = [
         "main", "index", "readme", "license", "changelog", "security", "contributing",
@@ -186,6 +317,62 @@ public enum BlastRadiusAnalyzer {
         "jar", "war", "pyc", "sqlite", "db", "db-wal", "db-shm", "bin", "dat",
     ]
 
+    private static let hunkHeaderRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"#)
+    }()
+
+    // Precompiled multi-language declaration patterns (safe linear patterns, zero per-line recompilation).
+    private static let declarationRegexes: [NSRegularExpression] = {
+        let patterns: [String] = [
+            // Swift / Go: func name(...) or func (recv) name(...)
+            #"\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\("#,
+            // Python / Ruby: def name(...) / async def name(...)
+            #"\b(?:async\s+)?def\s+(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)\b"#,
+            // Rust: fn name(...)
+            #"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\("#,
+            // Kotlin: fun name(...)
+            #"\bfun\s+(?:<[^>]*>\s*)?(?:[A-Za-z0-9_.]+\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\("#,
+            // JS/TS: function name(...)
+            #"\bfunction\s*\*?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\("#,
+            // JS/TS arrow / assigned function: export const name = (...) =>
+            #"\b(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*=>"#,
+            // Shell: name() {
+            #"^([A-Za-z_][A-Za-z0-9_-]*)\s*\(\)\s*\{"#,
+            // Java / C# / C / C++ method header with modifier & non-backtracking return type token
+            #"^(?:(?:public|private|protected|internal|static|final|override|virtual|inline|extern|synchronized|async)\s+)+(?:[A-Za-z_][A-Za-z0-9_<>,\.\*\[\]?]*\s+)+([A-Za-z_][A-Za-z0-9_]*)\s*\("#,
+            // Type declarations: class/struct/enum/actor/protocol/interface/trait
+            #"\b(?:class|struct|enum|actor|protocol|interface|trait)\s+([A-Za-z_][A-Za-z0-9_]*)\b"#,
+        ]
+        return patterns.compactMap { try? NSRegularExpression(pattern: $0) }
+    }()
+
+    /// Lightweight scope resolver for CLI `diff` (skips the 1,500-file reference scan when `--ref` is not requested).
+    public static func resolveScope(
+        workingDirectory: String,
+        commandSummary: String = "",
+        isCommitSigning: Bool = false,
+        scope: BlastScope = .auto
+    ) -> ResolvedBlastScope? {
+        guard !workingDirectory.isEmpty else { return nil }
+        let expanded = (workingDirectory as NSString).expandingTildeInPath
+        guard let repoRoot = gitTopLevel(at: expanded) else { return nil }
+        let collected = collectModifiedFilesAndDiff(
+            repoRoot: repoRoot,
+            commandSummary: commandSummary,
+            isCommitSigning: isCommitSigning,
+            scope: scope,
+            includeDiffText: false
+        )
+        return ResolvedBlastScope(
+            repoRoot: repoRoot,
+            scopeLabel: collected.scopeLabel,
+            baseRef: collected.baseRef,
+            headRef: collected.headRef,
+            renameOldPaths: collected.renameOldPaths,
+            changeKinds: collected.changeKinds
+        )
+    }
+
     /// Analyzes modified files + modified functions/symbols and reverse-traces 1-depth referencing files.
     public static func analyze(
         workingDirectory: String,
@@ -203,13 +390,13 @@ public enum BlastRadiusAnalyzer {
             repoRoot: repoRoot,
             commandSummary: commandSummary,
             isCommitSigning: isCommitSigning,
-            scope: scope
+            scope: scope,
+            includeDiffText: true
         )
-        let filteredModified = Array(
-            Set(collected.files.filter { !$0.isEmpty && !isIgnoredPath($0) })
-                .sorted()
-        )
-        guard !filteredModified.isEmpty else {
+        // Preserve ALL committed/staged modified files in the report (zero omission — never hide modified files!).
+        // Only strict `.bak` files have their content skipped during symbol/reference scanning.
+        let allModified = Array(Set(collected.files.filter { !$0.isEmpty })).sorted()
+        guard !allModified.isEmpty else {
             return BlastRadiusReport(
                 repoRoot: repoRoot,
                 scopeLabel: collected.scopeLabel,
@@ -218,23 +405,46 @@ public enum BlastRadiusAnalyzer {
             )
         }
 
-        let symbolsByFile = extractModifiedSymbols(diffText: collected.diffText, repoRoot: repoRoot)
-        let tracked = listTrackedFiles(repoRoot: repoRoot)
+        let symbolsByFile = extractModifiedSymbols(
+            diffText: collected.diffText,
+            repoRoot: repoRoot,
+            headRef: collected.headRef
+        )
         let sliceCommits = collectSliceCommits(
             repoRoot: repoRoot,
             baseRef: collected.baseRef,
             headRef: collected.headRef,
             maxModifiedFiles: maxModifiedFiles
         )
-        let baseReport = computeReferences(
-            repoRoot: repoRoot,
-            scopeLabel: collected.scopeLabel,
-            modifiedFiles: filteredModified,
-            modifiedSymbolsByFile: symbolsByFile,
-            candidateFiles: tracked
-        )
+        let candidateBlobs = loadImmutableCandidateBlobs(repoRoot: repoRoot, headRef: collected.headRef)
+        let baseReport: BlastRadiusReport
+        if let blobs = candidateBlobs {
+            baseReport = computeReferencesFromBlobs(
+                repoRoot: repoRoot,
+                scopeLabel: collected.scopeLabel,
+                modifiedFiles: allModified,
+                modifiedSymbolsByFile: symbolsByFile,
+                changeKinds: collected.changeKinds,
+                renameOldPaths: collected.renameOldPaths,
+                candidateFiles: blobs.orderedPaths,
+                blobContentsByPath: blobs.contents,
+                scanWasTruncated: blobs.truncated
+            )
+        } else {
+            let tracked = listTrackedFiles(repoRoot: repoRoot)
+            baseReport = computeReferences(
+                repoRoot: repoRoot,
+                scopeLabel: collected.scopeLabel,
+                modifiedFiles: allModified,
+                modifiedSymbolsByFile: symbolsByFile,
+                candidateFiles: tracked,
+                changeKinds: collected.changeKinds,
+                renameOldPaths: collected.renameOldPaths
+            )
+        }
+
         let sliceSummary = ApprovalSlicePolicy.evaluate(
-            modifiedFiles: filteredModified,
+            modifiedFiles: allModified,
             commits: sliceCommits,
             impacts: baseReport.impacts,
             explicitWorkName: explicitWorkName,
@@ -254,53 +464,119 @@ public enum BlastRadiusAnalyzer {
         )
     }
 
-    /// Parses unified `git diff -U0` output and locates enclosing function/method/type declarations
-    /// for every changed hunk in each modified file. Pure/deterministic for unit testing.
-    public static func extractModifiedSymbols(diffText: String, repoRoot: String) -> [String: [String]] {
+    /// Parses unified `git diff -U0` output safely with hunk-state tracking (immune to `++ /dev/null` or
+    /// `++ b/../../etc/passwd` body spoofing) and extracts symbols for modified AND deleted files.
+    public static func extractModifiedSymbols(
+        diffText: String,
+        repoRoot: String,
+        headRef: String = ""
+    ) -> [String: [String]] {
         guard !diffText.isEmpty else { return [:] }
-        let rootURL = URL(fileURLWithPath: repoRoot, isDirectory: true)
         var symbolsByFile: [String: Set<String>] = [:]
         var changedLineNumbersByFile: [String: [Int]] = [:]
+
+        var inHeader = true
+        var oldRemaining = 0
+        var newRemaining = 0
+        var pendingOldFile = ""
         var currentFile = ""
+        var currentIsDeleted = false
 
         for rawLine in diffText.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
-            if line.hasPrefix("+++ b/") {
-                currentFile = String(line.dropFirst("+++ b/".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                continue
-            }
-            if line.hasPrefix("+++ /dev/null") {
-                currentFile = ""
-                continue
-            }
-            guard !currentFile.isEmpty, !isIgnoredPath(currentFile) else { continue }
 
-            if line.hasPrefix("@@ ") {
-                if let (newStart, hunkContext) = parseHunkHeader(line) {
-                    if newStart > 0 {
-                        changedLineNumbersByFile[currentFile, default: []].append(newStart)
+            if line.hasPrefix("diff --git ") {
+                inHeader = true
+                oldRemaining = 0
+                newRemaining = 0
+                pendingOldFile = ""
+                currentFile = ""
+                currentIsDeleted = false
+                continue
+            }
+
+            if inHeader {
+                if line.hasPrefix("--- a/") {
+                    pendingOldFile = stripDiffHeaderPath(String(line.dropFirst("--- a/".count)))
+                    continue
+                }
+                if line.hasPrefix("--- \"a/") {
+                    pendingOldFile = unquoteGitHeaderPath(String(line.dropFirst("--- ".count)), expectedPrefix: "a/")
+                    continue
+                }
+                if line.hasPrefix("+++ b/") {
+                    let candidate = stripDiffHeaderPath(String(line.dropFirst("+++ b/".count)))
+                    currentFile = isStrictBakPath(candidate) ? "" : candidate
+                    currentIsDeleted = false
+                    continue
+                }
+                if line.hasPrefix("+++ \"b/") {
+                    let candidate = unquoteGitHeaderPath(String(line.dropFirst("+++ ".count)), expectedPrefix: "b/")
+                    currentFile = isStrictBakPath(candidate) ? "" : candidate
+                    currentIsDeleted = false
+                    continue
+                }
+                if line.hasPrefix("+++ /dev/null") {
+                    // Deleted file: keep `pendingOldFile` so deleted function symbols ARE extracted for 1-depth tracing!
+                    currentFile = isStrictBakPath(pendingOldFile) ? "" : pendingOldFile
+                    currentIsDeleted = true
+                    continue
+                }
+            }
+
+            if (inHeader || (oldRemaining == 0 && newRemaining == 0)), line.hasPrefix("@@ ") {
+                if let hunk = parseHunkHeader(line) {
+                    inHeader = false
+                    oldRemaining = hunk.oldCount
+                    newRemaining = hunk.newCount
+                    guard !currentFile.isEmpty else { continue }
+                    if !currentIsDeleted && hunk.newStart > 0 {
+                        changedLineNumbersByFile[currentFile, default: []].append(hunk.newStart)
                     }
-                    if let ctxSym = extractDeclarationSymbol(from: hunkContext) {
+                    if let ctxSym = extractDeclarationSymbol(from: hunk.context) {
                         symbolsByFile[currentFile, default: []].insert(ctxSym)
                     }
                 }
                 continue
             }
 
-            if (line.hasPrefix("+") && !line.hasPrefix("+++")) || (line.hasPrefix("-") && !line.hasPrefix("---")) {
-                let codeLine = String(line.dropFirst())
-                if let declSym = extractDeclarationSymbol(from: codeLine) {
-                    symbolsByFile[currentFile, default: []].insert(declSym)
+            guard !inHeader else { continue }
+
+            // Strictly consume only lines belonging to the active hunk so body lines like `++ /dev/null`
+            // or `++ b/../../etc/passwd` NEVER alter header state!
+            if line.hasPrefix("\\ ") {
+                continue
+            }
+            if line.hasPrefix("+") {
+                if newRemaining > 0 { newRemaining -= 1 }
+                if !currentFile.isEmpty {
+                    let codeLine = String(line.dropFirst())
+                    if let declSym = extractDeclarationSymbol(from: codeLine) {
+                        symbolsByFile[currentFile, default: []].insert(declSym)
+                    }
                 }
+            } else if line.hasPrefix("-") {
+                if oldRemaining > 0 { oldRemaining -= 1 }
+                if !currentFile.isEmpty {
+                    let codeLine = String(line.dropFirst())
+                    if let declSym = extractDeclarationSymbol(from: codeLine) {
+                        symbolsByFile[currentFile, default: []].insert(declSym)
+                    }
+                }
+            } else if line.hasPrefix(" ") || line.isEmpty {
+                if oldRemaining > 0 { oldRemaining -= 1 }
+                if newRemaining > 0 { newRemaining -= 1 }
             }
         }
 
-        // For every modified code file, scan upward from each changed hunk line to capture enclosing function declarations.
+        // Scan upward from each changed hunk line to capture enclosing function declarations.
+        // Prefer immutable Git blob when `headRef` is known; fall back to validated O_NOFOLLOW regular file only for pure tests.
         for (relPath, lineNumbers) in changedLineNumbersByFile {
             let ext = URL(fileURLWithPath: relPath).pathExtension.lowercased()
-            guard codeExtensions.contains(ext) else { continue }
-            let fileURL = rootURL.appendingPathComponent(relPath)
-            guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+            guard codeExtensions.contains(ext), !isStrictBakPath(relPath) else { continue }
+            guard let text = readSourceTextSafely(repoRoot: repoRoot, headRef: headRef, relativePath: relPath) else {
+                continue
+            }
             let fileLines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             let isPython = (ext == "py")
 
@@ -324,47 +600,24 @@ public enum BlastRadiusAnalyzer {
         return result
     }
 
-    /// Pure 1-depth reference tracer: finds every candidate file that directly references
-    /// any modified file path/name OR any modified function/symbol (strictly cut at 1-depth).
+    /// Pure 1-depth reference tracer over local files (strictly O_NOFOLLOW regular-file reads; never follows symlinks).
     public static func computeReferences(
         repoRoot: String,
         scopeLabel: String,
         modifiedFiles: [String],
         modifiedSymbolsByFile: [String: [String]] = [:],
-        candidateFiles: [String]
+        candidateFiles: [String],
+        changeKinds: [String: FileChangeKind] = [:],
+        renameOldPaths: [String: String] = [:]
     ) -> BlastRadiusReport {
-        let rootURL = URL(fileURLWithPath: repoRoot, isDirectory: true)
-        let truncatedModified = modifiedFiles.count > maxModifiedFilesToTrace
-        let targets = Array(modifiedFiles.prefix(maxModifiedFilesToTrace))
-
-        struct TargetSpec {
-            let file: String
-            let fileExactTokens: [String]
-            let fileWordTokens: [String]
-            let modifiedSymbols: [String]
-        }
-
-        let targetSpecs: [TargetSpec] = targets.map { path in
-            let tokens = referenceTokens(for: path)
-            let syms = (modifiedSymbolsByFile[path] ?? []).filter { isUsefulSymbol($0) }
-            return TargetSpec(
-                file: path,
-                fileExactTokens: tokens.exact,
-                fileWordTokens: tokens.word,
-                modifiedSymbols: syms
-            )
-        }
-
         let scannable = candidateFiles.filter { rel in
-            !rel.isEmpty && !isIgnoredPath(rel) && !isLikelyBinary(rel)
+            !rel.isEmpty && !isCandidateExcludedFromScan(rel) && !isLikelyBinary(rel)
         }
         let truncatedScan = scannable.count > maxTrackedFilesToScan
         let scanList = Array(scannable.prefix(maxTrackedFilesToScan))
 
-        // Map: targetFile -> (referencerFile -> matched symbols/reasons)
-        var refMatchesByTarget: [String: [String: Set<String>]] = [:]
-        for t in targets { refMatchesByTarget[t] = [:] }
-
+        var contents: [String: String] = [:]
+        contents.reserveCapacity(min(scanList.count, 256))
         let deadline = Date().addingTimeInterval(2.0)
         var timedOut = false
 
@@ -373,29 +626,94 @@ public enum BlastRadiusAnalyzer {
                 timedOut = true
                 break
             }
-            let fileURL = rootURL.appendingPathComponent(relPath)
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-                  let sizeNum = attrs[.size] as? NSNumber,
-                  sizeNum.intValue > 0,
-                  sizeNum.intValue <= maxFileBytes,
-                  let data = try? Data(contentsOf: fileURL),
+            guard let data = readRegularFileNoFollow(relativePath: relPath, inside: repoRoot, maxBytes: maxFileBytes),
+                  !data.isEmpty,
                   !data.prefix(1024).contains(0)
             else { continue }
+            contents[relPath] = String(decoding: data, as: UTF8.self)
+        }
 
-            let content = String(decoding: data, as: UTF8.self)
+        return computeReferencesFromBlobs(
+            repoRoot: repoRoot,
+            scopeLabel: scopeLabel,
+            modifiedFiles: modifiedFiles,
+            modifiedSymbolsByFile: modifiedSymbolsByFile,
+            changeKinds: changeKinds,
+            renameOldPaths: renameOldPaths,
+            candidateFiles: scanList,
+            blobContentsByPath: contents,
+            scanWasTruncated: truncatedScan || timedOut
+        )
+    }
+
+    private static func computeReferencesFromBlobs(
+        repoRoot: String,
+        scopeLabel: String,
+        modifiedFiles: [String],
+        modifiedSymbolsByFile: [String: [String]],
+        changeKinds: [String: FileChangeKind],
+        renameOldPaths: [String: String],
+        candidateFiles: [String],
+        blobContentsByPath: [String: String],
+        scanWasTruncated: Bool
+    ) -> BlastRadiusReport {
+        let truncatedModified = modifiedFiles.count > maxModifiedFilesToTrace
+        let targets = Array(modifiedFiles.prefix(maxModifiedFilesToTrace))
+
+        struct TargetSpec {
+            let file: String
+            let oldPath: String?
+            let changeKind: FileChangeKind
+            let fileExactTokens: [String]
+            let fileWordTokens: [String]
+            let modifiedSymbols: [String]
+        }
+
+        let targetSpecs: [TargetSpec] = targets.map { path in
+            let oldPath = renameOldPaths[path]
+            var exact = referenceTokens(for: path).exact
+            var word = referenceTokens(for: path).word
+            if let oldPath {
+                // Also trace callers still referencing the pre-rename path/module name!
+                let oldToks = referenceTokens(for: oldPath)
+                exact = Array(Set(exact + oldToks.exact))
+                word = Array(Set(word + oldToks.word))
+            }
+            let syms = (modifiedSymbolsByFile[path] ?? []).filter { isUsefulSymbol($0) }
+            return TargetSpec(
+                file: path,
+                oldPath: oldPath,
+                changeKind: changeKinds[path] ?? .modified,
+                fileExactTokens: exact,
+                fileWordTokens: word,
+                modifiedSymbols: syms
+            )
+        }
+
+        var refMatchesByTarget: [String: [String: Set<String>]] = [:]
+        for t in targets { refMatchesByTarget[t] = [:] }
+
+        let deadline = Date().addingTimeInterval(2.0)
+        var timedOut = false
+
+        for relPath in candidateFiles {
+            if Date() >= deadline {
+                timedOut = true
+                break
+            }
+            guard !isCandidateExcludedFromScan(relPath),
+                  let content = blobContentsByPath[relPath]
+            else { continue }
+
             for spec in targetSpecs {
                 if spec.file == relPath { continue }
                 var matched: Set<String> = []
 
-                // 1) Modified function/symbol 1-depth references (catches callers that never mention file A's name!)
-                for sym in spec.modifiedSymbols {
-                    if containsWholeWord(content, word: sym) {
-                        matched.insert("\(sym)()")
-                    }
+                for sym in spec.modifiedSymbols where containsWholeWord(content, word: sym) {
+                    matched.insert("\(sym)()")
                 }
-                // 2) File path / filename / unique module stem references
                 for tok in spec.fileExactTokens where content.contains(tok) {
-                    matched.insert(URL(fileURLWithPath: spec.file).lastPathComponent)
+                    matched.insert(URL(fileURLWithPath: tok).lastPathComponent)
                     break
                 }
                 for stem in spec.fileWordTokens where containsWholeWord(content, word: stem) {
@@ -422,18 +740,13 @@ public enum BlastRadiusAnalyzer {
             impacts.append(
                 BlastRadiusFileImpact(
                     modifiedFile: spec.file,
+                    changeKind: spec.changeKind,
+                    oldPath: spec.oldPath,
                     modifiedSymbols: spec.modifiedSymbols,
                     referencedBy: refFileList,
                     references: refs
                 )
             )
-        }
-
-        impacts.sort { lhs, rhs in
-            if lhs.referencedBy.count != rhs.referencedBy.count {
-                return lhs.referencedBy.count > rhs.referencedBy.count
-            }
-            return lhs.modifiedFile < rhs.modifiedFile
         }
 
         return BlastRadiusReport(
@@ -443,45 +756,26 @@ public enum BlastRadiusAnalyzer {
             modifiedSymbols: Array(allModifiedSymbols).sorted(),
             referencingFiles: Array(allReferencers).sorted(),
             impacts: impacts,
-            truncated: truncatedModified || truncatedScan || timedOut
+            truncated: truncatedModified || scanWasTruncated || timedOut
         )
     }
 
-    /// Extracts a function/method/type declaration symbol from a single line across Swift/Python/TS/JS/Java/Kotlin/Go/Rust/C/C++/Ruby/Shell.
+    /// Extracts a function/method/type declaration symbol from a single line across 12 languages.
+    /// Uses precompiled linear regexes and caps line length at 512 chars to prevent ReDoS.
     public static func extractDeclarationSymbol(from rawLine: String) -> String? {
-        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty,
-              !trimmed.hasPrefix("//"),
-              !trimmed.hasPrefix("#"),
-              !trimmed.hasPrefix("*"),
-              !trimmed.hasPrefix("/*")
+        let trimmedFull = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmedFull.isEmpty,
+              !trimmedFull.hasPrefix("//"),
+              !trimmedFull.hasPrefix("#"),
+              !trimmedFull.hasPrefix("*"),
+              !trimmedFull.hasPrefix("/*")
         else { return nil }
 
-        // Ordered multi-language declaration patterns capturing the symbol identifier in group 1.
-        let patterns: [String] = [
-            // Swift / Go: func name(...) or func (recv) name(...)
-            #"\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\("#,
-            // Python / Ruby: def name(...) / async def name(...)
-            #"\b(?:async\s+)?def\s+(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)\b"#,
-            // Rust: fn name(...)
-            #"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\("#,
-            // Kotlin: fun name(...)
-            #"\bfun\s+(?:<[^>]*>\s*)?(?:[A-Za-z0-9_.]+\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\("#,
-            // JS/TS: function name(...)
-            #"\bfunction\s*\*?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\("#,
-            // JS/TS arrow / assigned function: export const name = (...) =>
-            #"\b(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*=>"#,
-            // Shell: name() {
-            #"^([A-Za-z_][A-Za-z0-9_-]*)\s*\(\)\s*\{"#,
-            // Java / C# / C / C++ method/function header with modifier or return type
-            #"^(?:(?:public|private|protected|internal|static|final|override|virtual|inline|extern|synchronized|async)\s+)+(?:[A-Za-z_][A-Za-z0-9_<>,\.\*\s\[\]?]+?\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\("#,
-            // Type declarations (Swift/TS/Java/Kotlin/Rust/Python/Go): class/struct/enum/actor/protocol/interface/trait
-            #"\b(?:class|struct|enum|actor|protocol|interface|trait)\s+([A-Za-z_][A-Za-z0-9_]*)\b"#,
-        ]
+        let trimmed = trimmedFull.count > 512 ? String(trimmedFull.prefix(512)) : trimmedFull
+        let nsRange = NSRange(trimmed.startIndex..., in: trimmed)
 
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern),
-               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+        for regex in declarationRegexes {
+            if let match = regex.firstMatch(in: trimmed, range: nsRange),
                match.numberOfRanges >= 2,
                let range = Range(match.range(at: 1), in: trimmed)
             {
@@ -522,22 +816,54 @@ public enum BlastRadiusAnalyzer {
         return (Array(Set(exact)), Array(Set(word)))
     }
 
+    // MARK: - Helpers
+
     private static func isUsefulSymbol(_ symbol: String) -> Bool {
         guard symbol.count >= 4 else { return false }
         return !genericSymbolStoplist.contains(symbol.lowercased())
     }
 
-    private static func parseHunkHeader(_ line: String) -> (newStart: Int, context: String)? {
-        // Format: @@ -oldStart[,oldCount] +newStart[,newCount] @@ [optional context]
-        let pattern = #"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-              match.numberOfRanges >= 3,
-              let startRange = Range(match.range(at: 1), in: line),
-              let ctxRange = Range(match.range(at: 2), in: line),
-              let startNum = Int(line[startRange])
+    private static func parseHunkHeader(_ line: String) -> (oldCount: Int, newStart: Int, newCount: Int, context: String)? {
+        let nsRange = NSRange(line.startIndex..., in: line)
+        guard let match = hunkHeaderRegex.firstMatch(in: line, range: nsRange),
+              match.numberOfRanges >= 6,
+              let newStartRange = Range(match.range(at: 3), in: line),
+              let ctxRange = Range(match.range(at: 5), in: line),
+              let newStart = Int(line[newStartRange])
         else { return nil }
-        return (startNum, String(line[ctxRange]).trimmingCharacters(in: .whitespaces))
+
+        let oldCount: Int
+        if match.range(at: 2).location != NSNotFound, let r = Range(match.range(at: 2), in: line) {
+            oldCount = Int(line[r]) ?? 1
+        } else {
+            oldCount = 1
+        }
+        let newCount: Int
+        if match.range(at: 4).location != NSNotFound, let r = Range(match.range(at: 4), in: line) {
+            newCount = Int(line[r]) ?? 1
+        } else {
+            newCount = 1
+        }
+        return (oldCount, newStart, newCount, String(line[ctxRange]).trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func stripDiffHeaderPath(_ raw: String) -> String {
+        // Git appends a trailing tab `\t` only when a path contains spaces; strip only that single tab if present.
+        if raw.hasSuffix("\t") {
+            return String(raw.dropLast())
+        }
+        return raw
+    }
+
+    private static func unquoteGitHeaderPath(_ raw: String, expectedPrefix: String) -> String {
+        var s = stripDiffHeaderPath(raw)
+        if s.hasPrefix("\"") && s.hasSuffix("\"") && s.count >= 2 {
+            s = String(s.dropFirst().dropLast())
+        }
+        if s.hasPrefix(expectedPrefix) {
+            s = String(s.dropFirst(expectedPrefix.count))
+        }
+        return s
     }
 
     private static func findEnclosingSymbol(in lines: [String], aroundOneBasedLine: Int, isPython: Bool) -> String? {
@@ -602,7 +928,11 @@ public enum BlastRadiusAnalyzer {
         c.isLetter || c.isNumber || c == "_"
     }
 
-    private static func isIgnoredPath(_ relPath: String) -> Bool {
+    private static func isStrictBakPath(_ relPath: String) -> Bool {
+        relPath.lowercased().hasSuffix(".bak")
+    }
+
+    private static func isCandidateExcludedFromScan(_ relPath: String) -> Bool {
         let lower = relPath.lowercased()
         if lower.hasSuffix(".bak") || lower.contains(".bak-") { return true }
         if lower.hasPrefix(".build/") || lower.hasPrefix("node_modules/") || lower.hasPrefix(".venv/") { return true }
@@ -614,12 +944,226 @@ public enum BlastRadiusAnalyzer {
         return binaryExtensions.contains(ext)
     }
 
+    private static func readSourceTextSafely(repoRoot: String, headRef: String, relativePath: String) -> String? {
+        guard (try? DiffViewerLauncher.validateRelativePath(relativePath, inside: repoRoot)) != nil else {
+            return nil
+        }
+        if !headRef.isEmpty {
+            let spec = (headRef == DiffViewerLauncher.stagedHeadSentinel) ? ":\(relativePath)" : "\(headRef):\(relativePath)"
+            if let data = runGitData(repoRoot: repoRoot, args: ["show", "--no-textconv", spec], maxBytes: maxFileBytes),
+               !data.prefix(1024).contains(0)
+            {
+                return String(decoding: data, as: UTF8.self)
+            }
+            return nil
+        }
+        guard let data = readRegularFileNoFollow(relativePath: relativePath, inside: repoRoot, maxBytes: maxFileBytes),
+              !data.prefix(1024).contains(0)
+        else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func readRegularFileNoFollow(relativePath: String, inside repoRoot: String, maxBytes: Int) -> Data? {
+        guard let fileURL = try? DiffViewerLauncher.validateRelativePath(relativePath, inside: repoRoot) else {
+            return nil
+        }
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { _ = close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= off_t(maxBytes)
+        else { return nil }
+
+        let targetLen = Int(st.st_size)
+        var buffer = Data(count: targetLen)
+        var totalRead = 0
+        let ok = buffer.withUnsafeMutableBytes { rawBuf -> Bool in
+            guard let ptr = rawBuf.baseAddress else { return false }
+            while totalRead < targetLen {
+                let n = read(fd, ptr.advanced(by: totalRead), targetLen - totalRead)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { break }
+                totalRead += n
+            }
+            return true
+        }
+        guard ok else { return nil }
+        if totalRead < targetLen {
+            buffer.removeSubrange(totalRead..<targetLen)
+        }
+        return buffer
+    }
+
+    // MARK: - Immutable Git Tree & Batch Blob Loader
+
+    private struct CandidateBlobSet {
+        let orderedPaths: [String]
+        let contents: [String: String]
+        let truncated: Bool
+    }
+
+    private static func loadImmutableCandidateBlobs(repoRoot: String, headRef: String) -> CandidateBlobSet? {
+        guard !headRef.isEmpty else { return nil }
+
+        struct TreeEntry {
+            let path: String
+            let oid: String
+            let knownSize: Int?
+        }
+
+        var entries: [TreeEntry] = []
+        if headRef == DiffViewerLauncher.stagedHeadSentinel {
+            guard let data = runGitData(repoRoot: repoRoot, args: ["ls-files", "-s", "-z"], maxBytes: maxGitOutputBytes) else {
+                return nil
+            }
+            for token in splitNUL(data) {
+                // Format: "<mode> <oid> <stage>\t<path>"
+                guard let tabIdx = token.firstIndex(of: "\t") else { continue }
+                let meta = token[..<tabIdx].split(separator: " ")
+                guard meta.count >= 3 else { continue }
+                let mode = meta[0]
+                let oid = String(meta[1])
+                let stage = meta[2]
+                guard (mode == "100644" || mode == "100755"), stage == "0" else { continue }
+                let path = String(token[token.index(after: tabIdx)...])
+                guard !path.isEmpty, !isCandidateExcludedFromScan(path), !isLikelyBinary(path) else { continue }
+                entries.append(TreeEntry(path: path, oid: oid, knownSize: nil))
+            }
+        } else {
+            guard let data = runGitData(repoRoot: repoRoot, args: ["ls-tree", "-r", "-l", "-z", headRef], maxBytes: maxGitOutputBytes) else {
+                return nil
+            }
+            for token in splitNUL(data) {
+                // Format: "<mode> <type> <oid> <size>\t<path>"
+                guard let tabIdx = token.firstIndex(of: "\t") else { continue }
+                let meta = token[..<tabIdx].split(separator: " ", omittingEmptySubsequences: true)
+                guard meta.count >= 4 else { continue }
+                let mode = meta[0]
+                let objType = meta[1]
+                let oid = String(meta[2])
+                let sizeVal = Int(meta[3]) ?? -1
+                guard (mode == "100644" || mode == "100755"), objType == "blob", sizeVal > 0, sizeVal <= maxFileBytes else {
+                    continue
+                }
+                let path = String(token[token.index(after: tabIdx)...])
+                guard !path.isEmpty, !isCandidateExcludedFromScan(path), !isLikelyBinary(path) else { continue }
+                entries.append(TreeEntry(path: path, oid: oid, knownSize: sizeVal))
+            }
+        }
+
+        let truncated = entries.count > maxTrackedFilesToScan
+        let selected = Array(entries.prefix(maxTrackedFilesToScan))
+        let orderedPaths = selected.map(\.path)
+        guard !selected.isEmpty else {
+            return CandidateBlobSet(orderedPaths: [], contents: [:], truncated: truncated)
+        }
+
+        // Batch read immutable blobs in chunks so even 1,500 files finish in a handful of milliseconds.
+        var contents: [String: String] = [:]
+        contents.reserveCapacity(selected.count)
+        let chunkSize = 200
+        var offset = 0
+        while offset < selected.count {
+            let end = min(selected.count, offset + chunkSize)
+            let chunk = Array(selected[offset..<end])
+            let stdinPayload = chunk.map { "\($0.oid)\n" }.joined()
+            if let batchOut = runGitData(
+                repoRoot: repoRoot,
+                args: ["cat-file", "--batch"],
+                stdinData: Data(stdinPayload.utf8),
+                maxBytes: maxBatchOutputBytes
+            ) {
+                parseCatFileBatchOutput(batchOut, entries: chunk.map(\.path), into: &contents)
+            }
+            offset = end
+        }
+        return CandidateBlobSet(orderedPaths: orderedPaths, contents: contents, truncated: truncated)
+    }
+
+    private static func parseCatFileBatchOutput(
+        _ data: Data,
+        entries: [String],
+        into contents: inout [String: String]
+    ) {
+        let bytes = Array(data)
+        var cursor = 0
+        var idx = 0
+        while cursor < bytes.count && idx < entries.count {
+            guard let nl = bytes[cursor...].firstIndex(of: 0x0A) else { break }
+            let header = String(decoding: bytes[cursor..<nl], as: UTF8.self)
+            cursor = nl + 1
+            let path = entries[idx]
+            idx += 1
+
+            if header.hasSuffix(" missing") || header.hasSuffix(" ambiguous") {
+                continue
+            }
+            let parts = header.split(separator: " ")
+            guard parts.count >= 3, let size = Int(parts[2]), size >= 0 else {
+                break
+            }
+            guard cursor + size <= bytes.count else {
+                break
+            }
+            if parts[1] == "blob", size > 0, size <= maxFileBytes {
+                let slice = bytes[cursor..<(cursor + size)]
+                if !slice.prefix(1024).contains(0) {
+                    contents[path] = String(decoding: slice, as: UTF8.self)
+                }
+            }
+            cursor += size
+            if cursor < bytes.count && bytes[cursor] == 0x0A {
+                cursor += 1
+            }
+        }
+    }
+
+    // MARK: - Hardened Git Scope & Commit Collection
+
     private static func gitTopLevel(at dir: String) -> String? {
-        guard let out = runGit(args: ["--no-optional-locks", "-C", dir, "rev-parse", "--show-toplevel"]) else {
+        guard let out = runGitString(repoRoot: dir, args: ["rev-parse", "--show-toplevel"]) else {
             return nil
         }
         let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func resolveCommitSHA(repoRoot: String, ref: String) -> String? {
+        guard let out = runGitString(repoRoot: repoRoot, args: ["rev-parse", "--verify", "--end-of-options", "\(ref)^{commit}"]) else {
+            return nil
+        }
+        let sha = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sha.count >= 40 ? sha : nil
+    }
+
+    private static func resolveMergeBase(repoRoot: String, baseRef: String, headSHA: String) -> String? {
+        guard let out = runGitString(repoRoot: repoRoot, args: ["merge-base", baseRef, headSHA]) else {
+            return nil
+        }
+        let sha = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sha.count >= 40 ? sha : nil
+    }
+
+    private static func resolveDefaultBaseBranch(repoRoot: String) -> String? {
+        if let sym = runGitString(repoRoot: repoRoot, args: ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+            let trimmed = sym.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && resolveCommitSHA(repoRoot: repoRoot, ref: trimmed) != nil {
+                return trimmed
+            }
+        }
+        for candidate in ["origin/main", "origin/master", "main", "master"] {
+            if resolveCommitSHA(repoRoot: repoRoot, ref: candidate) != nil {
+                return candidate
+            }
+        }
+        return nil
     }
 
     private static func collectSliceCommits(
@@ -631,34 +1175,39 @@ public enum BlastRadiusAnalyzer {
         guard headRef != DiffViewerLauncher.stagedHeadSentinel, !headRef.isEmpty else {
             return []
         }
-        let rangeSpec = baseRef.isEmpty ? "-n 1 \(headRef)" : "\(baseRef)..\(headRef)"
+        // Use -m --first-parent --root -z with strict record framing (\x1e<40-hex-SHA>\x1f<subject>\x00)
+        // so merge commits report their real changed files, root commits work even with log.showRoot=false,
+        // and no filename containing \u{1F} or Korean/UTF-8 characters can spoof a commit header.
         let gitArgs: [String]
         if baseRef.isEmpty {
-            gitArgs = ["--no-optional-locks", "-C", repoRoot, "log", "-n", "1", "--format=%h%x1f%s", "--name-only", headRef]
+            gitArgs = ["log", "-n", "1", "-m", "--first-parent", "--root", "-z", "--format=%x1e%H%x1f%s%x00", "--name-only", headRef]
         } else {
-            gitArgs = ["--no-optional-locks", "-C", repoRoot, "log", "--reverse", "--format=%h%x1f%s", "--name-only", rangeSpec]
+            gitArgs = ["log", "--reverse", "-m", "--first-parent", "-z", "--format=%x1e%H%x1f%s%x00", "--name-only", "\(baseRef)..\(headRef)"]
         }
-        guard let out = runGit(args: gitArgs), !out.isEmpty else { return [] }
+        guard let data = runGitData(repoRoot: repoRoot, args: gitArgs, maxBytes: maxGitOutputBytes), !data.isEmpty else {
+            return []
+        }
 
         var commits: [SliceCommitInfo] = []
         var curSHA = ""
         var curSubject = ""
         var curFiles: [String] = []
+        let limit = max(1, maxModifiedFiles)
 
         func flushCurrent() {
             guard !curSHA.isEmpty else { return }
-            let uniqueFiles = Array(Set(curFiles.filter { !$0.isEmpty && !isIgnoredPath($0) })).sorted()
+            let uniqueFiles = Array(Set(curFiles.filter { !$0.isEmpty })).sorted()
             let genCount = uniqueFiles.filter { ApprovalSlicePolicy.isGeneratedPath($0) }.count
             let humanCount = uniqueFiles.count - genCount
             commits.append(
                 SliceCommitInfo(
-                    shortSHA: curSHA,
+                    shortSHA: String(curSHA.prefix(7)),
                     subject: curSubject,
                     workTag: ApprovalSlicePolicy.parseWorkSliceTag(from: curSubject),
                     files: uniqueFiles,
                     humanFileCount: humanCount,
                     generatedFileCount: genCount,
-                    exceedsBudget: humanCount > max(1, maxModifiedFiles)
+                    exceedsBudget: humanCount > limit
                 )
             )
             curSHA = ""
@@ -666,20 +1215,93 @@ public enum BlastRadiusAnalyzer {
             curFiles = []
         }
 
-        for rawLine in out.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty { continue }
-            if line.contains("\u{1F}") {
-                flushCurrent()
-                let parts = line.split(separator: "\u{1F}", maxSplits: 1, omittingEmptySubsequences: false)
-                curSHA = parts.first.map(String.init) ?? ""
-                curSubject = parts.count > 1 ? String(parts[1]) : ""
-            } else if !curSHA.isEmpty {
-                curFiles.append(line)
+        for rawToken in splitNUL(data) {
+            var stripped = rawToken
+            while stripped.hasPrefix("\n") {
+                stripped.removeFirst()
+            }
+            if stripped.isEmpty { continue }
+
+            if stripped.hasPrefix("\u{1E}") {
+                let afterRS = String(stripped.dropFirst())
+                let headerPart: String
+                let trailingFile: String
+                if let nlIdx = afterRS.firstIndex(of: "\n") {
+                    headerPart = String(afterRS[..<nlIdx])
+                    var rest = String(afterRS[afterRS.index(after: nlIdx)...])
+                    while rest.hasPrefix("\n") { rest.removeFirst() }
+                    trailingFile = rest
+                } else {
+                    headerPart = afterRS
+                    trailingFile = ""
+                }
+                if let sepIdx = headerPart.firstIndex(of: "\u{1F}") {
+                    let candidateSHA = String(headerPart[..<sepIdx])
+                    let subject = String(headerPart[headerPart.index(after: sepIdx)...])
+                    if isHexSHA(candidateSHA) {
+                        flushCurrent()
+                        curSHA = candidateSHA
+                        curSubject = subject
+                        if !trailingFile.isEmpty {
+                            curFiles.append(trailingFile)
+                        }
+                        continue
+                    }
+                }
+            }
+            if !curSHA.isEmpty {
+                curFiles.append(stripped)
             }
         }
         flushCurrent()
         return commits
+    }
+
+    private struct NameStatusParsed {
+        let files: [String]
+        let changeKinds: [String: FileChangeKind]
+        let renameOldPaths: [String: String]
+    }
+
+    private static func parseNameStatusZ(_ data: Data) -> NameStatusParsed {
+        let tokens = splitNUL(data)
+        var files: [String] = []
+        var kinds: [String: FileChangeKind] = [:]
+        var renames: [String: String] = [:]
+        var i = 0
+        while i < tokens.count {
+            let statusToken = tokens[i]
+            i += 1
+            guard !statusToken.isEmpty else { continue }
+            let code = statusToken.first ?? "?"
+            if code == "R" || code == "C" {
+                guard i + 1 < tokens.count else { break }
+                let oldPath = tokens[i]
+                let newPath = tokens[i + 1]
+                i += 2
+                if !newPath.isEmpty {
+                    files.append(newPath)
+                    kinds[newPath] = (code == "R") ? .renamed : .added
+                    if code == "R" && !oldPath.isEmpty {
+                        renames[newPath] = oldPath
+                    }
+                }
+            } else {
+                guard i < tokens.count else { break }
+                let path = tokens[i]
+                i += 1
+                if !path.isEmpty {
+                    files.append(path)
+                    switch code {
+                    case "A": kinds[path] = .added
+                    case "M", "T": kinds[path] = .modified
+                    case "D": kinds[path] = .deleted
+                    default: kinds[path] = .unknown
+                    }
+                }
+            }
+        }
+        return NameStatusParsed(files: files, changeKinds: kinds, renameOldPaths: renames)
     }
 
     private struct CollectedDiffScope {
@@ -687,6 +1309,8 @@ public enum BlastRadiusAnalyzer {
         let baseRef: String
         let headRef: String
         let files: [String]
+        let changeKinds: [String: FileChangeKind]
+        let renameOldPaths: [String: String]
         let diffText: String
     }
 
@@ -694,134 +1318,182 @@ public enum BlastRadiusAnalyzer {
         repoRoot: String,
         commandSummary: String,
         isCommitSigning: Bool,
-        scope: BlastScope = .auto
+        scope: BlastScope = .auto,
+        includeDiffText: Bool = true
     ) -> CollectedDiffScope {
-        if scope == .staged {
-            if let staged = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--cached", "--name-only"]) {
-                let list = splitLines(staged)
-                if !list.isEmpty {
-                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--cached", "-U0"]) ?? ""
+        let headSHA = resolveCommitSHA(repoRoot: repoRoot, ref: "HEAD")
+
+        func collectStaged() -> CollectedDiffScope {
+            let base = headSHA ?? ""
+            if let nsData = runGitData(repoRoot: repoRoot, args: ["diff", "--cached", "--no-ext-diff", "--no-textconv", "-M", "--name-status", "-z"], maxBytes: maxGitOutputBytes) {
+                let parsed = parseNameStatusZ(nsData)
+                if !parsed.files.isEmpty {
+                    let diff = includeDiffText
+                        ? (runGitString(repoRoot: repoRoot, args: ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "-U0"]) ?? "")
+                        : ""
                     return CollectedDiffScope(
                         scopeLabel: "커밋 스테이지",
-                        baseRef: "HEAD",
+                        baseRef: base,
                         headRef: DiffViewerLauncher.stagedHeadSentinel,
-                        files: list,
+                        files: parsed.files,
+                        changeKinds: parsed.changeKinds,
+                        renameOldPaths: parsed.renameOldPaths,
                         diffText: diff
                     )
                 }
             }
-            return CollectedDiffScope(scopeLabel: "커밋 스테이지", baseRef: "HEAD", headRef: DiffViewerLauncher.stagedHeadSentinel, files: [], diffText: "")
-        }
-        if scope == .head {
-            if let headFiles = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--pretty=", "--name-only", "HEAD"]) {
-                let list = splitLines(headFiles)
-                if !list.isEmpty {
-                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--format=", "-U0", "HEAD"]) ?? ""
-                    let hasParent = runGit(args: ["--no-optional-locks", "-C", repoRoot, "rev-parse", "--verify", "HEAD~1"]) != nil
-                    return CollectedDiffScope(
-                        scopeLabel: "최신 커밋",
-                        baseRef: hasParent ? "HEAD~1" : "",
-                        headRef: "HEAD",
-                        files: list,
-                        diffText: diff
-                    )
-                }
-            }
-            return CollectedDiffScope(scopeLabel: "최신 커밋", baseRef: "", headRef: "HEAD", files: [], diffText: "")
-        }
-        if scope == .unpushed {
-            if let unpushed = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--name-only", "@{u}..HEAD"]) {
-                let list = splitLines(unpushed)
-                if !list.isEmpty {
-                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "-U0", "@{u}..HEAD"]) ?? ""
-                    return CollectedDiffScope(scopeLabel: "미푸시 커밋", baseRef: "@{u}", headRef: "HEAD", files: list, diffText: diff)
-                }
-            }
-            if let vsMain = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--name-only", "origin/main..HEAD"]) {
-                let list = splitLines(vsMain)
-                if !list.isEmpty {
-                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "-U0", "origin/main..HEAD"]) ?? ""
-                    return CollectedDiffScope(scopeLabel: "브랜치 변경", baseRef: "origin/main", headRef: "HEAD", files: list, diffText: diff)
-                }
-            }
-            return CollectedDiffScope(scopeLabel: "미푸시 커밋", baseRef: "", headRef: "HEAD", files: [], diffText: "")
+            return CollectedDiffScope(
+                scopeLabel: "커밋 스테이지",
+                baseRef: base,
+                headRef: DiffViewerLauncher.stagedHeadSentinel,
+                files: [],
+                changeKinds: [:],
+                renameOldPaths: [:],
+                diffText: ""
+            )
         }
 
-        let lowerCmd = commandSummary.lowercased()
-        let wantsStaged = isCommitSigning || lowerCmd.contains("commit")
+        func collectHead() -> CollectedDiffScope {
+            guard let head = headSHA else {
+                return CollectedDiffScope(scopeLabel: "최신 커밋", baseRef: "", headRef: "", files: [], changeKinds: [:], renameOldPaths: [:], diffText: "")
+            }
+            let parentSHA = resolveCommitSHA(repoRoot: repoRoot, ref: "\(head)^1") ?? ""
+            if let nsData = runGitData(repoRoot: repoRoot, args: ["show", "-m", "--first-parent", "--root", "--no-ext-diff", "--no-textconv", "--pretty=", "-M", "--name-status", "-z", head], maxBytes: maxGitOutputBytes) {
+                let parsed = parseNameStatusZ(nsData)
+                if !parsed.files.isEmpty {
+                    let diff = includeDiffText
+                        ? (runGitString(repoRoot: repoRoot, args: ["show", "-m", "--first-parent", "--root", "--no-ext-diff", "--no-textconv", "--no-color", "--format=", "-M", "-U0", head]) ?? "")
+                        : ""
+                    return CollectedDiffScope(
+                        scopeLabel: "최신 커밋",
+                        baseRef: parentSHA,
+                        headRef: head,
+                        files: parsed.files,
+                        changeKinds: parsed.changeKinds,
+                        renameOldPaths: parsed.renameOldPaths,
+                        diffText: diff
+                    )
+                }
+            }
+            return CollectedDiffScope(scopeLabel: "최신 커밋", baseRef: parentSHA, headRef: head, files: [], changeKinds: [:], renameOldPaths: [:], diffText: "")
+        }
 
-        if wantsStaged {
-            if let staged = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--cached", "--name-only"]) {
-                let list = splitLines(staged)
-                if !list.isEmpty {
-                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--cached", "-U0"]) ?? ""
-                    return CollectedDiffScope(
-                        scopeLabel: "커밋 스테이지",
-                        baseRef: "HEAD",
-                        headRef: DiffViewerLauncher.stagedHeadSentinel,
-                        files: list,
-                        diffText: diff
-                    )
+        func collectUnpushed(allowFallbackToHead: Bool) -> CollectedDiffScope {
+            guard let head = headSHA else {
+                return CollectedDiffScope(scopeLabel: "미푸시 커밋", baseRef: "", headRef: "", files: [], changeKinds: [:], renameOldPaths: [:], diffText: "")
+            }
+
+            // 1. If an upstream tracking branch `@{u}` exists, NEVER fall through to `origin/main` when already pushed!
+            if let upstreamSHA = resolveCommitSHA(repoRoot: repoRoot, ref: "@{u}") {
+                let baseSHA = resolveMergeBase(repoRoot: repoRoot, baseRef: upstreamSHA, headSHA: head) ?? upstreamSHA
+                if baseSHA == head {
+                    return CollectedDiffScope(scopeLabel: "미푸시 커밋", baseRef: baseSHA, headRef: head, files: [], changeKinds: [:], renameOldPaths: [:], diffText: "")
+                }
+                if let nsData = runGitData(repoRoot: repoRoot, args: ["diff", "--no-ext-diff", "--no-textconv", "-M", "--name-status", "-z", "\(baseSHA)..\(head)"], maxBytes: maxGitOutputBytes) {
+                    let parsed = parseNameStatusZ(nsData)
+                    if !parsed.files.isEmpty {
+                        let diff = includeDiffText
+                            ? (runGitString(repoRoot: repoRoot, args: ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "-U0", "\(baseSHA)..\(head)"]) ?? "")
+                            : ""
+                        return CollectedDiffScope(
+                            scopeLabel: "미푸시 커밋",
+                            baseRef: baseSHA,
+                            headRef: head,
+                            files: parsed.files,
+                            changeKinds: parsed.changeKinds,
+                            renameOldPaths: parsed.renameOldPaths,
+                            diffText: diff
+                        )
+                    }
+                }
+                return CollectedDiffScope(scopeLabel: "미푸시 커밋", baseRef: baseSHA, headRef: head, files: [], changeKinds: [:], renameOldPaths: [:], diffText: "")
+            }
+
+            // 2. No upstream configured: compare against resolved merge-base with default branch (`origin/HEAD` -> `origin/main` -> `origin/master` -> `main` -> `master`).
+            if let defaultBranch = resolveDefaultBaseBranch(repoRoot: repoRoot),
+               let baseSHA = resolveMergeBase(repoRoot: repoRoot, baseRef: defaultBranch, headSHA: head)
+            {
+                if baseSHA != head,
+                   let nsData = runGitData(repoRoot: repoRoot, args: ["diff", "--no-ext-diff", "--no-textconv", "-M", "--name-status", "-z", "\(baseSHA)..\(head)"], maxBytes: maxGitOutputBytes)
+                {
+                    let parsed = parseNameStatusZ(nsData)
+                    if !parsed.files.isEmpty {
+                        let diff = includeDiffText
+                            ? (runGitString(repoRoot: repoRoot, args: ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "-U0", "\(baseSHA)..\(head)"]) ?? "")
+                            : ""
+                        return CollectedDiffScope(
+                            scopeLabel: "브랜치 변경",
+                            baseRef: baseSHA,
+                            headRef: head,
+                            files: parsed.files,
+                            changeKinds: parsed.changeKinds,
+                            renameOldPaths: parsed.renameOldPaths,
+                            diffText: diff
+                        )
+                    }
                 }
             }
-            if let headFiles = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--pretty=", "--name-only", "HEAD"]) {
-                let list = splitLines(headFiles)
-                if !list.isEmpty {
-                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--format=", "-U0", "HEAD"]) ?? ""
-                    let hasParent = runGit(args: ["--no-optional-locks", "-C", repoRoot, "rev-parse", "--verify", "HEAD~1"]) != nil
-                    return CollectedDiffScope(
-                        scopeLabel: "최신 커밋",
-                        baseRef: hasParent ? "HEAD~1" : "",
-                        headRef: "HEAD",
-                        files: list,
-                        diffText: diff
-                    )
-                }
+
+            if allowFallbackToHead {
+                return collectHead()
             }
-        } else {
-            if let unpushed = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--name-only", "@{u}..HEAD"]) {
-                let list = splitLines(unpushed)
-                if !list.isEmpty {
-                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "-U0", "@{u}..HEAD"]) ?? ""
-                    return CollectedDiffScope(scopeLabel: "미푸시 커밋", baseRef: "@{u}", headRef: "HEAD", files: list, diffText: diff)
-                }
-            }
-            if let vsMain = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--name-only", "origin/main..HEAD"]) {
-                let list = splitLines(vsMain)
-                if !list.isEmpty {
-                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "-U0", "origin/main..HEAD"]) ?? ""
-                    return CollectedDiffScope(scopeLabel: "브랜치 변경", baseRef: "origin/main", headRef: "HEAD", files: list, diffText: diff)
-                }
-            }
-            if let headFiles = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--pretty=", "--name-only", "HEAD"]) {
-                let list = splitLines(headFiles)
-                if !list.isEmpty {
-                    let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--format=", "-U0", "HEAD"]) ?? ""
-                    let hasParent = runGit(args: ["--no-optional-locks", "-C", repoRoot, "rev-parse", "--verify", "HEAD~1"]) != nil
-                    return CollectedDiffScope(
-                        scopeLabel: "최신 커밋",
-                        baseRef: hasParent ? "HEAD~1" : "",
-                        headRef: "HEAD",
-                        files: list,
-                        diffText: diff
-                    )
-                }
+            return CollectedDiffScope(scopeLabel: "미푸시 커밋", baseRef: "", headRef: "", files: [], changeKinds: [:], renameOldPaths: [:], diffText: "")
+        }
+
+        switch scope {
+        case .staged:
+            return collectStaged()
+        case .head:
+            return collectHead()
+        case .unpushed:
+            return collectUnpushed(allowFallbackToHead: false)
+        case .auto:
+            let lowerCmd = commandSummary.lowercased()
+            let wantsStaged = isCommitSigning || lowerCmd.contains("commit")
+            if wantsStaged {
+                let staged = collectStaged()
+                if !staged.files.isEmpty { return staged }
+                return collectHead()
+            } else {
+                let unpushed = collectUnpushed(allowFallbackToHead: false)
+                if !unpushed.files.isEmpty { return unpushed }
+                return collectHead()
             }
         }
-        return CollectedDiffScope(scopeLabel: "", baseRef: "", headRef: "", files: [], diffText: "")
     }
 
     private static func listTrackedFiles(repoRoot: String) -> [String] {
-        guard let out = runGit(args: ["--no-optional-locks", "-C", repoRoot, "ls-files"]) else {
+        guard let data = runGitData(repoRoot: repoRoot, args: ["ls-files", "-z"], maxBytes: maxGitOutputBytes) else {
             return []
         }
-        return splitLines(out)
+        return splitNUL(data).filter { !$0.isEmpty }
     }
 
-    private static func splitLines(_ text: String) -> [String] {
-        text.split(separator: "\n", omittingEmptySubsequences: true)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    private static func splitNUL(_ data: Data) -> [String] {
+        guard !data.isEmpty else { return [] }
+        var out: [String] = []
+        var start = data.startIndex
+        while start < data.endIndex {
+            if let zeroIdx = data[start...].firstIndex(of: 0) {
+                if zeroIdx > start {
+                    out.append(String(decoding: data[start..<zeroIdx], as: UTF8.self))
+                }
+                start = data.index(after: zeroIdx)
+            } else {
+                out.append(String(decoding: data[start..<data.endIndex], as: UTF8.self))
+                break
+            }
+        }
+        return out
+    }
+
+    private static func isHexSHA(_ s: String) -> Bool {
+        guard s.count == 40 || s.count == 64 else { return false }
+        return s.unicodeScalars.allSatisfy { sc in
+            (sc.value >= 0x30 && sc.value <= 0x39)
+                || (sc.value >= 0x61 && sc.value <= 0x66)
+                || (sc.value >= 0x41 && sc.value <= 0x46)
+        }
     }
 
     private final class LockedDataBox: @unchecked Sendable {
@@ -841,26 +1513,78 @@ public enum BlastRadiusAnalyzer {
         }
     }
 
-    private static func runGit(args: [String]) -> String? {
+    private static func runGitString(repoRoot: String, args: [String], maxBytes: Int = maxGitOutputBytes) -> String? {
+        guard let data = runGitData(repoRoot: repoRoot, args: args, maxBytes: maxBytes) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func runGitData(
+        repoRoot: String,
+        args: [String],
+        stdinData: Data? = nil,
+        maxBytes: Int
+    ) -> Data? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc.arguments = args
+        proc.arguments = [
+            "-C", repoRoot,
+            "-c", "core.fsmonitor=false",
+            "-c", "core.pager=cat",
+            "-c", "core.quotePath=false",
+            "-c", "color.ui=never",
+            "-c", "diff.external=",
+            "-c", "protocol.ext.allow=never",
+            "--no-optional-locks",
+        ] + args
+
+        var env = ProcessInfo.processInfo.environment
+        for key in dangerousGitEnvKeys {
+            env.removeValue(forKey: key)
+        }
+        proc.environment = env
+
         let outPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
+
+        var inPipe: Pipe?
+        if stdinData != nil {
+            let p = Pipe()
+            proc.standardInput = p
+            inPipe = p
+        }
+
         do {
             try proc.run()
         } catch {
             return nil
         }
 
-        // Drain stdout concurrently on a dedicated high-priority reader thread so diffs >64 KiB
-        // never deadlock the macOS pipe buffer AND never starve behind .utility background work.
+        if let stdinData, let p = inPipe {
+            DispatchQueue.global(qos: .userInitiated).async {
+                p.fileHandleForWriting.write(stdinData)
+                try? p.fileHandleForWriting.close()
+            }
+        }
+
         let box = LockedDataBox()
         let readDone = DispatchSemaphore(value: 0)
         let readerQueue = DispatchQueue(label: "com.coralstay.enclave-ssh-queue.git-pipe-reader", qos: .userInitiated)
         readerQueue.async {
-            box.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+            var collected = Data()
+            while true {
+                let chunk = outPipe.fileHandleForReading.readData(ofLength: 65_536)
+                if chunk.isEmpty { break }
+                if collected.count < maxBytes {
+                    let rem = maxBytes - collected.count
+                    if chunk.count <= rem {
+                        collected.append(chunk)
+                    } else {
+                        collected.append(chunk.prefix(rem))
+                    }
+                }
+            }
+            box.set(collected)
             readDone.signal()
         }
 
@@ -870,12 +1594,20 @@ public enum BlastRadiusAnalyzer {
         }
         if proc.isRunning {
             proc.terminate()
+            let killDeadline = Date().addingTimeInterval(0.2)
+            while proc.isRunning && Date() < killDeadline {
+                usleep(5_000)
+            }
+            if proc.isRunning {
+                _ = kill(proc.processIdentifier, SIGKILL)
+            }
             proc.waitUntilExit()
+            _ = readDone.wait(timeout: .now() + 0.5)
             return nil
         }
         proc.waitUntilExit()
         guard proc.terminationStatus == 0 else { return nil }
         guard readDone.wait(timeout: .now() + 2.0) == .success else { return nil }
-        return String(decoding: box.get(), as: UTF8.self)
+        return box.get()
     }
 }
