@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-18'
 // ---
 // [왜] 파일 A의 특정 함수를 수정했을 때 파일명만 검색하면 그 함수를 호출하는 다른 파일 B를 놓칠 수 있다.
 //   diff 헝크에서 수정된 함수·심볼을 직접 추출하고, 그 함수·파일을 직접 참조하는 1-depth 파일만 정확히 잘라 승인 버튼과 카드에 표시해야 한다.
@@ -48,31 +48,44 @@ public struct BlastRadiusFileImpact: Codable, Equatable, Sendable {
 public struct BlastRadiusReport: Codable, Equatable, Sendable {
     public let repoRoot: String
     public let scopeLabel: String
+    public let baseRef: String
+    public let headRef: String
     public let modifiedFiles: [String]
     public let modifiedSymbols: [String]
     public let referencingFiles: [String]
     public let impacts: [BlastRadiusFileImpact]
+    public let workSlice: WorkSliceSummary
     public let truncated: Bool
 
     public init(
         repoRoot: String = "",
         scopeLabel: String = "",
+        baseRef: String = "",
+        headRef: String = "",
         modifiedFiles: [String] = [],
         modifiedSymbols: [String] = [],
         referencingFiles: [String] = [],
         impacts: [BlastRadiusFileImpact] = [],
+        workSlice: WorkSliceSummary? = nil,
         truncated: Bool = false
     ) {
         self.repoRoot = repoRoot
         self.scopeLabel = scopeLabel
+        self.baseRef = baseRef
+        self.headRef = headRef
         self.modifiedFiles = modifiedFiles
         self.modifiedSymbols = modifiedSymbols
         self.referencingFiles = referencingFiles
         self.impacts = impacts
+        self.workSlice = workSlice ?? ApprovalSlicePolicy.evaluate(
+            modifiedFiles: modifiedFiles,
+            impacts: impacts,
+            maxModifiedFiles: BlastRadiusReport.defaultLargeModifiedFileThreshold
+        )
         self.truncated = truncated
     }
 
-    public static let defaultLargeModifiedFileThreshold = 8
+    public static let defaultLargeModifiedFileThreshold = ApprovalSlicePolicy.defaultMaxModifiedFiles
     public static let defaultLargeReferencingFileThreshold = 15
 
     public var isEmpty: Bool {
@@ -83,35 +96,48 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
         Set(modifiedFiles).union(referencingFiles).count
     }
 
-    /// Soft-budget large-change indicator so reviewers spot oversized changes immediately.
+    public var workTagBadge: String? {
+        workSlice.primaryWorkTag?.badgeLabel
+    }
+
+    /// 3~5 file compression budget check (counts human-edited files separately from generated lockfiles/snapshots).
     public func isLargeChange(
         maxModifiedFiles: Int = BlastRadiusReport.defaultLargeModifiedFileThreshold,
         maxReferencingFiles: Int = BlastRadiusReport.defaultLargeReferencingFileThreshold
     ) -> Bool {
-        modifiedFiles.count > maxModifiedFiles || referencingFiles.count > maxReferencingFiles
+        let effectiveHumanCount = workSlice.humanModifiedFiles.isEmpty && !modifiedFiles.isEmpty
+            ? modifiedFiles.count
+            : workSlice.humanModifiedFiles.count
+        let commitExceeded = workSlice.commits.contains { $0.humanFileCount > maxModifiedFiles }
+        let allTaggedCompact = !workSlice.commits.isEmpty
+            && workSlice.commits.allSatisfy { $0.workTag != nil && $0.humanFileCount <= maxModifiedFiles }
+        let filesExceeded = commitExceeded || (!allTaggedCompact && effectiveHumanCount > maxModifiedFiles)
+        return filesExceeded || referencingFiles.count > maxReferencingFiles
     }
 
     public var warningLabel: String? {
         guard isLargeChange() else { return nil }
-        return "대규모 변경 주의 (수정 \(modifiedFiles.count) · 1-depth \(referencingFiles.count))"
+        return "대규모 변경 주의 (수정 \(modifiedFiles.count) · 사람 \(workSlice.humanModifiedFiles.count)/\(BlastRadiusReport.defaultLargeModifiedFileThreshold) · 1-depth \(referencingFiles.count))"
     }
 
-    /// Compact label embedded directly inside the approval button (e.g., "수정 2 · 함수 4 · 1-depth 6").
+    /// Compact label embedded directly inside the approval button (e.g., "[업무] 1/3 · 수정 4 · 함수 3 · 1-depth 2").
     public var buttonBadge: String {
         guard !modifiedFiles.isEmpty else { return "" }
+        let tagPart = workTagBadge.map { "\($0) · " } ?? ""
         if !modifiedSymbols.isEmpty {
-            return "수정 \(modifiedFiles.count) · 함수 \(modifiedSymbols.count) · 1-depth \(referencingFiles.count)"
+            return "\(tagPart)수정 \(modifiedFiles.count) · 함수 \(modifiedSymbols.count) · 1-depth \(referencingFiles.count)"
         }
-        return "수정 \(modifiedFiles.count) · 1-depth \(referencingFiles.count)"
+        return "\(tagPart)수정 \(modifiedFiles.count) · 1-depth \(referencingFiles.count)"
     }
 
     /// Concise 1-line summary for outbox cards, pending-summary.md, and CLI output.
     public var summaryLine: String {
         guard !modifiedFiles.isEmpty else { return "" }
         let suffix = truncated ? "+" : ""
+        let tagPart = workTagBadge.map { "\($0) " } ?? ""
         let scope = scopeLabel.isEmpty ? "" : "[\(scopeLabel)] "
         let fnPart = modifiedSymbols.isEmpty ? "" : "(함수 \(modifiedSymbols.count)개)"
-        return "\(scope)수정 \(modifiedFiles.count)개\(fnPart) → 1-depth 참조 \(referencingFiles.count)\(suffix)개 (총 \(totalAffectedCount)\(suffix)개)"
+        return "\(tagPart)\(scope)수정 \(modifiedFiles.count)개\(fnPart) → 1-depth 참조 \(referencingFiles.count)\(suffix)개 (총 \(totalAffectedCount)\(suffix)개)"
     }
 }
 
@@ -123,7 +149,7 @@ public enum BlastScope: String, Sendable {
 }
 
 public enum BlastRadiusAnalyzer {
-    private static let maxModifiedFilesToTrace = 32
+    private static let maxModifiedFilesToTrace = 128
     private static let maxSymbolsPerFile = 24
     private static let maxTrackedFilesToScan = 1_500
     private static let maxFileBytes = 512 * 1024
@@ -165,34 +191,66 @@ public enum BlastRadiusAnalyzer {
         workingDirectory: String,
         commandSummary: String = "",
         isCommitSigning: Bool = false,
-        scope: BlastScope = .auto
+        scope: BlastScope = .auto,
+        explicitWorkName: String? = nil,
+        maxModifiedFiles: Int = BlastRadiusReport.defaultLargeModifiedFileThreshold
     ) -> BlastRadiusReport {
         guard !workingDirectory.isEmpty else { return BlastRadiusReport() }
         let expanded = (workingDirectory as NSString).expandingTildeInPath
         guard let repoRoot = gitTopLevel(at: expanded) else { return BlastRadiusReport() }
 
-        let (scopeLabel, rawModified, diffText) = collectModifiedFilesAndDiff(
+        let collected = collectModifiedFilesAndDiff(
             repoRoot: repoRoot,
             commandSummary: commandSummary,
             isCommitSigning: isCommitSigning,
             scope: scope
         )
         let filteredModified = Array(
-            Set(rawModified.filter { !$0.isEmpty && !isIgnoredPath($0) })
+            Set(collected.files.filter { !$0.isEmpty && !isIgnoredPath($0) })
                 .sorted()
         )
         guard !filteredModified.isEmpty else {
-            return BlastRadiusReport(repoRoot: repoRoot, scopeLabel: scopeLabel)
+            return BlastRadiusReport(
+                repoRoot: repoRoot,
+                scopeLabel: collected.scopeLabel,
+                baseRef: collected.baseRef,
+                headRef: collected.headRef
+            )
         }
 
-        let symbolsByFile = extractModifiedSymbols(diffText: diffText, repoRoot: repoRoot)
+        let symbolsByFile = extractModifiedSymbols(diffText: collected.diffText, repoRoot: repoRoot)
         let tracked = listTrackedFiles(repoRoot: repoRoot)
-        return computeReferences(
+        let sliceCommits = collectSliceCommits(
             repoRoot: repoRoot,
-            scopeLabel: scopeLabel,
+            baseRef: collected.baseRef,
+            headRef: collected.headRef,
+            maxModifiedFiles: maxModifiedFiles
+        )
+        let baseReport = computeReferences(
+            repoRoot: repoRoot,
+            scopeLabel: collected.scopeLabel,
             modifiedFiles: filteredModified,
             modifiedSymbolsByFile: symbolsByFile,
             candidateFiles: tracked
+        )
+        let sliceSummary = ApprovalSlicePolicy.evaluate(
+            modifiedFiles: filteredModified,
+            commits: sliceCommits,
+            impacts: baseReport.impacts,
+            explicitWorkName: explicitWorkName,
+            maxModifiedFiles: maxModifiedFiles
+        )
+        return BlastRadiusReport(
+            repoRoot: baseReport.repoRoot,
+            scopeLabel: baseReport.scopeLabel,
+            baseRef: collected.baseRef,
+            headRef: collected.headRef,
+            modifiedFiles: baseReport.modifiedFiles,
+            modifiedSymbols: baseReport.modifiedSymbols,
+            referencingFiles: baseReport.referencingFiles,
+            impacts: baseReport.impacts,
+            workSlice: sliceSummary,
+            truncated: baseReport.truncated
         )
     }
 
@@ -564,48 +622,129 @@ public enum BlastRadiusAnalyzer {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    private static func collectSliceCommits(
+        repoRoot: String,
+        baseRef: String,
+        headRef: String,
+        maxModifiedFiles: Int
+    ) -> [SliceCommitInfo] {
+        guard headRef != DiffViewerLauncher.stagedHeadSentinel, !headRef.isEmpty else {
+            return []
+        }
+        let rangeSpec = baseRef.isEmpty ? "-n 1 \(headRef)" : "\(baseRef)..\(headRef)"
+        let gitArgs: [String]
+        if baseRef.isEmpty {
+            gitArgs = ["--no-optional-locks", "-C", repoRoot, "log", "-n", "1", "--format=%h%x1f%s", "--name-only", headRef]
+        } else {
+            gitArgs = ["--no-optional-locks", "-C", repoRoot, "log", "--reverse", "--format=%h%x1f%s", "--name-only", rangeSpec]
+        }
+        guard let out = runGit(args: gitArgs), !out.isEmpty else { return [] }
+
+        var commits: [SliceCommitInfo] = []
+        var curSHA = ""
+        var curSubject = ""
+        var curFiles: [String] = []
+
+        func flushCurrent() {
+            guard !curSHA.isEmpty else { return }
+            let uniqueFiles = Array(Set(curFiles.filter { !$0.isEmpty && !isIgnoredPath($0) })).sorted()
+            let genCount = uniqueFiles.filter { ApprovalSlicePolicy.isGeneratedPath($0) }.count
+            let humanCount = uniqueFiles.count - genCount
+            commits.append(
+                SliceCommitInfo(
+                    shortSHA: curSHA,
+                    subject: curSubject,
+                    workTag: ApprovalSlicePolicy.parseWorkSliceTag(from: curSubject),
+                    files: uniqueFiles,
+                    humanFileCount: humanCount,
+                    generatedFileCount: genCount,
+                    exceedsBudget: humanCount > max(1, maxModifiedFiles)
+                )
+            )
+            curSHA = ""
+            curSubject = ""
+            curFiles = []
+        }
+
+        for rawLine in out.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.contains("\u{1F}") {
+                flushCurrent()
+                let parts = line.split(separator: "\u{1F}", maxSplits: 1, omittingEmptySubsequences: false)
+                curSHA = parts.first.map(String.init) ?? ""
+                curSubject = parts.count > 1 ? String(parts[1]) : ""
+            } else if !curSHA.isEmpty {
+                curFiles.append(line)
+            }
+        }
+        flushCurrent()
+        return commits
+    }
+
+    private struct CollectedDiffScope {
+        let scopeLabel: String
+        let baseRef: String
+        let headRef: String
+        let files: [String]
+        let diffText: String
+    }
+
     private static func collectModifiedFilesAndDiff(
         repoRoot: String,
         commandSummary: String,
         isCommitSigning: Bool,
         scope: BlastScope = .auto
-    ) -> (scopeLabel: String, files: [String], diffText: String) {
+    ) -> CollectedDiffScope {
         if scope == .staged {
             if let staged = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--cached", "--name-only"]) {
                 let list = splitLines(staged)
                 if !list.isEmpty {
                     let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--cached", "-U0"]) ?? ""
-                    return ("커밋 스테이지", list, diff)
+                    return CollectedDiffScope(
+                        scopeLabel: "커밋 스테이지",
+                        baseRef: "HEAD",
+                        headRef: DiffViewerLauncher.stagedHeadSentinel,
+                        files: list,
+                        diffText: diff
+                    )
                 }
             }
-            return ("커밋 스테이지", [], "")
+            return CollectedDiffScope(scopeLabel: "커밋 스테이지", baseRef: "HEAD", headRef: DiffViewerLauncher.stagedHeadSentinel, files: [], diffText: "")
         }
         if scope == .head {
             if let headFiles = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--pretty=", "--name-only", "HEAD"]) {
                 let list = splitLines(headFiles)
                 if !list.isEmpty {
                     let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--format=", "-U0", "HEAD"]) ?? ""
-                    return ("최신 커밋", list, diff)
+                    let hasParent = runGit(args: ["--no-optional-locks", "-C", repoRoot, "rev-parse", "--verify", "HEAD~1"]) != nil
+                    return CollectedDiffScope(
+                        scopeLabel: "최신 커밋",
+                        baseRef: hasParent ? "HEAD~1" : "",
+                        headRef: "HEAD",
+                        files: list,
+                        diffText: diff
+                    )
                 }
             }
-            return ("최신 커밋", [], "")
+            return CollectedDiffScope(scopeLabel: "최신 커밋", baseRef: "", headRef: "HEAD", files: [], diffText: "")
         }
         if scope == .unpushed {
             if let unpushed = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--name-only", "@{u}..HEAD"]) {
                 let list = splitLines(unpushed)
                 if !list.isEmpty {
                     let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "-U0", "@{u}..HEAD"]) ?? ""
-                    return ("미푸시 커밋", list, diff)
+                    return CollectedDiffScope(scopeLabel: "미푸시 커밋", baseRef: "@{u}", headRef: "HEAD", files: list, diffText: diff)
                 }
             }
             if let vsMain = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--name-only", "origin/main..HEAD"]) {
                 let list = splitLines(vsMain)
                 if !list.isEmpty {
                     let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "-U0", "origin/main..HEAD"]) ?? ""
-                    return ("브랜치 변경", list, diff)
+                    return CollectedDiffScope(scopeLabel: "브랜치 변경", baseRef: "origin/main", headRef: "HEAD", files: list, diffText: diff)
                 }
             }
-            return ("미푸시 커밋", [], "")
+            return CollectedDiffScope(scopeLabel: "미푸시 커밋", baseRef: "", headRef: "HEAD", files: [], diffText: "")
         }
 
         let lowerCmd = commandSummary.lowercased()
@@ -616,14 +755,27 @@ public enum BlastRadiusAnalyzer {
                 let list = splitLines(staged)
                 if !list.isEmpty {
                     let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--cached", "-U0"]) ?? ""
-                    return ("커밋 스테이지", list, diff)
+                    return CollectedDiffScope(
+                        scopeLabel: "커밋 스테이지",
+                        baseRef: "HEAD",
+                        headRef: DiffViewerLauncher.stagedHeadSentinel,
+                        files: list,
+                        diffText: diff
+                    )
                 }
             }
             if let headFiles = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--pretty=", "--name-only", "HEAD"]) {
                 let list = splitLines(headFiles)
                 if !list.isEmpty {
                     let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--format=", "-U0", "HEAD"]) ?? ""
-                    return ("최신 커밋", list, diff)
+                    let hasParent = runGit(args: ["--no-optional-locks", "-C", repoRoot, "rev-parse", "--verify", "HEAD~1"]) != nil
+                    return CollectedDiffScope(
+                        scopeLabel: "최신 커밋",
+                        baseRef: hasParent ? "HEAD~1" : "",
+                        headRef: "HEAD",
+                        files: list,
+                        diffText: diff
+                    )
                 }
             }
         } else {
@@ -631,25 +783,32 @@ public enum BlastRadiusAnalyzer {
                 let list = splitLines(unpushed)
                 if !list.isEmpty {
                     let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "-U0", "@{u}..HEAD"]) ?? ""
-                    return ("미푸시 커밋", list, diff)
+                    return CollectedDiffScope(scopeLabel: "미푸시 커밋", baseRef: "@{u}", headRef: "HEAD", files: list, diffText: diff)
                 }
             }
             if let vsMain = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "--name-only", "origin/main..HEAD"]) {
                 let list = splitLines(vsMain)
                 if !list.isEmpty {
                     let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "diff", "-U0", "origin/main..HEAD"]) ?? ""
-                    return ("브랜치 변경", list, diff)
+                    return CollectedDiffScope(scopeLabel: "브랜치 변경", baseRef: "origin/main", headRef: "HEAD", files: list, diffText: diff)
                 }
             }
             if let headFiles = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--pretty=", "--name-only", "HEAD"]) {
                 let list = splitLines(headFiles)
                 if !list.isEmpty {
                     let diff = runGit(args: ["--no-optional-locks", "-C", repoRoot, "show", "--format=", "-U0", "HEAD"]) ?? ""
-                    return ("최신 커밋", list, diff)
+                    let hasParent = runGit(args: ["--no-optional-locks", "-C", repoRoot, "rev-parse", "--verify", "HEAD~1"]) != nil
+                    return CollectedDiffScope(
+                        scopeLabel: "최신 커밋",
+                        baseRef: hasParent ? "HEAD~1" : "",
+                        headRef: "HEAD",
+                        files: list,
+                        diffText: diff
+                    )
                 }
             }
         }
-        return ("", [], "")
+        return CollectedDiffScope(scopeLabel: "", baseRef: "", headRef: "", files: [], diffText: "")
     }
 
     private static func listTrackedFiles(repoRoot: String) -> [String] {
