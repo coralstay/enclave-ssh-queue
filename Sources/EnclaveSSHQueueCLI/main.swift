@@ -336,7 +336,15 @@ private func handleAutostart(args: CLIArgs, socketURL: URL) throws -> Int32 {
         try plistData.write(to: plistURL, options: .atomic)
 
         _ = runLaunchctl(["bootout", serviceTarget])
-        let bootRC = runLaunchctl(["bootstrap", domainTarget, plistURL.path])
+        var bootRC = runLaunchctl(["bootstrap", domainTarget, plistURL.path])
+        // launchd bootout tears down asynchronously; retry briefly on transient EIO (5) / EALREADY.
+        if bootRC != 0 {
+            for delayUs in [250_000, 500_000] {
+                usleep(useconds_t(delayUs))
+                bootRC = runLaunchctl(["bootstrap", domainTarget, plistURL.path])
+                if bootRC == 0 { break }
+            }
+        }
         if bootRC != 0 {
             fputs("경고: launchctl bootstrap 반환 코드 \(bootRC) — 로그인 세션에서 수동 확인이 필요할 수 있습니다.\n", stderr)
         }

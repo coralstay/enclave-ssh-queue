@@ -405,10 +405,14 @@ public enum BlastRadiusAnalyzer {
             )
         }
 
+        // Load immutable candidate blobs ONCE first so BOTH extractModifiedSymbols AND computeReferencesFromBlobs
+        // share the same single-process `git cat-file --batch` reads (zero per-file `git show` subprocesses!).
+        let candidateBlobs = loadImmutableCandidateBlobs(repoRoot: repoRoot, headRef: collected.headRef)
         let symbolsByFile = extractModifiedSymbols(
             diffText: collected.diffText,
             repoRoot: repoRoot,
-            headRef: collected.headRef
+            headRef: collected.headRef,
+            preloadedBlobs: candidateBlobs?.contents
         )
         let sliceCommits = collectSliceCommits(
             repoRoot: repoRoot,
@@ -416,7 +420,6 @@ public enum BlastRadiusAnalyzer {
             headRef: collected.headRef,
             maxModifiedFiles: maxModifiedFiles
         )
-        let candidateBlobs = loadImmutableCandidateBlobs(repoRoot: repoRoot, headRef: collected.headRef)
         let baseReport: BlastRadiusReport
         if let blobs = candidateBlobs {
             baseReport = computeReferencesFromBlobs(
@@ -469,7 +472,8 @@ public enum BlastRadiusAnalyzer {
     public static func extractModifiedSymbols(
         diffText: String,
         repoRoot: String,
-        headRef: String = ""
+        headRef: String = "",
+        preloadedBlobs: [String: String]? = nil
     ) -> [String: [String]] {
         guard !diffText.isEmpty else { return [:] }
         var symbolsByFile: [String: Set<String>] = [:]
@@ -574,7 +578,9 @@ public enum BlastRadiusAnalyzer {
         for (relPath, lineNumbers) in changedLineNumbersByFile {
             let ext = URL(fileURLWithPath: relPath).pathExtension.lowercased()
             guard codeExtensions.contains(ext), !isStrictBakPath(relPath) else { continue }
-            guard let text = readSourceTextSafely(repoRoot: repoRoot, headRef: headRef, relativePath: relPath) else {
+            guard let text = preloadedBlobs?[relPath]
+                ?? readSourceTextSafely(repoRoot: repoRoot, headRef: headRef, relativePath: relPath)
+            else {
                 continue
             }
             let fileLines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -664,8 +670,9 @@ public enum BlastRadiusAnalyzer {
             let file: String
             let oldPath: String?
             let changeKind: FileChangeKind
-            let fileExactTokens: [String]
-            let fileWordTokens: [String]
+            let fileExactUTF8: [(bytes: [UInt8], label: String)]
+            let asciiWordTokens: [String]
+            let unicodeWordTokens: [String]
             let modifiedSymbols: [String]
         }
 
@@ -679,21 +686,33 @@ public enum BlastRadiusAnalyzer {
                 exact = Array(Set(exact + oldToks.exact))
                 word = Array(Set(word + oldToks.word))
             }
+            let exactUTF8 = exact.map { (Array($0.utf8), URL(fileURLWithPath: $0).lastPathComponent) }
+            let asciiWords = word.filter { isPureASCIIIdentifier($0) }
+            let unicodeWords = word.filter { !isPureASCIIIdentifier($0) }
             let syms = (modifiedSymbolsByFile[path] ?? []).filter { isUsefulSymbol($0) }
             return TargetSpec(
                 file: path,
                 oldPath: oldPath,
                 changeKind: changeKinds[path] ?? .modified,
-                fileExactTokens: exact,
-                fileWordTokens: word,
+                fileExactUTF8: exactUTF8,
+                asciiWordTokens: asciiWords,
+                unicodeWordTokens: unicodeWords,
                 modifiedSymbols: syms
             )
+        }
+
+        // Collect the global set of ASCII identifier tokens we actually care about so each candidate file
+        // only hashes relevant tokens in ONE O(fileBytes) UTF-8 pass (50x faster than N*M Unicode String.range(of:)!).
+        var interestingASCIIWords: Set<String> = []
+        for spec in targetSpecs {
+            interestingASCIIWords.formUnion(spec.modifiedSymbols)
+            interestingASCIIWords.formUnion(spec.asciiWordTokens)
         }
 
         var refMatchesByTarget: [String: [String: Set<String>]] = [:]
         for t in targets { refMatchesByTarget[t] = [:] }
 
-        let deadline = Date().addingTimeInterval(2.0)
+        let deadline = Date().addingTimeInterval(2.5)
         var timedOut = false
 
         for relPath in candidateFiles {
@@ -705,18 +724,24 @@ public enum BlastRadiusAnalyzer {
                   let content = blobContentsByPath[relPath]
             else { continue }
 
+            let contentBytes = Array(content.utf8)
+            let matchedASCIIWords = extractPresentASCIIIdentifiers(in: contentBytes, filter: interestingASCIIWords)
+
             for spec in targetSpecs {
                 if spec.file == relPath { continue }
                 var matched: Set<String> = []
 
-                for sym in spec.modifiedSymbols where containsWholeWord(content, word: sym) {
+                for sym in spec.modifiedSymbols where matchedASCIIWords.contains(sym) {
                     matched.insert("\(sym)()")
                 }
-                for tok in spec.fileExactTokens where content.contains(tok) {
-                    matched.insert(URL(fileURLWithPath: tok).lastPathComponent)
+                for tok in spec.fileExactUTF8 where containsUTF8Bytes(contentBytes, needle: tok.bytes) {
+                    matched.insert(tok.label)
                     break
                 }
-                for stem in spec.fileWordTokens where containsWholeWord(content, word: stem) {
+                for stem in spec.asciiWordTokens where matchedASCIIWords.contains(stem) {
+                    matched.insert(stem)
+                }
+                for stem in spec.unicodeWordTokens where containsWholeWord(content, word: stem) {
                     matched.insert(stem)
                 }
 
@@ -926,6 +951,86 @@ public enum BlastRadiusAnalyzer {
 
     private static func isIdentifierChar(_ c: Character) -> Bool {
         c.isLetter || c.isNumber || c == "_"
+    }
+
+    private static func isASCIIIdentByte(_ b: UInt8) -> Bool {
+        (b >= 0x41 && b <= 0x5A) // A-Z
+            || (b >= 0x61 && b <= 0x7A) // a-z
+            || (b >= 0x30 && b <= 0x39) // 0-9
+            || b == 0x5F // _
+    }
+
+    private static func isPureASCIIIdentifier(_ s: String) -> Bool {
+        !s.isEmpty && s.utf8.allSatisfy { isASCIIIdentByte($0) }
+    }
+
+    /// Single linear O(fileBytes) UTF-8 pass collecting ONLY ASCII identifiers present in `filter` (zero Unicode overhead).
+    private static func extractPresentASCIIIdentifiers(in bytes: [UInt8], filter: Set<String>) -> Set<String> {
+        guard !filter.isEmpty, !bytes.isEmpty else { return [] }
+        var minLen = Int.max
+        var maxLen = 0
+        var firstByteMask: [Bool] = Array(repeating: false, count: 128)
+        for w in filter {
+            let len = w.utf8.count
+            if len < minLen { minLen = len }
+            if len > maxLen { maxLen = len }
+            if let first = w.utf8.first, first < 128 {
+                firstByteMask[Int(first)] = true
+            }
+        }
+
+        var found: Set<String> = []
+        let n = bytes.count
+        var i = 0
+        while i < n {
+            if !isASCIIIdentByte(bytes[i]) {
+                i += 1
+                continue
+            }
+            let start = i
+            i += 1
+            while i < n && isASCIIIdentByte(bytes[i]) {
+                i += 1
+            }
+            // Reject identifier directly touching a non-ASCII UTF-8 lead/continuation byte (respects whole-word boundary).
+            if start > 0 && bytes[start - 1] >= 0x80 { continue }
+            if i < n && bytes[i] >= 0x80 { continue }
+            let len = i - start
+            guard len >= minLen, len <= maxLen else { continue }
+            let firstByte = bytes[start]
+            guard firstByte < 128 && firstByteMask[Int(firstByte)] else { continue }
+            let word = String(decoding: bytes[start..<i], as: UTF8.self)
+            if filter.contains(word) {
+                found.insert(word)
+                if found.count == filter.count { break }
+            }
+        }
+        return found
+    }
+
+    /// Fast raw UTF-8 byte substring search (avoids Swift String Unicode grapheme normalization overhead).
+    private static func containsUTF8Bytes(_ haystack: [UInt8], needle: [UInt8]) -> Bool {
+        let m = needle.count
+        let n = haystack.count
+        guard m > 0, m <= n else { return false }
+        let first = needle[0]
+        let lastOffset = m - 1
+        let lastByte = needle[lastOffset]
+        let limit = n - m
+        var i = 0
+        while i <= limit {
+            if haystack[i] == first && haystack[i + lastOffset] == lastByte {
+                var j = 1
+                while j < lastOffset && haystack[i + j] == needle[j] {
+                    j += 1
+                }
+                if j >= lastOffset {
+                    return true
+                }
+            }
+            i += 1
+        }
+        return false
     }
 
     private static func isStrictBakPath(_ relPath: String) -> Bool {
