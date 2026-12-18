@@ -36,13 +36,17 @@ struct QueuePopoverView: View {
             toggleControlCard
                 .padding(12)
             if let errorBanner = viewModel.errorBanner {
-                bannerView(text: errorBanner, isError: true)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
+                bannerView(text: errorBanner, isError: true) {
+                    viewModel.errorBanner = nil
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
             } else if let toast = viewModel.toastMessage {
-                bannerView(text: toast, isError: false)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
+                bannerView(text: toast, isError: false) {
+                    viewModel.toastMessage = nil
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
             }
             tabPicker
                 .padding(.horizontal, 12)
@@ -53,23 +57,6 @@ struct QueuePopoverView: View {
             footerSection
         }
         .frame(width: 540, height: 640)
-        .sheet(item: $viewModel.activeDiffPreview) { payload in
-            DiffInspectorSheet(
-                payload: payload,
-                onLaunchExternal: { mode in
-                    viewModel.launchExternalFromActivePreview(mode: mode)
-                },
-                onCopyPath: {
-                    let abs = URL(fileURLWithPath: payload.repoRoot)
-                        .appendingPathComponent(payload.relativePath)
-                        .path
-                    viewModel.copyToClipboard(abs, toast: "파일 경로를 복사했습니다.")
-                },
-                onClose: {
-                    viewModel.activeDiffPreview = nil
-                }
-            )
-        }
     }
 
     private var headerSection: some View {
@@ -115,11 +102,9 @@ struct QueuePopoverView: View {
                             .foregroundStyle(viewModel.unlockState.isUnlocked ? .green : .primary)
                     }
                     if viewModel.unlockState.isUnlocked {
-                        Text("\(unlockedElapsedText) · 직접 끌 때까지 유지되며, 아래 마우스 클릭으로만 서명됩니다.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        UnlockedElapsedLabel(unlockedAt: viewModel.unlockState.unlockedAt)
                     } else {
-                        Text("토글이 OFF 상태라 승인·거절이 잠겨 있습니다. 먼저 'Touch ID로 켜기'로 토글을 켜 주세요.")
+                        Text("토글 OFF — 승인·거절은 잠겨 있으며, 파일 클릭 Diff 확인과 리프레시는 읽기 전용으로 가능합니다.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -151,27 +136,30 @@ struct QueuePopoverView: View {
                 }
             }
 
-            HStack(spacing: 14) {
-                Toggle("화면 잠금·잠자기 시 자동 OFF", isOn: $viewModel.lockOnScreenLock)
-                    .font(.caption)
-                    .toggleStyle(.checkbox)
-                Toggle("창 닫을 때 자동 OFF", isOn: $viewModel.lockOnClose)
-                    .font(.caption)
-                    .toggleStyle(.checkbox)
-                Spacer()
-                HStack(spacing: 4) {
-                    Text("파일 뷰어")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 14) {
+                    Toggle("화면 잠금·잠자기 시 자동 OFF", isOn: $viewModel.lockOnScreenLock)
+                        .font(.caption)
+                        .toggleStyle(.checkbox)
+                    Toggle("창 닫을 때 자동 OFF", isOn: $viewModel.lockOnClose)
+                        .font(.caption)
+                        .toggleStyle(.checkbox)
+                    Spacer()
+                }
+                HStack(spacing: 6) {
+                    Text("파일 클릭 Diff 뷰어")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Picker("파일 뷰어", selection: $viewModel.viewerMode) {
                         ForEach(FileViewerMode.allCases) { mode in
-                            Text(mode.shortBadge).tag(mode)
+                            Text(mode.displayName).tag(mode)
                         }
                     }
                     .pickerStyle(.menu)
                     .labelsHidden()
                     .controlSize(.mini)
-                    .frame(width: 108)
+                    .frame(width: 142)
+                    Spacer()
                 }
             }
         }
@@ -256,7 +244,7 @@ struct QueuePopoverView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "lock.fill")
                             .foregroundStyle(.orange)
-                        Text("Touch ID 승인 토글이 OFF 상태입니다. 승인·거절하려면 먼저 위 'Touch ID로 켜기'로 토글을 켜 주세요.")
+                        Text("Touch ID 승인 토글 OFF — 승인·거절은 잠겨 있으며, 파일 클릭 Diff 확인과 리프레시는 읽기 전용으로 가능합니다.")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -300,7 +288,6 @@ struct QueuePopoverView: View {
     }
 
     private func pendingRequestRow(_ item: PendingSignRequest) -> some View {
-        let elapsed = max(0, Int(viewModel.now.timeIntervalSince(item.createdAt)))
         let actionsEnabled = viewModel.isActionEnabled
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -335,9 +322,10 @@ struct QueuePopoverView: View {
                         .background(Capsule().fill(Color.teal.opacity(0.14)))
                 }
                 Spacer()
-                Text("\(elapsed)초 경과")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(item.requestKind != .preConnectGate && elapsed >= 30 ? Color.orange : Color.secondary)
+                RequestElapsedLabel(
+                    createdAt: item.createdAt,
+                    highlightAfter30s: item.requestKind != .preConnectGate
+                )
             }
 
             // 1. 요청 사유 (세션 LLM 한 줄 요약 / 최신 커밋)
@@ -641,14 +629,23 @@ struct QueuePopoverView: View {
         .padding(.vertical, 8)
     }
 
-    private func bannerView(text: String, isError: Bool) -> some View {
-        HStack(spacing: 6) {
+    private func bannerView(text: String, isError: Bool, onDismiss: @escaping () -> Void) -> some View {
+        HStack(alignment: .top, spacing: 6) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                 .foregroundStyle(isError ? .red : .green)
             Text(text)
                 .font(.caption)
-                .lineLimit(2)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer()
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
         }
         .padding(8)
         .background(
@@ -657,8 +654,51 @@ struct QueuePopoverView: View {
         )
     }
 
+    private struct BlastDisplayRow: Identifiable {
+        enum Kind {
+            case modified(impact: BlastRadiusFileImpact, isGenerated: Bool)
+            case reference(parentFile: String, ref: BlastRadiusReference)
+            case emptyReference(parentFile: String)
+        }
+        let id: String
+        let kind: Kind
+    }
+
+    private func flattenBlastRows(_ report: BlastRadiusReport) -> [BlastDisplayRow] {
+        var rows: [BlastDisplayRow] = []
+        rows.reserveCapacity(report.impacts.count * 2)
+        for impact in report.impacts {
+            let isGen = ApprovalSlicePolicy.isGeneratedPath(impact.modifiedFile)
+            rows.append(
+                BlastDisplayRow(
+                    id: "mod::\(impact.modifiedFile)",
+                    kind: .modified(impact: impact, isGenerated: isGen)
+                )
+            )
+            if impact.references.isEmpty {
+                rows.append(
+                    BlastDisplayRow(
+                        id: "noref::\(impact.modifiedFile)",
+                        kind: .emptyReference(parentFile: impact.modifiedFile)
+                    )
+                )
+            } else {
+                for ref in impact.references {
+                    rows.append(
+                        BlastDisplayRow(
+                            id: "ref::\(impact.modifiedFile)::\(ref.file)",
+                            kind: .reference(parentFile: impact.modifiedFile, ref: ref)
+                        )
+                    )
+                }
+            }
+        }
+        return rows
+    }
+
     private func blastRadiusDisclosure(_ report: BlastRadiusReport) -> some View {
         let slice = report.workSlice
+        let flatRows = flattenBlastRows(report)
         return DisclosureGroup {
             VStack(alignment: .leading, spacing: 6) {
                 if let guidance = slice.budgetGuidance {
@@ -680,62 +720,69 @@ struct QueuePopoverView: View {
                         Text("분할 커밋 목록 (\(slice.commits.count)건 · 전수 표시)")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        ForEach(slice.commits, id: \.shortSHA) { commit in
-                            HStack(spacing: 4) {
-                                Text(commit.shortSHA)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                                if let tag = commit.workTag {
-                                    Text(tag.badgeLabel)
-                                        .font(.caption2.monospaced().weight(.semibold))
-                                        .foregroundStyle(.indigo)
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                ForEach(Array(slice.commits.enumerated()), id: \.offset) { _, commit in
+                                    HStack(spacing: 4) {
+                                        Text(commit.shortSHA)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                        if let tag = commit.workTag {
+                                            Text(tag.badgeLabel)
+                                                .font(.caption2.monospaced().weight(.semibold))
+                                                .foregroundStyle(.indigo)
+                                        }
+                                        Text(commit.subject)
+                                            .font(.caption2)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer()
+                                        Text("\(commit.humanFileCount)파일")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(commit.exceedsBudget ? .red : .secondary)
+                                    }
                                 }
-                                Text(commit.subject)
-                                    .font(.caption2)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Spacer()
-                                Text("\(commit.humanFileCount)파일")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(commit.exceedsBudget ? .red : .secondary)
                             }
                         }
+                        .frame(maxHeight: slice.commits.count > 4 ? 110 : .infinity)
                     }
                     .padding(.bottom, 2)
                 }
 
-                // Zero truncation: EVERY modified file, EVERY symbol, and EVERY 1-depth reference is listed explicitly (never "외 N건").
+                // Zero truncation: EVERY modified file, EVERY symbol, and EVERY 1-depth reference is listed explicitly in a flat LazyVStack.
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(report.impacts, id: \.modifiedFile) { impact in
-                            let isGen = ApprovalSlicePolicy.isGeneratedPath(impact.modifiedFile)
-                            VStack(alignment: .leading, spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(flatRows) { row in
+                            switch row.kind {
+                            case let .modified(impact, isGen):
+                                let prefix = isGen ? "G" : impact.changeKind.rawValue
+                                let symPart = impact.modifiedSymbols.isEmpty
+                                    ? (isGen ? "[generated]" : (impact.changeKind == .deleted ? "[삭제됨]" : ""))
+                                    : "[\(impact.modifiedSymbols.joined(separator: ", "))]"
+                                let renamePart = impact.oldPath.map { " ← \($0)" } ?? ""
                                 blastFileLinkRow(
                                     report: report,
                                     relativePath: impact.modifiedFile,
-                                    prefix: isGen ? "G" : "M",
-                                    detail: impact.modifiedSymbols.isEmpty
-                                        ? (isGen ? "[generated]" : "")
-                                        : "[\(impact.modifiedSymbols.joined(separator: ", "))]",
+                                    oldRelativePath: impact.oldPath,
+                                    prefix: prefix,
+                                    detail: symPart + renamePart,
                                     isReferenceOnly: false,
                                     matchedSymbols: impact.modifiedSymbols
                                 )
-                                if impact.references.isEmpty {
-                                    Text("    ↳ 1-depth 참조 파일 없음")
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                } else {
-                                    ForEach(impact.references, id: \.file) { ref in
-                                        blastFileLinkRow(
-                                            report: report,
-                                            relativePath: ref.file,
-                                            prefix: "  ↳",
-                                            detail: ref.matchedSymbols.isEmpty ? "" : "(\(ref.matchedSymbols.joined(separator: ", ")))",
-                                            isReferenceOnly: true,
-                                            matchedSymbols: ref.matchedSymbols
-                                        )
-                                    }
-                                }
+                            case let .reference(_, ref):
+                                blastFileLinkRow(
+                                    report: report,
+                                    relativePath: ref.file,
+                                    oldRelativePath: nil,
+                                    prefix: "  ↳",
+                                    detail: ref.matchedSymbols.isEmpty ? "" : "(\(ref.matchedSymbols.joined(separator: ", ")))",
+                                    isReferenceOnly: true,
+                                    matchedSymbols: ref.matchedSymbols
+                                )
+                            case .emptyReference:
+                                Text("    ↳ 1-depth 참조 파일 없음")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
                             }
                         }
                     }
@@ -774,16 +821,20 @@ struct QueuePopoverView: View {
     private func blastFileLinkRow(
         report: BlastRadiusReport,
         relativePath: String,
+        oldRelativePath: String?,
         prefix: String,
         detail: String = "",
         isReferenceOnly: Bool,
         matchedSymbols: [String] = []
     ) -> some View {
-        HStack(spacing: 4) {
+        let fileKey = "\(isReferenceOnly ? "ref" : "mod")::\(relativePath)"
+        let isLoading = (viewModel.loadingBlastFileKey == fileKey)
+        return HStack(spacing: 4) {
             Button {
                 viewModel.openBlastFile(
                     report: report,
                     relativePath: relativePath,
+                    oldRelativePath: oldRelativePath,
                     isReferenceOnly: isReferenceOnly,
                     matchedSymbols: matchedSymbols
                 )
@@ -791,7 +842,7 @@ struct QueuePopoverView: View {
                 HStack(spacing: 4) {
                     Text(prefix)
                         .font(.caption2.monospaced().weight(.bold))
-                        .foregroundStyle(prefix == "M" ? Color.accentColor : (prefix == "G" ? Color.secondary : Color.orange))
+                        .foregroundStyle(badgeColor(for: prefix))
                     Text(relativePath)
                         .font(.caption2.monospaced())
                         .lineLimit(1)
@@ -803,11 +854,26 @@ struct QueuePopoverView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
                 }
             }
             .buttonStyle(.link)
             .help("클릭 시 '\(viewModel.viewerMode.displayName)' 뷰어로 불변 Diff/파일 열기: \(relativePath)")
             Spacer(minLength: 2)
+        }
+    }
+
+    private func badgeColor(for prefix: String) -> Color {
+        switch prefix {
+        case "A": return .green
+        case "M": return .accentColor
+        case "D": return .red
+        case "R": return .purple
+        case "G": return .secondary
+        default: return .orange
         }
     }
 
@@ -817,27 +883,23 @@ struct QueuePopoverView: View {
         if let guidance = report.workSlice.budgetGuidance {
             lines.append(guidance)
         }
+        let maxPreview = 10
         if !report.modifiedSymbols.isEmpty {
-            lines.append("수정 함수(\(report.modifiedSymbols.count)): " + report.modifiedSymbols.joined(separator: ", "))
+            let shown = report.modifiedSymbols.prefix(maxPreview).joined(separator: ", ")
+            let suffix = report.modifiedSymbols.count > maxPreview ? " … (총 \(report.modifiedSymbols.count)개 — 아래 펼침에서 전수 확인)" : ""
+            lines.append("수정 함수(\(report.modifiedSymbols.count)): \(shown)\(suffix)")
         }
         if !report.modifiedFiles.isEmpty {
-            lines.append("수정 파일(\(report.modifiedFiles.count)): " + report.modifiedFiles.joined(separator: ", "))
+            let shown = report.modifiedFiles.prefix(maxPreview).joined(separator: ", ")
+            let suffix = report.modifiedFiles.count > maxPreview ? " … (총 \(report.modifiedFiles.count)개 — 아래 펼침에서 전수 확인)" : ""
+            lines.append("수정 파일(\(report.modifiedFiles.count)): \(shown)\(suffix)")
         }
         if !report.referencingFiles.isEmpty {
-            lines.append("1-depth 참조(\(report.referencingFiles.count)): " + report.referencingFiles.joined(separator: ", "))
+            let shown = report.referencingFiles.prefix(maxPreview).joined(separator: ", ")
+            let suffix = report.referencingFiles.count > maxPreview ? " … (총 \(report.referencingFiles.count)개 — 아래 펼침에서 전수 확인)" : ""
+            lines.append("1-depth 참조(\(report.referencingFiles.count)): \(shown)\(suffix)")
         }
         return lines.joined(separator: "\n")
-    }
-
-    private var unlockedElapsedText: String {
-        guard let unlockedAt = viewModel.unlockState.unlockedAt else {
-            return "켜짐"
-        }
-        let secs = max(0, Int(viewModel.now.timeIntervalSince(unlockedAt)))
-        if secs < 60 { return "\(secs)초 전 켜짐" }
-        let mins = secs / 60
-        if mins < 60 { return "\(mins)분 전 켜짐" }
-        return "\(mins / 60)시간 \(mins % 60)분 전 켜짐"
     }
 
     private func validExternalURL(_ raw: String) -> URL? {
@@ -871,4 +933,41 @@ struct QueuePopoverView: View {
         formatter.dateFormat = "HH:mm:ss"
         return formatter
     }()
+}
+
+/// Isolated 1 Hz leaf view so elapsed-time updates NEVER redraw the parent popover or blast-radius rows.
+private struct UnlockedElapsedLabel: View {
+    let unlockedAt: Date?
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            Text("\(elapsedText(at: context.date)) · 직접 끌 때까지 유지되며, 아래 마우스 클릭으로만 서명됩니다.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func elapsedText(at now: Date) -> String {
+        guard let unlockedAt else { return "켜짐" }
+        let secs = max(0, Int(now.timeIntervalSince(unlockedAt)))
+        if secs < 60 { return "\(secs)초 전 켜짐" }
+        let mins = secs / 60
+        if mins < 60 { return "\(mins)분 전 켜짐" }
+        return "\(mins / 60)시간 \(mins % 60)분 전 켜짐"
+    }
+}
+
+/// Isolated 1 Hz leaf view for per-card elapsed seconds.
+private struct RequestElapsedLabel: View {
+    let createdAt: Date
+    let highlightAfter30s: Bool
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let elapsed = max(0, Int(context.date.timeIntervalSince(createdAt)))
+            Text("\(elapsed)초 경과")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(highlightAfter30s && elapsed >= 30 ? Color.orange : Color.secondary)
+        }
+    }
 }

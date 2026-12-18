@@ -1,16 +1,17 @@
 // ---
 // title: QueueViewModel
-// description: SwiftUI 메뉴바 아웃박스·Touch ID 토글 UI와 ApprovalQueueCoordinator 액터를 연결하는 MainActor 상태 브리지
+// description: SwiftUI 메뉴바 아웃박스·Touch ID 토글 UI와 ApprovalQueueCoordinator 액터 및 부동 Diff 검사기를 연결하는 MainActor 브리지
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
 // updated_date: '2026-12-18'
 // ---
-// [왜] 백그라운드 아웃박스·소켓 스냅샷과 1초 경과 타이머를 안전하게 MainActor로 전달하고,
-//   Touch ID 토글 ON/OFF·인증 완료 후 팝오버 복원·화면 잠금 자동 OFF를 일관되게 제어해야 한다.
-// [동작] coordinator 옵저버를 등록하고 토글 켜기/끄기·개별/일괄 승인·거절·키 생성(정책 선택)·클립보드 복사 액션을 제공한다.
-// [확인] swift build 컴파일 및 호스트 macOS 메뉴바 실행 시 토글·대기열·기록 갱신으로 검증한다.
+// [왜] 백그라운드 아웃박스·소켓 스냅샷을 1초 재렌더링 폭풍 없이 MainActor로 전달하고,
+//   빠른 파일 클릭 시 Diff 로드 경쟁 조건과 Swift Concurrency 협력 풀 고갈을 막아야 한다.
+// [동작] 동등성 가드가 있는 coordinator 옵저버, 전용 직렬/비협력 GCD 워커 큐와 세대 토큰(generation) 기반 Diff 요청 취소,
+//   독립 DiffInspectorState 브리지 및 Touch ID 토글/자동 잠금 제어를 제공한다.
+// [확인] swift build 컴파일 및 호스트 macOS 메뉴바 실행 시 연속 파일 클릭·토글·대기열 갱신으로 검증한다.
 // [한계] macOS AppKit(NSPasteboard)과 SwiftUI Combine 환경에서만 동작한다.
 
 import AppKit
@@ -36,6 +37,7 @@ final class QueueViewModel: ObservableObject {
     @Published var errorBanner: String?
     @Published var toastMessage: String?
     @Published var isRefreshing: Bool = false
+    @Published var loadingBlastFileKey: String?
     @Published var viewerMode: FileViewerMode = {
         let saved = UserDefaults.standard.string(forKey: "enclave_ssh_queue.file_viewer_mode")
         return saved.flatMap(FileViewerMode.init(rawValue:)) ?? .builtinDiff
@@ -44,17 +46,30 @@ final class QueueViewModel: ObservableObject {
             UserDefaults.standard.set(viewerMode.rawValue, forKey: "enclave_ssh_queue.file_viewer_mode")
         }
     }
-    @Published var activeDiffPreview: DiffPreviewPayload?
-    @Published var now = Date()
 
+    let diffInspectorState = DiffInspectorState()
     let socketPath: String
     let outboxPath: String
+
     private let coordinator: ApprovalQueueCoordinator
     private let keyStore: SecureEnclaveKeyStore
+    private let diffWorkerQueue = DispatchQueue(
+        label: "com.coralstay.enclave-ssh-queue.diff-worker",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private var observerID: UUID?
-    private var ticker: Timer?
+    private var timedCountdownTicker: Timer?
+    private var toastDismissTask: Task<Void, Never>?
+    private var diffRequestGeneration: UInt64 = 0
+    private var externalLaunchGeneration: UInt64 = 0
+    private var isExternalLaunchInFlight = false
+
     private var onMenuBarStateChange: ((Int, UnlockSessionState) -> Void)?
     private var onUnlockCompleted: (() -> Void)?
+    private var onPresentDiffInspector: (() -> Void)?
+    private var onSurfaceError: (() -> Void)?
+    private var isDiffInspectorVisibleProvider: (() -> Bool)?
 
     init(
         coordinator: ApprovalQueueCoordinator,
@@ -62,7 +77,10 @@ final class QueueViewModel: ObservableObject {
         socketPath: String,
         outboxPath: String,
         onMenuBarStateChange: ((Int, UnlockSessionState) -> Void)? = nil,
-        onUnlockCompleted: (() -> Void)? = nil
+        onUnlockCompleted: (() -> Void)? = nil,
+        onPresentDiffInspector: (() -> Void)? = nil,
+        onSurfaceError: (() -> Void)? = nil,
+        isDiffInspectorVisibleProvider: (() -> Bool)? = nil
     ) {
         self.coordinator = coordinator
         self.keyStore = keyStore
@@ -70,6 +88,9 @@ final class QueueViewModel: ObservableObject {
         self.outboxPath = outboxPath
         self.onMenuBarStateChange = onMenuBarStateChange
         self.onUnlockCompleted = onUnlockCompleted
+        self.onPresentDiffInspector = onPresentDiffInspector
+        self.onSurfaceError = onSurfaceError
+        self.isDiffInspectorVisibleProvider = isDiffInspectorVisibleProvider
         self.keys = keyStore.listKeys()
 
         Task { [weak self] in
@@ -82,16 +103,24 @@ final class QueueViewModel: ObservableObject {
             self.observerID = id
         }
 
-        self.ticker = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        // Only poll snapshot periodically for legacy timed-unlock countdown expiry; never trigger idle 1 Hz SwiftUI redraws.
+        self.timedCountdownTicker = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.tick()
+                await self?.tickTimedSessionIfNeeded()
             }
         }
     }
 
     func shutdown() {
-        ticker?.invalidate()
-        ticker = nil
+        timedCountdownTicker?.invalidate()
+        timedCountdownTicker = nil
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        diffRequestGeneration &+= 1
+        externalLaunchGeneration &+= 1
+        loadingBlastFileKey = nil
+        isExternalLaunchInFlight = false
+        diffInspectorState.reset()
         if let observerID {
             let coord = coordinator
             Task { await coord.removeObserver(observerID) }
@@ -99,9 +128,20 @@ final class QueueViewModel: ObservableObject {
     }
 
     func handlePopoverClosed() {
-        if QueueActionPolicy.shouldAutoLockOnPopoverClose(unlockState: unlockState, lockOnClose: lockOnClose) {
+        let inspectingDiff = isDiffInspectorVisibleProvider?() ?? false
+        if QueueActionPolicy.shouldAutoLockOnPopoverClose(
+            unlockState: unlockState,
+            lockOnClose: lockOnClose,
+            isInspectingInternalDiffWindow: inspectingDiff
+        ) {
             disableToggle(reasonToast: "창이 닫혀 승인 토글을 OFF로 전환했습니다.")
         }
+    }
+
+    func closeDiffInspector() {
+        diffRequestGeneration &+= 1
+        loadingBlastFileKey = nil
+        diffInspectorState.reset()
     }
 
     func handleScreenLockedOrSlept() {
@@ -198,8 +238,7 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
-    /// Read-only refresh (allowed even while Touch ID toggle is OFF): recomputes latest 1-depth blast radius,
-    /// latest LLM/Git 1-line reason summary, iTerm2 title, and prunes any exited peer cleanly.
+    /// Read-only refresh (allowed even while Touch ID toggle is OFF).
     func refreshAll(silent: Bool = false) {
         guard !isRefreshing else { return }
         guard !pending.isEmpty else {
@@ -259,87 +298,147 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
+    /// Opens an immutable diff or 1-depth reference preview (always permitted read-only even when Touch ID toggle is OFF).
+    /// Runs blocking Git I/O on a dedicated non-cooperative GCD queue guarded by a monotonic generation token.
     func openBlastFile(
         report: BlastRadiusReport,
         relativePath: String,
+        oldRelativePath: String? = nil,
         isReferenceOnly: Bool,
         matchedSymbols: [String] = [],
         overrideMode: FileViewerMode? = nil
     ) {
+        guard QueueActionPolicy.evaluate(action: .inspectDiff, unlockState: unlockState, isRefreshing: isRefreshing).isAllowed else {
+            return
+        }
         let mode = overrideMode ?? viewerMode
         errorBanner = nil
+        let fileKey = "\(isReferenceOnly ? "ref" : "mod")::\(relativePath)"
+
         if mode == .builtinDiff {
-            Task.detached(priority: .userInitiated) {
+            diffRequestGeneration &+= 1
+            let expectedGen = diffRequestGeneration
+            loadingBlastFileKey = fileKey
+            diffInspectorState.showLoading(relativePath: relativePath, isReferenceOnly: isReferenceOnly)
+            onPresentDiffInspector?()
+
+            let repoRoot = report.repoRoot
+            let baseRef = report.baseRef
+            let headRef = report.headRef
+            diffWorkerQueue.async { [weak self] in
                 let preview = DiffViewerLauncher.buildPreview(
-                    repoRoot: report.repoRoot,
+                    repoRoot: repoRoot,
                     relativePath: relativePath,
-                    baseRef: report.baseRef,
-                    headRef: report.headRef,
+                    oldRelativePath: oldRelativePath,
+                    baseRef: baseRef,
+                    headRef: headRef,
                     isReferenceOnly: isReferenceOnly,
                     matchedSymbols: matchedSymbols
                 )
-                await MainActor.run { [weak self] in
-                    self?.activeDiffPreview = preview
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.diffRequestGeneration == expectedGen else { return }
+                    self.loadingBlastFileKey = nil
+                    self.diffInspectorState.showLoaded(preview)
                 }
             }
             return
         }
 
-        Task.detached(priority: .userInitiated) {
+        guard !isExternalLaunchInFlight else { return }
+        isExternalLaunchInFlight = true
+        externalLaunchGeneration &+= 1
+        let expectedExtGen = externalLaunchGeneration
+        loadingBlastFileKey = fileKey
+
+        let repoRoot = report.repoRoot
+        let baseRef = report.baseRef
+        let headRef = report.headRef
+        diffWorkerQueue.async { [weak self] in
             var matchedLine: Int?
             if isReferenceOnly && !matchedSymbols.isEmpty {
-                let preview = DiffViewerLauncher.buildPreview(
-                    repoRoot: report.repoRoot,
+                matchedLine = DiffViewerLauncher.firstMatchedLine(
+                    repoRoot: repoRoot,
                     relativePath: relativePath,
-                    baseRef: report.baseRef,
-                    headRef: report.headRef,
-                    isReferenceOnly: true,
+                    headRef: headRef,
                     matchedSymbols: matchedSymbols
                 )
-                matchedLine = preview.firstMatchedLine
             }
             let result = DiffViewerLauncher.launchExternal(
                 mode: mode,
-                repoRoot: report.repoRoot,
+                repoRoot: repoRoot,
                 relativePath: relativePath,
-                baseRef: report.baseRef,
-                headRef: report.headRef,
+                oldRelativePath: oldRelativePath,
+                baseRef: baseRef,
+                headRef: headRef,
                 isReferenceOnly: isReferenceOnly,
                 matchedLine: matchedLine
             )
-            await MainActor.run { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.externalLaunchGeneration == expectedExtGen else { return }
+                self.isExternalLaunchInFlight = false
+                self.loadingBlastFileKey = nil
                 switch result {
                 case let .success(summary):
-                    self?.showToast("뷰어 열기: \(summary)")
+                    self.showToast("뷰어 열기: \(summary)")
                 case let .failure(err):
-                    self?.errorBanner = err.localizedDescription
+                    self.errorBanner = err.localizedDescription
+                    self.onSurfaceError?()
                 }
             }
         }
     }
 
     func launchExternalFromActivePreview(mode: FileViewerMode) {
-        guard let payload = activeDiffPreview else { return }
-        errorBanner = nil
-        Task.detached(priority: .userInitiated) {
+        guard let payload = diffInspectorState.activePayload else { return }
+        guard !isExternalLaunchInFlight else { return }
+        isExternalLaunchInFlight = true
+        diffInspectorState.errorBanner = nil
+        diffInspectorState.launchingMode = mode
+        externalLaunchGeneration &+= 1
+        let expectedExtGen = externalLaunchGeneration
+
+        diffWorkerQueue.async { [weak self] in
             let result = DiffViewerLauncher.launchExternal(
                 mode: mode,
                 repoRoot: payload.repoRoot,
                 relativePath: payload.relativePath,
+                oldRelativePath: payload.oldRelativePath,
                 baseRef: payload.baseRef,
                 headRef: payload.headRef,
                 isReferenceOnly: payload.isReferenceOnly,
                 matchedLine: payload.firstMatchedLine
             )
-            await MainActor.run { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.externalLaunchGeneration == expectedExtGen else { return }
+                self.isExternalLaunchInFlight = false
+                self.diffInspectorState.launchingMode = nil
                 switch result {
                 case let .success(summary):
-                    self?.showToast("외부 뷰어 열기: \(summary)")
+                    self.diffInspectorState.showToast("외부 뷰어 열기: \(summary)")
                 case let .failure(err):
-                    self?.errorBanner = err.localizedDescription
+                    self.diffInspectorState.errorBanner = err.localizedDescription
                 }
             }
         }
+    }
+
+    func copyActivePreviewPath() {
+        guard let payload = diffInspectorState.activePayload else { return }
+        let abs = URL(fileURLWithPath: payload.repoRoot)
+            .appendingPathComponent(payload.relativePath)
+            .path
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(abs, forType: .string)
+        diffInspectorState.showToast("파일 경로를 복사했습니다.")
+    }
+
+    func copyActivePreviewDiff() {
+        guard let payload = diffInspectorState.activePayload, !payload.diffText.isEmpty else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(payload.diffText, forType: .string)
+        diffInspectorState.showToast("Diff 텍스트를 복사했습니다.")
     }
 
     func copyToClipboard(_ text: String, toast: String) {
@@ -349,27 +448,38 @@ final class QueueViewModel: ObservableObject {
         showToast(toast)
     }
 
-    private func tick() async {
-        now = Date()
-        if unlockState.isUnlocked || !pending.isEmpty {
+    private func tickTimedSessionIfNeeded() async {
+        // Only poll coordinator when a timed (non-toggle) unlock is active so countdown expiry refreshes cleanly.
+        if unlockState.isUnlocked && !unlockState.isToggleMode {
             let snap = await coordinator.snapshot()
             apply(snapshot: snap)
         }
     }
 
     private func apply(snapshot: QueueSnapshot) {
-        self.pending = snapshot.pending
-        self.recentHistory = snapshot.recentHistory
-        self.unlockState = snapshot.unlockState
-        self.onMenuBarStateChange?(snapshot.pending.count, snapshot.unlockState)
+        let changedMenuBar = (self.pending.count != snapshot.pending.count) || (self.unlockState != snapshot.unlockState)
+        if self.pending != snapshot.pending {
+            self.pending = snapshot.pending
+        }
+        if self.recentHistory != snapshot.recentHistory {
+            self.recentHistory = snapshot.recentHistory
+        }
+        if self.unlockState != snapshot.unlockState {
+            self.unlockState = snapshot.unlockState
+        }
+        if changedMenuBar {
+            self.onMenuBarStateChange?(snapshot.pending.count, snapshot.unlockState)
+        }
     }
 
     private func showToast(_ message: String) {
+        toastDismissTask?.cancel()
         toastMessage = message
-        Task {
+        toastDismissTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_800_000_000)
-            if self.toastMessage == message {
-                self.toastMessage = nil
+            guard !Task.isCancelled else { return }
+            if self?.toastMessage == message {
+                self?.toastMessage = nil
             }
         }
     }
