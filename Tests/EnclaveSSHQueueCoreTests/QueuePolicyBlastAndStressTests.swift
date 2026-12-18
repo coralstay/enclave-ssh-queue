@@ -340,6 +340,8 @@ struct QueuePolicyBlastAndStressTests {
         func connectRaw() -> Int32 {
             let fd = socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else { return -1 }
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             var addr = sockaddr_un()
             addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
             addr.sun_family = sa_family_t(AF_UNIX)

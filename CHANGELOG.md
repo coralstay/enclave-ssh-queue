@@ -16,6 +16,14 @@ updated_date: '2026-12-17'
 
 # Changelog
 
+## v0.5.2 (2026-12-18)
+
+### 안정성 수정
+- **`SIGPIPE` 시그널 방어 (`SSHAgentSocketServer` · `PreConnectGateServer`)**:
+  - 유닉스 소켓·내부 `self-pipe`(`WakePipeSignal`)에 피어가 먼저 닫힌 직후 쓰기가 발생하더라도 프로세스가 `SIGPIPE(13)`으로 비정상 종료되지 않도록 서버 시작 시 `signal(SIGPIPE, SIG_IGN)`을 설정하고, 연결 상한 테스트 클라이언트에도 `SO_NOSIGPIPE`를 적용했습니다.
+
+---
+
 ## v0.5.1 (2026-12-17)
 
 ### 동시성 · 지속적 통합 안정성 수정

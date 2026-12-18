@@ -75,6 +75,7 @@ public final class SSHAgentSocketServer: @unchecked Sendable {
         }
         lock.unlock()
 
+        _ = signal(SIGPIPE, SIG_IGN)
         try SecureEnclaveKeyStore.ensurePrivateDirectory(socketURL.deletingLastPathComponent())
         let path = socketURL.path
         let pathBytes = Array(path.utf8)

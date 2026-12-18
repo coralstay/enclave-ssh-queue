@@ -18,7 +18,7 @@ import Darwin
 import EnclaveSSHQueueCore
 import Foundation
 
-private let appVersion = "0.5.1"
+private let appVersion = "0.5.2"
 
 private struct CLIParseError: Error {
     let message: String

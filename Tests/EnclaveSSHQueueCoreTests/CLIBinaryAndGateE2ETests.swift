@@ -307,7 +307,7 @@ struct CLIBinaryAndGateE2ETests {
 
         let verRes = try Self.runBinary(binaryURL, args: ["--version"])
         #expect(verRes.exitCode == 0)
-        #expect(verRes.stdout.contains("enclave-ssh-queue 0.5.1"))
+        #expect(verRes.stdout.contains("enclave-ssh-queue 0.5.2"))
 
         let badRes = try Self.runBinary(binaryURL, args: ["--definitely-unknown-flag"])
         #expect(badRes.exitCode == 2)
