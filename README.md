@@ -70,7 +70,7 @@ flowchart LR
 enclave-ssh-queue/
 ├── Package.swift          # Swift 6 패키지 및 실행 타깃 정의 (macOS 14+)
 ├── Sources/               # Secure Enclave 키스토어 · AF_UNIX 소켓 서버 · SQLite3 WAL 아웃박스 · SwiftUI 메뉴바 · CLI
-├── Tests/                 # 순수 정책 · 폭발 반경 · 동시성 · 실제 바이너리 ssh-gate/OpenSSH 종단간 26개 테스트
+├── Tests/                 # 순수 정책 · 폭발 반경 · 동시성 · 실제 바이너리 ssh-gate/OpenSSH 종단간 46개 테스트
 ├── scripts/               # 호스트 스모크 · 릴리스 패키징 · 감사 스크립트
 ├── docs/                  # 설계·보안·운영 문서 및 docsync 사실 원장(docs/docsync/)
 └── Makefile               # make test · smoke-host · release 실행 진입점
@@ -99,7 +99,7 @@ xattr -dr com.apple.quarantine /Applications/EnclaveSSHQueue.app
 ### 2. 소스 빌드 및 테스트 (macOS 14+, Apple Silicon / T2, Xcode Command Line Tools)
 
 ```bash
-make test       # 1~3계층: 순수 정책 · 다국어/대용량 폭발 반경 · 10중 동시성 · 실제 바이너리 ssh-gate execv · OpenSSH 종단간 26개 테스트
+make test       # 1~3계층: 순수 정책 · 다국어/대용량 폭발 반경 · 10중 동시성 · 실제 바이너리 ssh-gate execv · OpenSSH 종단간 46개 테스트
 make smoke-host # 4계층: 호스트 macOS 실소켓(agent.sock/gate.sock)·신원 18항목·코드 서명·린트·명령줄 감사 일괄 스모크
 make release    # 릴리스 바이너리 빌드 (.build/release/enclave-ssh-queue)
 make install    # ~/.local/bin/enclave-ssh-queue 설치
