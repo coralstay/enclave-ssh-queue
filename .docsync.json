@@ -5,10 +5,12 @@
   "documents": {
     "architecture": "docs/architecture/ARCHITECTURE.md",
     "deployment": "docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md",
-    "cicd": ".github/workflows/ci.yml",
+    "cicd": "docs/operations/CICD_AND_VERIFICATION_GUIDE.md",
     "security": "docs/security/THREAT_MODEL_AND_AUDIT.md",
     "compatibility": "docs/compatibility.md",
     "runbook": "docs/operations/MIGRATION_AND_RUNBOOK.md",
+    "tech_stack": "docs/tech-stack/README.md",
+    "ops_report": "docs/ops-reports/OPS_REPORT.md",
     "docs_index": "docs/README.md",
     "verification": "docs/docsync/VERIFICATION.md",
     "references": "references/README.md"
@@ -22,9 +24,12 @@
       "docs/architecture/ARCHITECTURE.md",
       "docs/architecture/OUTBOX_AND_CONCURRENCY_DESIGN.md",
       "docs/architecture/SSH_AGENT_PROTOCOL_AND_CLI.md",
+      "docs/operations/CICD_AND_VERIFICATION_GUIDE.md",
       "docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md",
       "docs/operations/MIGRATION_AND_RUNBOOK.md",
+      "docs/ops-reports/OPS_REPORT.md",
       "docs/security/THREAT_MODEL_AND_AUDIT.md",
+      "docs/tech-stack/README.md",
       "references/README.md"
     ],
     "check_summary_card": true,

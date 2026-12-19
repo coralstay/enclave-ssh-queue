@@ -1,0 +1,796 @@
+{
+  "schema_version": 1,
+  "repo": "enclave-ssh-queue",
+  "license": "AGPL-3.0-only",
+  "created_date": "2026-12-19",
+  "updated_date": "2026-12-19",
+  "overview_title": "enclave-ssh-queue 기술 스택 · 공식 문서 · 표준·오픈소스 추적 허브",
+  "overview_description": "enclave-ssh-queue의 Swift 6 코어, Apple Secure Enclave 및 macOS 시스템 프레임워크, SQLite3·OpenSSH·변경 지점 검토 엔진, CI/CD·공급망 전 기술 스택 추적 지도",
+  "related_docs": [
+    {
+      "label": "시스템 아키텍처 (ARCHITECTURE.md)",
+      "path": "../architecture/ARCHITECTURE.md"
+    },
+    {
+      "label": "아웃박스 · 동시성 설계 (OUTBOX_AND_CONCURRENCY_DESIGN.md)",
+      "path": "../architecture/OUTBOX_AND_CONCURRENCY_DESIGN.md"
+    },
+    {
+      "label": "CI/CD 및 4계층 검증 가이드 (CICD_AND_VERIFICATION_GUIDE.md)",
+      "path": "../operations/CICD_AND_VERIFICATION_GUIDE.md"
+    },
+    {
+      "label": "STRIDE 위협 모델 및 보안 감사 (THREAT_MODEL_AND_AUDIT.md)",
+      "path": "../security/THREAT_MODEL_AND_AUDIT.md"
+    }
+  ],
+  "domains": [
+    {
+      "id": "01-swift-security-and-os",
+      "filename": "01-swift-security-and-os.md",
+      "title": "01. Swift 6 코어 · Apple Secure Enclave · macOS 시스템 계층",
+      "summary": "제3자 Swift 패키지 0개를 유지하며 Swift 6, SwiftPM, CryptoKit, Security.framework, LocalAuthentication, SwiftUI, AppKit, Darwin POSIX 커널 API로 하드웨어 키 격리와 메뉴바 승인 UX를 구현한 핵심 계층"
+    },
+    {
+      "id": "02-storage-protocol-and-review-engine",
+      "filename": "02-storage-protocol-and-review-engine.md",
+      "title": "02. 영속 아웃박스 · OpenSSH 프로토콜 · 에이전트 변경 지점 검토 엔진",
+      "summary": "SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/5656 ECDSA 와이어 포맷, 불변 Git 스냅샷·1-depth 폭발 반경·3~5파일 슬라이스 검토 엔진, XCTest/Swift Testing 및 호스트 스모크 계층"
+    },
+    {
+      "id": "03-ci-release-and-supply-chain",
+      "filename": "03-ci-release-and-supply-chain.md",
+      "title": "03. 지속적 통합(CI) · 릴리스 · 공급망 증명 · 문서 일관성",
+      "summary": "GitHub Actions macos-15 워크플로, Apple codesign Hardened Runtime, SLSA v1.0 출처 증명, SPDX 2.3 SBOM, Homebrew Cask Tap, docsync v2.1, source-header·actionlint·Gitleaks 정적 게이트"
+    }
+  ],
+  "technologies": [
+    {
+      "id": "swift-6",
+      "domain": "01-swift-security-and-os",
+      "name": "Swift 6 & Swift Concurrency",
+      "version": "swift-tools-version: 6.0",
+      "category": "언어 · 동시성 런타임",
+      "role": "엄격 동시성(actor 격리 · Sendable)으로 대기열·잠금 해제 세션·소켓 상태의 데이터 경합을 컴파일 시점에 차단",
+      "official_doc_root": "https://docs.swift.org/swift-book/documentation/the-swift-programming-language/concurrency/",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/swiftlang/swift",
+      "oss_ref": "swift-6.0-RELEASE",
+      "used_in": [
+        {
+          "path": "Package.swift",
+          "note": "swift-tools-version: 6.0 및 macOS 14 타깃 고정"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/ApprovalQueue.swift",
+          "note": "actor ApprovalQueueCoordinator로 동시 요청 직렬화 및 세대 보호"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/UnlockSession.swift",
+          "note": "actor UnlockSessionManager로 Touch ID ON/OFF 토글 세대 재진입 방어"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "Swift Concurrency (Actors & Sendable)",
+          "url": "https://docs.swift.org/swift-book/documentation/the-swift-programming-language/concurrency/",
+          "principle": "액터 격리와 Sendable 불변 값 전달로 공유 가변 상태의 데이터 레이스를 컴파일 단계에서 제거"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "swiftlang/swift 6.0 릴리스 태그",
+          "url": "https://github.com/swiftlang/swift/releases/tag/swift-6.0-RELEASE",
+          "note": "Swift 6 엄격 동시성 언어 모드 기준선"
+        }
+      ]
+    },
+    {
+      "id": "swift-package-manager",
+      "domain": "01-swift-security-and-os",
+      "name": "Swift Package Manager",
+      "version": "6.0 (외부 패키지 의존성 0개)",
+      "category": "빌드 · 모듈 경계",
+      "role": "EnclaveSSHQueueCore(순수 코어 라이브러리) · EnclaveSSHQueueCLI(메뉴바 앱/CLI) · EnclaveSSHQueueCoreTests 3타깃 분리 빌드",
+      "official_doc_root": "https://www.swift.org/documentation/package-manager/",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/swiftlang/swift-package-manager",
+      "oss_ref": "swift-6.0-RELEASE",
+      "used_in": [
+        {
+          "path": "Package.swift",
+          "note": "제3자 패키지 0개, 코어·CLI·테스트 타깃 선언"
+        },
+        {
+          "path": "Makefile",
+          "note": "swift build / swift test / swift build -c release 및 모듈 캐시 격리"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "Swift Package Manager 공식 문서",
+          "url": "https://www.swift.org/documentation/package-manager/",
+          "principle": "외부 의존성 0개의 결정론적 단일 패키지 그래프 구성"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "swift-package-manager 6.0 릴리스 태그",
+          "url": "https://github.com/swiftlang/swift-package-manager/releases/tag/swift-6.0-RELEASE",
+          "note": "SwiftPM 6.0 빌드·테스트 드라이버 기준"
+        }
+      ]
+    },
+    {
+      "id": "cryptokit-security",
+      "domain": "01-swift-security-and-os",
+      "name": "Apple CryptoKit & Security.framework (Secure Enclave)",
+      "version": "macOS 14+ SDK",
+      "category": "하드웨어 암호화 · 키 저장소",
+      "role": "Apple Secure Enclave 칩 내부에 비추출 NIST P-256 키를 생성·보관하고 ecdsa-sha2-nistp256 서명을 수행",
+      "official_doc_root": "https://developer.apple.com/documentation/cryptokit/secureenclave",
+      "source_kind": "apple_system_framework",
+      "used_in": [
+        {
+          "path": "Sources/EnclaveSSHQueueCore/SecureEnclaveKeyStore.swift",
+          "note": "Secure Enclave 키 생성·조회·정책별(toggle-click/biometry-timed/auto-sign) 서명 실행"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/IdentityManager.swift",
+          "note": "사람 인증·서명 키와 AI 에이전트 서명 키 분리 생성 및 .pub 내보내기"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "CryptoKit SecureEnclave API",
+          "url": "https://developer.apple.com/documentation/cryptokit/secureenclave",
+          "principle": "개인키 원문이 Secure Enclave 실리콘 외부로 유출되지 않는 하드웨어 키 생성 및 ECDSA P-256 서명"
+        },
+        {
+          "topic": "Security.framework Keychain Services",
+          "url": "https://developer.apple.com/documentation/security/keychain_services",
+          "principle": "SecAccessControl 플래그(.biometryCurrentSet 등)와 키체인 메타데이터 영속화"
+        }
+      ]
+    },
+    {
+      "id": "local-authentication",
+      "domain": "01-swift-security-and-os",
+      "name": "Apple LocalAuthentication (LAContext)",
+      "version": "macOS 14+ SDK",
+      "category": "생체 인증",
+      "role": "Touch ID 1회 ON/OFF 승인 토글 및 biometry-timed 하드웨어 생체 인증 정책 게이트 구현",
+      "official_doc_root": "https://developer.apple.com/documentation/localauthentication/lacontext",
+      "source_kind": "apple_system_framework",
+      "used_in": [
+        {
+          "path": "Sources/EnclaveSSHQueueCore/UnlockSession.swift",
+          "note": "Touch ID 1회 평가 후 ON/OFF 토글 상태 전이 및 세대 무효화"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/SecureEnclaveKeyStore.swift",
+          "note": "biometry-timed 키 서명 시 LAContext 결합"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "LAContext 생체 인증 평가",
+          "url": "https://developer.apple.com/documentation/localauthentication/lacontext",
+          "principle": "자동 팝업 없이 사용자가 명시적으로 ON 토글을 클릭할 때만 Touch ID 평가 실행"
+        }
+      ]
+    },
+    {
+      "id": "swiftui-menubar",
+      "domain": "01-swift-security-and-os",
+      "name": "SwiftUI (MenuBarExtra · Popover · Diff Inspector)",
+      "version": "macOS 14+ SDK",
+      "category": "데스크톱 사용자 인터페이스",
+      "role": "대기열 카드, Touch ID 토글, 1-depth 폭발 반경 배지, 내장 Diff 시트를 macOS 메뉴바 팝오버로 제공",
+      "official_doc_root": "https://developer.apple.com/documentation/swiftui/menubarextra",
+      "source_kind": "apple_system_framework",
+      "used_in": [
+        {
+          "path": "Sources/EnclaveSSHQueueCLI/MenuBarAgentApp.swift",
+          "note": "MenuBarExtra 및 상태 배지 진입점"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCLI/QueuePopoverView.swift",
+          "note": "승인·거절·리프레시·일괄 승인 카드 UI 및 토글 OFF 잠금 배너"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCLI/DiffInspectorSheet.swift",
+          "note": "변경 파일·1-depth 참조 파일 사전 파싱 내장 Diff 뷰어 시트"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCLI/QueueViewModel.swift",
+          "note": "메인 액터 상태 바인딩 및 비동기 아웃박스 폴링·갱신"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "SwiftUI MenuBarExtra",
+          "url": "https://developer.apple.com/documentation/swiftui/menubarextra",
+          "principle": "LSUIElement 백그라운드 메뉴바 앱으로 Dock 점유 없이 대기열 팝오버 상주"
+        }
+      ]
+    },
+    {
+      "id": "appkit-lifecycle",
+      "domain": "01-swift-security-and-os",
+      "name": "AppKit (NSWorkspace · 자리 비움 5종 감시)",
+      "version": "macOS 14+ SDK",
+      "category": "운영체제 이벤트 · 자동 잠금",
+      "role": "화면 잠금·화면 보호기·디스플레이 절전·시스템 잠자기·빠른 사용자 전환 5종 이벤트 시 승인 토글을 자동 OFF로 잠금",
+      "official_doc_root": "https://developer.apple.com/documentation/appkit/nsworkspace",
+      "source_kind": "apple_system_framework",
+      "used_in": [
+        {
+          "path": "Sources/EnclaveSSHQueueCLI/MenuBarAgentApp.swift",
+          "note": "NSWorkspace 및 NSDistributedNotificationCenter 자리 비움 5종 알림 구독"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/DiffViewerLauncher.swift",
+          "note": "안전 인자 전달(on run argv) 기반 외부 뷰어(VS Code·iTerm2+nvim·TextEdit) 실행"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "NSWorkspace 시스템 절전·세션 전환 알림",
+          "url": "https://developer.apple.com/documentation/appkit/nsworkspace",
+          "principle": "자리 비움 시 승인 세션을 즉시 무효화해 물리 접근 위험 축소"
+        }
+      ]
+    },
+    {
+      "id": "darwin-posix",
+      "domain": "01-swift-security-and-os",
+      "name": "Darwin / POSIX Kernel API (AF_UNIX · poll · self-pipe · sysctl)",
+      "version": "macOS Darwin XNU",
+      "category": "커널 IPC · 피어 신원 검사",
+      "role": "0600 UNIX 도메인 소켓, self-pipe poll 대기(CPU 0%), getpeereid 권한 검증, KERN_PROCARGS2 피어 프로세스 검사, O_NOFOLLOW 심볼릭 링크 탈출 차단",
+      "official_doc_root": "https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/apple-oss-distributions/xnu",
+      "oss_ref": "xnu-10063.101.15",
+      "used_in": [
+        {
+          "path": "Sources/EnclaveSSHQueueCore/SSHAgentSocketServer.swift",
+          "note": "AF_UNIX 0600 소켓, 연결 상한 64, self-pipe poll, getpeereid UID 검증"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/PreConnectGateServer.swift",
+          "note": "gate.sock 연결 전 무제한 승인 대기 및 PID 바인딩 단일 사용 티켓"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/PeerProcessInspector.swift",
+          "note": "KERN_PROCARGS2 · PROC_PIDVNODEPATHINFO · PROC_PIDTBSDINFO 피어 명령·작업 경로 추출"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift",
+          "note": "O_NOFOLLOW 기반 심볼릭 링크 탈출 차단 정규 파일 읽기"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "POSIX poll(2) & self-pipe 패턴",
+          "url": "https://pubs.opengroup.org/onlinepubs/9699919799/functions/poll.html",
+          "principle": "타임아웃 폴링 없이 클라이언트 소켓과 wakeup 파이프를 동시 감시해 대기 CPU 0%와 0ms 즉시 응답 달성"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "apple-oss-distributions/xnu 릴리스 태그",
+          "url": "https://github.com/apple-oss-distributions/xnu/releases/tag/xnu-10063.101.15",
+          "note": "macOS 커널 sysctl(KERN_PROCARGS2)·libproc·UNIX 도메인 소켓 구현 기준"
+        }
+      ]
+    },
+    {
+      "id": "sqlite3-wal",
+      "domain": "02-storage-protocol-and-review-engine",
+      "name": "SQLite3 (WAL · BEGIN IMMEDIATE · FULLMUTEX)",
+      "version": "macOS 시스템 libsqlite3",
+      "category": "영속 트랜잭션 아웃박스",
+      "role": "승인 대기열과 감사 원장(outbox.db, 권한 0600)을 WAL 모드와 BEGIN IMMEDIATE 원자 단일 점유로 영속화",
+      "official_doc_root": "https://www.sqlite.org/wal.html",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/sqlite/sqlite",
+      "oss_ref": "version-3.46.1",
+      "used_in": [
+        {
+          "path": "Sources/EnclaveSSHQueueCore/OutboxStore.swift",
+          "note": "SQLITE_OPEN_FULLMUTEX, PRAGMA journal_mode=WAL, BEGIN IMMEDIATE ENQUEUED→SIGNING 원자 전이"
+        },
+        {
+          "path": "Tests/EnclaveSSHQueueCoreTests/QueuePolicyBlastAndStressTests.swift",
+          "note": "10중 동시 요청 중복 서명 0건 검증"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "Write-Ahead Logging (WAL)",
+          "url": "https://www.sqlite.org/wal.html",
+          "principle": "읽기(메뉴바 팝오버·outbox 조회)와 쓰기(요청 적재·승인 전이)의 비차단 동시성 보장"
+        },
+        {
+          "topic": "BEGIN IMMEDIATE 트랜잭션 잠금",
+          "url": "https://www.sqlite.org/lang_transaction.html",
+          "principle": "쓰기 잠금을 즉시 획득해 동일 요청 ID의 이중 서명 경쟁 조건 원천 차단"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "sqlite/sqlite version-3.46.1 태그",
+          "url": "https://github.com/sqlite/sqlite/releases/tag/version-3.46.1",
+          "note": "WAL 및 BEGIN IMMEDIATE 잠금 상태 머신 참조"
+        }
+      ]
+    },
+    {
+      "id": "openssh-agent-protocol",
+      "domain": "02-storage-protocol-and-review-engine",
+      "name": "OpenSSH Agent Protocol · sshsig · ssh-gate",
+      "version": "OpenSSH PROTOCOL.agent / sshsig",
+      "category": "SSH 에이전트 프로토콜",
+      "role": "4바이트 프레이밍, 분할 읽기 완전 조립, REQUEST_IDENTITIES/SIGN_REQUEST 처리 및 core.sshCommand 연결 전 게이트 연동",
+      "official_doc_root": "https://www.openssh.com/specs.html",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/openssh/openssh-portable",
+      "oss_ref": "V_9_9_P1",
+      "used_in": [
+        {
+          "path": "Sources/EnclaveSSHQueueCore/SSHAgentFraming.swift",
+          "note": "4바이트 big-endian 길이 접두사 프레이밍 및 short-read 완전 조립"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/SSHAgentProtocol.swift",
+          "note": "SSH_AGENTC_REQUEST_IDENTITIES(11) 및 SSH_AGENTC_SIGN_REQUEST(13) 프로토콜 핸들러"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCLI/main.swift",
+          "note": "gate install/ssh-gate(core.sshCommand) 및 execv(\"/usr/bin/ssh\") 연결"
+        },
+        {
+          "path": "Tests/EnclaveSSHQueueCoreTests/EndToEndOpenSSHAgentTests.swift",
+          "note": "실제 OpenSSH ssh-add/ssh-keygen 바이너리 종단간 검증"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "OpenSSH PROTOCOL.agent & PROTOCOL.sshsig",
+          "url": "https://www.openssh.com/specs.html",
+          "principle": "Git SSH 커밋 서명(gpg.format=ssh)과 원격 인증을 단일 표준 에이전트 소켓으로 통합"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "openssh-portable V_9_9_P1 PROTOCOL.agent",
+          "url": "https://github.com/openssh/openssh-portable/blob/V_9_9_P1/PROTOCOL.agent",
+          "note": "에이전트 메시지 타입 번호 및 서명 응답 와이어 규격"
+        }
+      ]
+    },
+    {
+      "id": "rfc-4251-5656",
+      "domain": "02-storage-protocol-and-review-engine",
+      "name": "SSH Wire Format & ECDSA NIST P-256 (RFC 4251 · RFC 5656)",
+      "version": "IETF RFC 4251 / RFC 5656",
+      "category": "암호화 와이어 규격",
+      "role": "Secure Enclave DER(X9.62) 서명을 OpenSSH mpint 쌍(r, s)과 ecdsa-sha2-nistp256 공개키 블롭으로 결정론적 변환",
+      "official_doc_root": "https://datatracker.ietf.org/doc/html/rfc5656",
+      "source_kind": "standard_spec",
+      "used_in": [
+        {
+          "path": "Sources/EnclaveSSHQueueCore/SSHWireFormat.swift",
+          "note": "uint32/string/mpint 인코더, nistp256 공개키 블롭 및 X9.62→SSH 서명 변환"
+        },
+        {
+          "path": "Tests/EnclaveSSHQueueCoreTests/SSHWireAndFramingTests.swift",
+          "note": "경계값·음수 부호 비트 패딩·분할 읽기 회귀 테스트"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "RFC 4251 Section 5 (mpint 데이터 타입)",
+          "url": "https://datatracker.ietf.org/doc/html/rfc4251#section-5",
+          "principle": "최상위 비트 1인 양수에 선행 0x00 패딩을 보장해 서명 검증 실패 방지"
+        },
+        {
+          "topic": "RFC 5656 Section 3.1.2 (ECDSA 서명 인코딩)",
+          "url": "https://datatracker.ietf.org/doc/html/rfc5656#section-3.1.2",
+          "principle": "ecdsa-sha2-nistp256 공개키와 (r, s) mpint 서명 블롭 레이아웃 정의"
+        }
+      ]
+    },
+    {
+      "id": "git-immutable-review",
+      "domain": "02-storage-protocol-and-review-engine",
+      "name": "Git 불변 스냅샷 · 1-depth 폭발 반경 · 3~5파일 슬라이스 검토 엔진",
+      "version": "Git 2.47+ (하드닝 옵션 고정)",
+      "category": "에이전트 변경 지점 검토",
+      "role": "파일럿 프로젝트 핵심 질문(에이전트와 변경 지점을 안전하게 확인)을 불변 ls-tree/cat-file 스냅샷, 1-depth 심볼 역추적, 3~5파일 슬라이스 정책, TOCTOU 차단 Diff 뷰어로 구현",
+      "official_doc_root": "https://git-scm.com/docs",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/git/git",
+      "oss_ref": "v2.47.0",
+      "used_in": [
+        {
+          "path": "Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift",
+          "note": "수정/삭제/이름변경 함수·심볼 추출 및 불변 블롭 기반 1-depth 참조 역추적"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/ApprovalSlicePolicy.swift",
+          "note": "3~5파일 폭발 반경 압축 정책, [업무이름] (k/N) 태그 파싱 및 균등 분할 계획"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/DiffViewerLauncher.swift",
+          "note": "mkdtemp 0700→0500/0400 불변 스냅샷 추출, 옵션 주입 차단, 사전 파싱 3,000줄 미리보기"
+        },
+        {
+          "path": "Sources/EnclaveSSHQueueCore/QueueActionPolicy.swift",
+          "note": "토글 상태·슬라이스·개별/일괄 승인 정책 판정"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "git-diff / git-ls-tree / git-cat-file",
+          "url": "https://git-scm.com/docs/git-cat-file",
+          "principle": "작업 트리 대신 불변 Git 객체 해시에서 직접 읽어 검토-승인 간 TOCTOU 변조 차단"
+        },
+        {
+          "topic": "Git SSH 서명 및 allowed_signers",
+          "url": "https://git-scm.com/docs/git-config#Documentation/git-config.txt-gpgsshallowedSignersFile",
+          "principle": "사람 주체(human)와 AI 에이전트 주체(ai-*)의 커밋 서명 신뢰 경계 분리"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "git/git v2.47.0 릴리스 태그",
+          "url": "https://github.com/git/git/releases/tag/v2.47.0",
+          "note": "core.quotePath=false · --no-ext-diff · sshsig 검증 기준"
+        }
+      ]
+    },
+    {
+      "id": "xctest-swift-testing",
+      "domain": "02-storage-protocol-and-review-engine",
+      "name": "XCTest & Swift Testing (7대 테스트 스위트)",
+      "version": "Swift 6.0 Toolchain",
+      "category": "자동 검증 · 회귀 테스트",
+      "role": "순수 프로토콜·정책·폭발 반경·TOCTOU 보안·10중 동시성·실제 OpenSSH/ssh-gate 바이너리 종단간 7개 스위트 자동 검증",
+      "official_doc_root": "https://developer.apple.com/documentation/testing",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/swiftlang/swift-testing",
+      "oss_ref": "swift-6.0-RELEASE",
+      "used_in": [
+        {
+          "path": "Tests/EnclaveSSHQueueCoreTests/ApprovalSliceAndViewerTests.swift",
+          "note": "TOCTOU·심볼릭 링크·옵션 주입·슬라이스 우회 차단 테스트"
+        },
+        {
+          "path": "Tests/EnclaveSSHQueueCoreTests/CLIBinaryAndGateE2ETests.swift",
+          "note": "컴파일된 바이너리 CLI 계약 및 ssh-gate execv 종단간 테스트"
+        },
+        {
+          "path": "Tests/EnclaveSSHQueueCoreTests/IdentityAndReasonContextTests.swift",
+          "note": "사람/AI 키 분리 및 요청 사유 컨텍스트 테스트"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "Swift Testing & XCTest 공식 문서",
+          "url": "https://developer.apple.com/documentation/testing",
+          "principle": "하드웨어 비의존 1~3계층을 macOS CI 러너에서 100% 결정론적으로 실행"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "swiftlang/swift-testing swift-6.0-RELEASE 태그",
+          "url": "https://github.com/swiftlang/swift-testing/releases/tag/swift-6.0-RELEASE",
+          "note": "Swift 6 테스트 매크로 및 러너 기준"
+        }
+      ]
+    },
+    {
+      "id": "python-smoke-and-generators",
+      "domain": "02-storage-protocol-and-review-engine",
+      "name": "Python 3 표준 라이브러리 호스트 스모크 · 문서 검증기",
+      "version": "Python 3.9+ (외부 패키지 0개)",
+      "category": "호스트 검증 · 정적 검사",
+      "role": "4계층 호스트 실소켓·신원·코드 서명 스모크(smoke_host.py) 및 기술 스택 정합성 생성·검증기 구현",
+      "official_doc_root": "https://docs.python.org/3/library/index.html",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/python/cpython",
+      "oss_ref": "v3.12.7",
+      "used_in": [
+        {
+          "path": "scripts/smoke_host.py",
+          "note": "실제 agent.sock/gate.sock·신원 불변식·Hardened Runtime 서명·린트 4계층 스모크"
+        },
+        {
+          "path": "scripts/generate_tech_stack_docs.py",
+          "note": "catalog.json 기반 기술 스택 문서 생성 및 --check 검증"
+        },
+        {
+          "path": "scripts/test_tech_stack_docs.py",
+          "note": "기술 스택 검증기 단위 테스트"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "Python 3 표준 라이브러리 (unittest · pathlib · subprocess)",
+          "url": "https://docs.python.org/3/library/index.html",
+          "principle": "외부 가상 환경 없이 시스템 python3만으로 결정론적 검증 도구 실행"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "python/cpython v3.12.7 태그",
+          "url": "https://github.com/python/cpython/releases/tag/v3.12.7",
+          "note": "표준 라이브러리 실행 기준"
+        }
+      ]
+    },
+    {
+      "id": "github-actions",
+      "domain": "03-ci-release-and-supply-chain",
+      "name": "GitHub Actions (macos-15 CI · 태그 기반 무인 릴리스)",
+      "version": "macos-15 · SHA 고정 액션",
+      "category": "지속적 통합 · 배포 자동화",
+      "role": "매 푸시/PR마다 macos-15 Swift 빌드·테스트·기술 스택·docsync 검증을 실행하고 v* 태그로 무인 릴리스 수행",
+      "official_doc_root": "https://docs.github.com/en/actions",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/actions/checkout",
+      "oss_ref": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "workflow_actions": [
+        "actions/checkout"
+      ],
+      "used_in": [
+        {
+          "path": ".github/workflows/ci.yml",
+          "note": "macos-15 Swift 빌드·테스트·릴리스 바이너리 CLI 계약·기술 스택·docsync 검사"
+        },
+        {
+          "path": ".github/workflows/release.yml",
+          "note": "v* 태그 검증·.app 빌드·SPDX SBOM·SLSA 증명·GitHub Release·Homebrew Tap 갱신"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "GitHub Actions 보안 강화 (40자 커밋 SHA 고정)",
+          "url": "https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions",
+          "principle": "움직이는 태그 대신 불변 40자 커밋 해시로 공급망 변조 차단"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "actions/checkout 고정 커밋",
+          "url": "https://github.com/actions/checkout/tree/3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "note": "ci.yml · release.yml 체크아웃 고정 SHA"
+        }
+      ]
+    },
+    {
+      "id": "apple-codesign",
+      "domain": "03-ci-release-and-supply-chain",
+      "name": "Apple codesign (Hardened Runtime · .app 번들)",
+      "version": "macOS Command Line Tools",
+      "category": "바이너리 서명 · 실행 보호",
+      "role": "EnclaveSSHQueue.app 번들을 Hardened Runtime(--options runtime)으로 서명하고 deep/strict 무결성 검증",
+      "official_doc_root": "https://developer.apple.com/documentation/security/hardened_runtime",
+      "source_kind": "apple_system_framework",
+      "used_in": [
+        {
+          "path": "Makefile",
+          "note": "LSUIElement Info.plist 생성 및 codesign --force --options runtime --sign -"
+        },
+        {
+          "path": ".github/workflows/release.yml",
+          "note": "codesign --verify --deep --strict --verbose=2 게이트"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "Hardened Runtime",
+          "url": "https://developer.apple.com/documentation/security/hardened_runtime",
+          "principle": "런타임 코드 주입·DYLD 환경 변수 하이재킹·비인가 디버깅 부착 차단"
+        }
+      ]
+    },
+    {
+      "id": "slsa-provenance",
+      "domain": "03-ci-release-and-supply-chain",
+      "name": "SLSA v1.0 Build Provenance (actions/attest-build-provenance)",
+      "version": "SLSA v1.0 · actions/attest-build-provenance",
+      "category": "공급망 출처 증명",
+      "role": "배포용 macOS arm64 아카이브에 GitHub Actions OIDC 서명 기반 SLSA 빌드 출처 증명서 부착",
+      "official_doc_root": "https://slsa.dev/spec/v1.0/",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/actions/attest-build-provenance",
+      "oss_ref": "4d101475d8b20a2381f78447822ac1eab6504dd8",
+      "workflow_actions": [
+        "actions/attest-build-provenance"
+      ],
+      "used_in": [
+        {
+          "path": ".github/workflows/release.yml",
+          "note": "dist/EnclaveSSHQueue-*-macos-arm64.zip 대상 빌드 출처 증명서 생성"
+        },
+        {
+          "path": "docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md",
+          "note": "gh attestation verify 사용자 검증 절차"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "SLSA v1.0 Provenance 규격",
+          "url": "https://slsa.dev/spec/v1.0/provenance",
+          "principle": "배포 바이너리가 특정 커밋과 공식 워크플로에서 변조 없이 빌드되었음을 암호학적으로 검증"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "actions/attest-build-provenance 고정 커밋",
+          "url": "https://github.com/actions/attest-build-provenance/tree/4d101475d8b20a2381f78447822ac1eab6504dd8",
+          "note": "release.yml SLSA 출처 증명 생성 액션 (v4)"
+        }
+      ]
+    },
+    {
+      "id": "spdx-sbom",
+      "domain": "03-ci-release-and-supply-chain",
+      "name": "SPDX 2.3 SBOM (Software Bill of Materials)",
+      "version": "SPDX-2.3",
+      "category": "소프트웨어 자재 명세서",
+      "role": "릴리스 아카이브의 SHA-256·라이선스(AGPL-3.0-only)·purl·외부 Swift 패키지 0개 사실을 기계 가독 JSON으로 봉인",
+      "official_doc_root": "https://spdx.github.io/spdx-spec/v2.3/",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/spdx/spdx-spec",
+      "oss_ref": "v2.3",
+      "used_in": [
+        {
+          "path": ".github/workflows/release.yml",
+          "note": "enclave-ssh-queue-<version>.spdx.json 및 SHA256SUMS.txt 자동 생성"
+        },
+        {
+          "path": "references/README.md",
+          "note": "SPDX 2.3 적용 표준 명세"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "SPDX 2.3 JSON 문서 규격",
+          "url": "https://spdx.github.io/spdx-spec/v2.3/",
+          "principle": "릴리스 산출물 구성 요소·체크섬·라이선스를 표준 형식으로 공개"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "spdx/spdx-spec v2.3 태그",
+          "url": "https://github.com/spdx/spdx-spec/releases/tag/v2.3",
+          "note": "SPDX 2.3 스키마 정본"
+        }
+      ]
+    },
+    {
+      "id": "homebrew-cask",
+      "domain": "03-ci-release-and-supply-chain",
+      "name": "Homebrew Cask & Tap (coralstay/homebrew-tap)",
+      "version": "Homebrew 4.x",
+      "category": "macOS 패키지 배포",
+      "role": "GitHub Release 아카이브와 SHA-256을 coralstay/homebrew-tap Cask에 동기화해 1회 설치·업그레이드 제공",
+      "official_doc_root": "https://docs.brew.sh/Cask-Cookbook",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/Homebrew/brew",
+      "oss_ref": "4.4.0",
+      "used_in": [
+        {
+          "path": ".github/workflows/release.yml",
+          "note": "HOMEBREW_TAP_TOKEN 설정 시 Casks/enclave-ssh-queue.rb 버전·SHA-256 자동 갱신"
+        },
+        {
+          "path": "docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md",
+          "note": "brew tap / brew trust / brew install --cask 설치 가이드"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "Homebrew Cask Cookbook",
+          "url": "https://docs.brew.sh/Cask-Cookbook",
+          "principle": "SHA-256 검증 기반의 재현 가능한 macOS .app 배포"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "Homebrew/brew 4.4.0 릴리스 태그",
+          "url": "https://github.com/Homebrew/brew/releases/tag/4.4.0",
+          "note": "Homebrew Cask 배포 기준"
+        }
+      ]
+    },
+    {
+      "id": "docsync-v21",
+      "domain": "03-ci-release-and-supply-chain",
+      "name": "docsync (오프라인 문서 일관성 · 가독성 검증 엔진)",
+      "version": "v2.1.0 (pinned SHA 72af3e402252)",
+      "category": "문서 품질 게이트",
+      "role": "프로젝트 유형(system_tool)별 필수 문서 매트릭스, 5단 요약·5절 README 포맷, 상대 링크·표 구문 및 사실 원장을 검증",
+      "official_doc_root": "https://github.com/coralstay/docsync",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/coralstay/docsync",
+      "oss_ref": "72af3e40225236dafcda09ea668db8650ca8585f",
+      "workflow_actions": [
+        "coralstay/docsync/actions/check"
+      ],
+      "used_in": [
+        {
+          "path": ".docsync.json",
+          "note": "system_tool 유형 필수 문서·기술 스택·운영 리포트 매핑 및 README 포맷 규격 선언"
+        },
+        {
+          "path": ".github/workflows/ci.yml",
+          "note": "coralstay/docsync/actions/check@72af3e40225236dafcda09ea668db8650ca8585f 오프라인 게이트"
+        },
+        {
+          "path": "docs/docsync/VERIFICATION.md",
+          "note": "자동 생성 검증 요약 리포트"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "docsync v2.1 문서 포맷 규격",
+          "url": "https://github.com/coralstay/docsync/blob/72af3e40225236dafcda09ea668db8650ca8585f/docs/DOCUMENT_FORMAT_SPEC.md",
+          "principle": "5단 요약 카드·5개 표준 절·220줄 상한·필수 문서 누락/스텁 결정론적 차단"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "coralstay/docsync v2.1.0 고정 커밋",
+          "url": "https://github.com/coralstay/docsync/tree/72af3e40225236dafcda09ea668db8650ca8585f",
+          "note": "CI 및 로컬 검증에 고정된 docsync v2.1.0 커밋"
+        }
+      ]
+    },
+    {
+      "id": "static-security-gates",
+      "domain": "03-ci-release-and-supply-chain",
+      "name": "source-header · actionlint · Gitleaks",
+      "version": "source-header e3b8c121 · actionlint 1.7.12 · Gitleaks 8.x",
+      "category": "정적 · 비밀 스캔 게이트",
+      "role": "소스·문서 YAML 머리말 및 4절 주석([왜][동작][확인][한계]), GitHub Actions 문법, 비밀 키 유출을 차단",
+      "official_doc_root": "https://github.com/coralstay/source-header",
+      "source_kind": "open_source",
+      "oss_repo": "https://github.com/coralstay/source-header",
+      "oss_ref": "e3b8c121f6a47f93b2f4fe8f9902bd37998b4c17",
+      "used_in": [
+        {
+          "path": ".source-header.json",
+          "note": "Sources·Tests·Makefile·README 헤더 검사 범위 정의"
+        },
+        {
+          "path": "Makefile",
+          "note": "make lint(source-header lint --strict .) 진입점"
+        },
+        {
+          "path": "scripts/smoke_host.py",
+          "note": "호스트 4계층 스모크 내 린트·CLI 감사 연동"
+        }
+      ],
+      "official_doc_topics": [
+        {
+          "topic": "source-header 4절 주석 규격",
+          "url": "https://github.com/coralstay/source-header/blob/e3b8c121f6a47f93b2f4fe8f9902bd37998b4c17/README.md",
+          "principle": "모든 소스·테스트 파일의 의도·동작·확인·한계 근거를 기계 검사로 유지"
+        }
+      ],
+      "oss_traces": [
+        {
+          "label": "coralstay/source-header 고정 커밋",
+          "url": "https://github.com/coralstay/source-header/tree/e3b8c121f6a47f93b2f4fe8f9902bd37998b4c17",
+          "note": "워크스페이스 공통 헤더 린터 기준 커밋"
+        }
+      ]
+    }
+  ]
+}

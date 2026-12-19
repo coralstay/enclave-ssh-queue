@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Show Swift version
         run: swift --version
@@ -43,3 +43,11 @@ jobs:
           swift build -c release
           .build/release/enclave-ssh-queue --version
           .build/release/enclave-ssh-queue --help > /dev/null
+
+      - name: Verify tech-stack traceability catalog and tests
+        run: |
+          python3 scripts/generate_tech_stack_docs.py --check
+          python3 -m unittest scripts/test_tech_stack_docs.py -v
+
+      - name: Enforce offline docsync v2.1 documentation consistency
+        uses: coralstay/docsync/actions/check@72af3e40225236dafcda09ea668db8650ca8585f # v2.1.0

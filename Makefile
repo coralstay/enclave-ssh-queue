@@ -21,7 +21,7 @@ APP_BUNDLE := dist/EnclaveSSHQueue.app
 APP_INSTALL_DIR ?= $(HOME)/Applications
 PREFIX ?= $(HOME)/.local
 
-.PHONY: build release test app install-app autostart install uninstall lint smoke-host clean
+.PHONY: build release test app install-app autostart install uninstall lint tech-stack-check docsync-check smoke-host clean
 
 build:
 	mkdir -p $(SWIFT_MODCACHE)
@@ -82,6 +82,13 @@ uninstall:
 
 lint:
 	source-header lint --strict .
+
+tech-stack-check:
+	python3 scripts/generate_tech_stack_docs.py --check
+	python3 -m unittest scripts/test_tech_stack_docs.py -v
+
+docsync-check:
+	~/githubs/bin/docsync check . --strict
 
 smoke-host:
 	python3 scripts/smoke_host.py
