@@ -5,7 +5,7 @@ authors: [coralstay]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-14'
-updated_date: '2026-12-17'
+updated_date: '2026-12-19'
 ---
 <!--
 [왜] 기존 macOS Secure Enclave SSH 에이전트의 자동 Touch ID 팝업·다중 요청 교착·short read 절단과 5분 반복 인증 불편을 제거하고,
@@ -60,6 +60,20 @@ flowchart LR
     UI -->|"마우스 클릭 승인"| Q
     Q -->|"전용 직렬 큐 (액터 비블로킹)"| SE["SecureEnclaveKeyStore (Apple Secure Enclave P-256)"]
     SE -->|"ecdsa-sha2-nistp256 서명"| SRV
+```
+
+---
+
+## 저장소 구조
+
+```text
+enclave-ssh-queue/
+├── Package.swift          # Swift 6 패키지 및 실행 타깃 정의 (macOS 14+)
+├── Sources/               # Secure Enclave 키스토어 · AF_UNIX 소켓 서버 · SQLite3 WAL 아웃박스 · SwiftUI 메뉴바 · CLI
+├── Tests/                 # 순수 정책 · 폭발 반경 · 동시성 · 실제 바이너리 ssh-gate/OpenSSH 종단간 26개 테스트
+├── scripts/               # 호스트 스모크 · 릴리스 패키징 · 감사 스크립트
+├── docs/                  # 설계·보안·운영 문서 및 docsync 사실 원장(docs/docsync/)
+└── Makefile               # make test · smoke-host · release 실행 진입점
 ```
 
 ---
