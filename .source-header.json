@@ -1,1 +1,18 @@
-{"include": ["Sources/**", "Tests/**", "Makefile", "README.md"], "exclude": [".build/**", "dist/**", "Package.swift"]}
+{
+  "include": [
+    "Sources/**",
+    "Tests/**",
+    "Makefile",
+    "README.md"
+  ],
+  "exclude": [
+    ".build/**",
+    "dist/**",
+    "Package.swift",
+    "docs/docsync/facts.v1.json",
+    "docs/docsync/evidence.v1.json",
+    "docs/.legacy/**",
+    "**/.legacy/**",
+    "**/*.legacy"
+  ]
+}

@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-18'
 // ---
 // [왜] Touch ID 승인 토글이 OFF일 때 승인·거절을 모두 차단하고 읽기 전용 리프레시만 허용하며,
 //   Touch ID 인증 시트 도중 창이 닫혀도 토글이 잠기지 않고 화면 잠금 시 즉시 잠기는 불변식을 AppKit 없이 단위 테스트해야 한다.
@@ -21,6 +21,7 @@ public enum OutboxUserAction: Equatable, Sendable, CaseIterable {
     case approveAll
     case rejectAll
     case refresh
+    case inspectDiff
 }
 
 public enum ActionGateVerdict: Equatable, Sendable {
@@ -57,6 +58,10 @@ public enum QueueActionPolicy {
         isRefreshing: Bool = false
     ) -> ActionGateVerdict {
         switch action {
+        case .inspectDiff:
+            // Read-only immutable Diff/file inspection is ALWAYS allowed even while Touch ID toggle is OFF or refreshing.
+            return .allowed
+
         case .refresh:
             return isRefreshing ? .blocked(reason: refreshingGuidance) : .allowed
 
@@ -72,12 +77,14 @@ public enum QueueActionPolicy {
     }
 
     /// Determines whether closing the menu bar popover should lock the Touch ID toggle.
-    /// Never locks while the macOS Touch ID sheet is actively stealing focus (`isAuthenticating == true`).
+    /// Never locks while the macOS Touch ID sheet is actively stealing focus (`isAuthenticating == true`)
+    /// or while focus moves to the app's own Diff Inspector panel (`isInspectingInternalDiffWindow == true`).
     public static func shouldAutoLockOnPopoverClose(
         unlockState: UnlockSessionState,
-        lockOnClose: Bool
+        lockOnClose: Bool,
+        isInspectingInternalDiffWindow: Bool = false
     ) -> Bool {
-        guard !unlockState.isAuthenticating else { return false }
+        guard !unlockState.isAuthenticating, !isInspectingInternalDiffWindow else { return false }
         return lockOnClose && unlockState.isUnlocked
     }
 

@@ -6,7 +6,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-17'
-# updated_date: '2026-12-17'
+# updated_date: '2026-12-18'
 # ---
 # [왜] GitHub Actions 가상 macOS 러너에는 Apple Secure Enclave 칩과 LaunchAgent 로그인 세션이 없어
 #   1~3계층 자동 테스트만으로는 호스트 실운영 상태(실키·실소켓·gate.sock·core.sshCommand·서명)를 확인할 수 없다.
@@ -124,14 +124,42 @@ def main() -> int:
     else:
         record("identity-verify", False, err or f"exit={rc}")
 
-    # 5. blast --head --json
-    rc, out, err = run([str(binary), "blast", "--repo", str(repo_root), "--head", "--json"])
+    # 5. blast --head --work smoke-audit --plan-split --json
+    rc, out, err = run([str(binary), "blast", "--repo", str(repo_root), "--head", "--work", "smoke-audit", "--plan-split", "--json"])
     try:
         bl = json.loads(out) if out else {}
-        ok = rc == 0 and isinstance(bl.get("modified_files"), list)
+        mod_files = bl.get("modified_files")
+        splits = bl.get("suggested_splits") or []
+        split_flat = [f for b in splits for f in (b.get("files") or [])]
+        ok = (
+            rc == 0
+            and isinstance(mod_files, list)
+            and bl.get("work_tag") == "[smoke-audit]"
+            and isinstance(bl.get("base_ref"), str)
+            and isinstance(bl.get("head_ref"), str)
+            and isinstance(bl.get("human_modified_files"), list)
+            and isinstance(bl.get("generated_modified_files"), list)
+            and isinstance(bl.get("commits"), list)
+            and set(split_flat) == set(mod_files)
+            and len(split_flat) == len(mod_files)
+        )
         record("blast-cli", ok, bl.get("summary") or err or f"exit={rc}")
     except json.JSONDecodeError as exc:
         record("blast-cli", False, f"JSON 파싱 실패: {exc}")
+
+    # 5b. diff CLI builtin + security guard checks
+    sample_file = (bl.get("modified_files") or ["Package.swift"])[0] if isinstance(bl, dict) else "Package.swift"
+    rc_d, out_d, err_d = run([str(binary), "diff", sample_file, "--repo", str(repo_root), "--head", "--viewer", "builtin"])
+    record("diff-cli-builtin", rc_d == 0 and len(out_d) > 0, f"{sample_file} ({len(out_d)}B)" if rc_d == 0 else (err_d or f"exit={rc_d}"))
+
+    rc_trav, _, _ = run([str(binary), "diff", "../etc/passwd", "--repo", str(repo_root)])
+    rc_badv, _, _ = run([str(binary), "diff", "Package.swift", "--repo", str(repo_root), "--viewer", "invalid"])
+    rc_help, out_help, _ = run([str(binary), "--help"])
+    record(
+        "diff-security-and-help",
+        rc_trav == 1 and rc_badv == 2 and rc_help == 0 and "--plan-split" in out_help and "diff " in out_help,
+        f"traversal_rc={rc_trav} bad_viewer_rc={rc_badv} help_has_diff_and_split={'--plan-split' in out_help}",
+    )
 
     # 6. codesign --verify --deep --strict
     if app_bundle.exists():

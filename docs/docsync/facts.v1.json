@@ -1,0 +1,23 @@
+{
+  "license": "AGPL-3.0-only",
+  "live_code": {
+    "makefile_targets": [
+      "app",
+      "autostart",
+      "build",
+      "clean",
+      "install",
+      "install-app",
+      "lint",
+      "release",
+      "smoke-host",
+      "test",
+      "uninstall"
+    ],
+    "workflow_pins": {}
+  },
+  "overall_status": "PASS",
+  "repository": "coralstay/enclave-ssh-queue",
+  "schema_version": 1,
+  "snapshots": []
+}

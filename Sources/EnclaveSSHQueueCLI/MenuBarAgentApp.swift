@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-18'
 // ---
 // [왜] Dock 아이콘 없이 상주하면서 대기열 요청 수와 Touch ID 토글 ON/OFF 상태를 메뉴바에 표시하고,
 //   Touch ID 창 종료 직후 팝오버 자동 복원과 macOS 화면 잠금·잠자기 시 토글 자동 OFF를 보장해야 한다.
@@ -32,6 +32,7 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
     private var viewModel: QueueViewModel?
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private var diffWindowController: DiffInspectorWindowController?
     private var signalSources: [DispatchSourceSignal] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -97,6 +98,9 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
             button.toolTip = "enclave-ssh-queue — Secure Enclave 아웃박스 · Touch ID 토글 승인"
         }
 
+        installMainMenu()
+        DiffViewerLauncher.cleanupStaleSnapshots()
+
         let vm = QueueViewModel(
             coordinator: coordinator,
             keyStore: keyStore,
@@ -110,14 +114,40 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                     self?.ensurePopoverShown()
                 }
+            },
+            onPresentDiffInspector: { [weak self] in
+                guard let self else { return }
+                let anchorWindow = self.popover?.contentViewController?.view.window
+                self.diffWindowController?.present(relativeTo: anchorWindow)
+            },
+            onSurfaceError: { [weak self] in
+                self?.ensurePopoverShown()
+            },
+            isDiffInspectorVisibleProvider: { [weak self] in
+                self?.diffWindowController?.isPanelVisible == true
             }
         )
         self.viewModel = vm
+        self.diffWindowController = DiffInspectorWindowController(
+            state: vm.diffInspectorState,
+            onLaunchExternal: { [weak vm] mode in
+                vm?.launchExternalFromActivePreview(mode: mode)
+            },
+            onCopyPath: { [weak vm] in
+                vm?.copyActivePreviewPath()
+            },
+            onCopyDiff: { [weak vm] in
+                vm?.copyActivePreviewDiff()
+            },
+            onClose: { [weak vm] in
+                vm?.closeDiffInspector()
+            }
+        )
 
         let pop = NSPopover()
         pop.behavior = .transient
         pop.delegate = self
-        pop.contentSize = NSSize(width: 490, height: 600)
+        pop.contentSize = NSSize(width: 540, height: 640)
         pop.contentViewController = NSHostingController(
             rootView: QueuePopoverView(viewModel: vm) { [weak self] in
                 self?.gracefulQuit()
@@ -151,6 +181,7 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         }
         workspaceObservers.removeAll()
 
+        diffWindowController?.window?.orderOut(nil)
         viewModel?.shutdown()
         if let coordinator {
             Task { await coordinator.lockNow() }
@@ -159,8 +190,46 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         server?.stop()
     }
 
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        // Keep the approval popover open when the user interacts with our own floating Diff Inspector panel.
+        if let panel = diffWindowController?.window,
+           panel.isVisible,
+           NSApp.currentEvent?.window === panel
+        {
+            return false
+        }
+        return true
+    }
+
     func popoverDidClose(_ notification: Notification) {
         viewModel?.handlePopoverClosed()
+    }
+
+    private func installMainMenu() {
+        // Accessory apps without a storyboard lack NSApp.mainMenu, which breaks Cmd+C/V/X/A/W.
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem(title: "편집", action: nil, keyEquivalent: "")
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "편집")
+        editMenu.addItem(withTitle: "오려두기", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "복사", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "붙여넣기", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "모두 선택", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
+        let windowMenuItem = NSMenuItem(title: "윈도우", action: nil, keyEquivalent: "")
+        mainMenu.addItem(windowMenuItem)
+        let windowMenu = NSMenu(title: "윈도우")
+        windowMenu.addItem(withTitle: "닫기", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+
+        NSApplication.shared.mainMenu = mainMenu
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {

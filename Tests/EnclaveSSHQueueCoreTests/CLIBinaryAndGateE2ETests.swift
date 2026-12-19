@@ -367,4 +367,100 @@ struct CLIBinaryAndGateE2ETests {
         #expect((statusObj["running"] as? Bool) == false)
         #expect((statusObj["gate_running"] as? Bool) == false)
     }
+
+    @Test("Real compiled CLI `blast` and `diff` enforce --work, --plan-split, --opt=val, --, TOCTOU immunity, and strict exit codes")
+    func compiledBinaryBlastAndDiffHardenedContracts() throws {
+        let binaryURL = try Self.locateBinary()
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-cli-diff-\(UUID().uuidString)", isDirectory: true)
+        let repo = tmp.appendingPathComponent("repo", isDirectory: true)
+        let nonGit = tmp.appendingPathComponent("not-a-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: nonGit, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        func git(_ args: [String]) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = ["-C", repo.path, "-c", "commit.gpgsign=false"] + args
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            p.waitUntilExit()
+            #expect(p.terminationStatus == 0)
+        }
+        try git(["init", "-b", "main"])
+        try git(["config", "user.name", "Test User"])
+        try git(["config", "user.email", "test@example.com"])
+
+        try "def compute_tax(x):\n    return x * 0.1\n".write(to: repo.appendingPathComponent("ledger.py"), atomically: true, encoding: .utf8)
+        try "from ledger import compute_tax\nprint(compute_tax(100))\n".write(to: repo.appendingPathComponent("caller.py"), atomically: true, encoding: .utf8)
+        try "DASH = 1\n".write(to: repo.appendingPathComponent("-dash-file.py"), atomically: true, encoding: .utf8)
+        try git(["add", "."])
+        try git(["commit", "-m", "chore: baseline"])
+        try git(["update-ref", "refs/remotes/origin/main", "HEAD"])
+
+        try "def compute_tax(x):\n    return x * 0.2\n".write(to: repo.appendingPathComponent("ledger.py"), atomically: true, encoding: .utf8)
+        try "DASH = 2\n".write(to: repo.appendingPathComponent("-dash-file.py"), atomically: true, encoding: .utf8)
+        try git(["add", "."])
+        try git(["commit", "-m", "feat: [cli-slice] (1/2) update tax"])
+
+        try "EXTRA = 1\n".write(to: repo.appendingPathComponent("extra.py"), atomically: true, encoding: .utf8)
+        try git(["add", "."])
+        try git(["commit", "-m", "feat: [cli-slice] (2/2) add extra"])
+
+        // Tamper working tree after commit to verify compiled CLI `diff` TOCTOU defense
+        try "def compute_tax(x):\n    return 999999\n".write(to: repo.appendingPathComponent("ledger.py"), atomically: true, encoding: .utf8)
+
+        // 1. blast --unpushed --json with --plan-split and --max-files=4 (`--opt=val` syntax)
+        let blastRes = try Self.runBinary(
+            binaryURL,
+            args: ["blast", "--repo=\(repo.path)", "--unpushed", "--plan-split", "--max-files=4", "--json"]
+        )
+        #expect(blastRes.exitCode == 0)
+        let rawBlastObj = try JSONSerialization.jsonObject(with: Data(blastRes.stdout.utf8)) as? [String: Any]
+        let blastJSON = try #require(rawBlastObj)
+        #expect((blastJSON["work_tag"] as? String) == "[cli-slice] 1~2/2")
+        #expect((blastJSON["base_ref"] as? String)?.count == 40)
+        #expect((blastJSON["head_ref"] as? String)?.count == 40)
+        #expect((blastJSON["commits"] as? [[String: Any]])?.count == 2)
+        #expect((blastJSON["suggested_splits"] as? [[String: Any]])?.isEmpty == false)
+
+        // 2. Non-Git directory exits 1; bad flags / conflicting scopes exit 2
+        let nonGitBlast = try Self.runBinary(binaryURL, args: ["blast", "--repo", nonGit.path])
+        #expect(nonGitBlast.exitCode == 1)
+        #expect((try Self.runBinary(binaryURL, args: ["blast", "--repo", repo.path, "--max-files", "abc"])).exitCode == 2)
+        #expect((try Self.runBinary(binaryURL, args: ["blast", "--repo", repo.path, "--max-files", "-1"])).exitCode == 2)
+        #expect((try Self.runBinary(binaryURL, args: ["blast", "--repo", repo.path, "--staged", "--head"])).exitCode == 2)
+
+        // 3. diff builtin TOCTOU safe, `--ref` mode, and `--` leading-dash filename!
+        let diffBuiltin = try Self.runBinary(
+            binaryURL,
+            args: ["diff", "ledger.py", "--repo", repo.path, "--unpushed", "--viewer=builtin"]
+        )
+        #expect(diffBuiltin.exitCode == 0)
+        #expect(diffBuiltin.stdout.contains("return x * 0.2"))
+        #expect(!diffBuiltin.stdout.contains("999999"))
+
+        let diffRef = try Self.runBinary(
+            binaryURL,
+            args: ["diff", "caller.py", "--repo", repo.path, "--unpushed", "--ref", "--viewer", "builtin"]
+        )
+        #expect(diffRef.exitCode == 0)
+        #expect(diffRef.stdout.contains("compute_tax(100)"))
+
+        let diffDash = try Self.runBinary(
+            binaryURL,
+            args: ["diff", "--repo", repo.path, "--unpushed", "--viewer", "builtin", "--", "-dash-file.py"]
+        )
+        #expect(diffDash.exitCode == 0)
+        #expect(diffDash.stdout.contains("DASH = 2"))
+
+        // 4. Security & error exit codes on `diff`
+        #expect((try Self.runBinary(binaryURL, args: ["diff", "../etc/passwd", "--repo", repo.path])).exitCode == 1)
+        #expect((try Self.runBinary(binaryURL, args: ["diff", "does-not-exist.py", "--repo", repo.path, "--unpushed"])).exitCode == 1)
+        #expect((try Self.runBinary(binaryURL, args: ["diff", "ledger.py", "--repo", nonGit.path])).exitCode == 1)
+        #expect((try Self.runBinary(binaryURL, args: ["diff", "ledger.py", "--repo", repo.path, "--viewer", "invalid"])).exitCode == 2)
+        #expect((try Self.runBinary(binaryURL, args: ["diff"])).exitCode == 2)
+    }
 }
