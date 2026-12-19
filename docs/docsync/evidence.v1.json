@@ -1,6 +1,6 @@
 {
   "entries": [],
-  "facts_sha256": "e3833e21f6d6c0a8e1eb1b64c1f10d67b537ebffa417b05bcaebec8cff045149",
+  "facts_sha256": "6329b6d62a0bb16a8a00d893693d4a0f9194cba5c973c165343e88771055e8f2",
   "repository": "coralstay/enclave-ssh-queue",
   "schema_version": 1
 }

@@ -1,21 +1,38 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "repository": "coralstay/enclave-ssh-queue",
-  "mode": "tool",
-  "facts_output": "docs/docsync/facts.v1.json",
-  "evidence_output": "docs/docsync/evidence.v1.json",
-  "verification_doc": "docs/docsync/VERIFICATION.md",
-  "legacy_dir": "docs/.legacy",
-  "claim_lint": {
-    "files": [
-      "README.md"
-    ],
-    "check_relative_links": true,
-    "check_make_targets": true,
-    "check_format_spec": true
+  "project_type": "system_tool",
+  "documents": {
+    "architecture": "docs/architecture/ARCHITECTURE.md",
+    "deployment": "docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md",
+    "cicd": ".github/workflows/ci.yml",
+    "security": "docs/security/THREAT_MODEL_AND_AUDIT.md",
+    "compatibility": "docs/compatibility.md",
+    "runbook": "docs/operations/MIGRATION_AND_RUNBOOK.md",
+    "docs_index": "docs/README.md",
+    "verification": "docs/docsync/VERIFICATION.md",
+    "references": "references/README.md"
   },
-  "live_code": {
-    "makefile_path": "Makefile",
-    "workflow_dir": ".github/workflows"
-  }
+  "readme_format": {
+    "files": [
+      "README.md",
+      "docs/README.md",
+      "docs/GUIDE.md",
+      "docs/compatibility.md",
+      "docs/architecture/ARCHITECTURE.md",
+      "docs/architecture/OUTBOX_AND_CONCURRENCY_DESIGN.md",
+      "docs/architecture/SSH_AGENT_PROTOCOL_AND_CLI.md",
+      "docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md",
+      "docs/operations/MIGRATION_AND_RUNBOOK.md",
+      "docs/security/THREAT_MODEL_AND_AUDIT.md",
+      "references/README.md"
+    ],
+    "check_summary_card": true,
+    "check_sections": true,
+    "forbid_heading_emoji": true,
+    "check_relative_links": true,
+    "check_tables": true,
+    "max_readme_lines": 220
+  },
+  "raw_collectors": []
 }
