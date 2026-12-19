@@ -1685,7 +1685,11 @@ public enum BlastRadiusAnalyzer {
 
         if let stdinData, let p = inPipe {
             DispatchQueue.global(qos: .userInitiated).async {
-                p.fileHandleForWriting.write(stdinData)
+                let fd = p.fileHandleForWriting.fileDescriptor
+                if fd >= 0 {
+                    _ = fcntl(fd, F_SETNOSIGPIPE, 1)
+                }
+                try? p.fileHandleForWriting.write(contentsOf: stdinData)
                 try? p.fileHandleForWriting.close()
             }
         }
@@ -1696,8 +1700,9 @@ public enum BlastRadiusAnalyzer {
         readerQueue.async {
             var collected = Data()
             while true {
-                let chunk = outPipe.fileHandleForReading.readData(ofLength: 65_536)
-                if chunk.isEmpty { break }
+                guard let chunk = try? outPipe.fileHandleForReading.read(upToCount: 65_536), !chunk.isEmpty else {
+                    break
+                }
                 if collected.count < maxBytes {
                     let rem = maxBytes - collected.count
                     if chunk.count <= rem {
