@@ -39,5 +39,24 @@
     "check_tables": true,
     "max_readme_lines": 220
   },
-  "raw_collectors": []
+  "raw_collectors": [
+    {
+      "id": "swift_test_suite",
+      "parser": "junit_file",
+      "raw_path": "docs/docsync/raw/swift-test.junit.xml",
+      "title": "Swift 6 단위·정책·스트레스·OpenSSH 종단 테스트 (swift test)"
+    },
+    {
+      "id": "tech_stack_tests",
+      "parser": "junit_file",
+      "raw_path": "docs/docsync/raw/tech-stack-unittest.junit.xml",
+      "title": "기술 스택 카탈로그 추적성 단위 테스트 (unittest)"
+    },
+    {
+      "id": "gitleaks",
+      "parser": "gitleaks_json",
+      "raw_path": "docs/docsync/raw/gitleaks.json",
+      "title": "비밀 키 유출 감사 (gitleaks)"
+    }
+  ]
 }

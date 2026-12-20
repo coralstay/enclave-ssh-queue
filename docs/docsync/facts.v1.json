@@ -4,5 +4,43 @@
   "overall_status": "PASS",
   "repository": "coralstay/enclave-ssh-queue",
   "schema_version": 1,
-  "snapshots": []
+  "snapshots": [
+    {
+      "id": "gitleaks",
+      "kind": "security_findings.v1",
+      "metrics": {
+        "findings": 0
+      },
+      "status": "PASS",
+      "title": "비밀 키 유출 감사 (gitleaks)"
+    },
+    {
+      "id": "swift_test_suite",
+      "kind": "test_suite.v1",
+      "metrics": {
+        "errors": 0,
+        "failures": 0,
+        "passed": 41,
+        "skipped": 0,
+        "suites": 1,
+        "tests": 41
+      },
+      "status": "PASS",
+      "title": "Swift 6 단위·정책·스트레스·OpenSSH 종단 테스트 (swift test)"
+    },
+    {
+      "id": "tech_stack_tests",
+      "kind": "test_suite.v1",
+      "metrics": {
+        "errors": 0,
+        "failures": 0,
+        "passed": 3,
+        "skipped": 0,
+        "suites": 1,
+        "tests": 3
+      },
+      "status": "PASS",
+      "title": "기술 스택 카탈로그 추적성 단위 테스트 (unittest)"
+    }
+  ]
 }

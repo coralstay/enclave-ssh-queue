@@ -1,6 +1,28 @@
 {
-  "entries": [],
-  "facts_sha256": "6329b6d62a0bb16a8a00d893693d4a0f9194cba5c973c165343e88771055e8f2",
+  "entries": [
+    {
+      "id": "gitleaks",
+      "parser": "gitleaks_json",
+      "raw_path": "docs/docsync/raw/gitleaks.json",
+      "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+      "source": "collected"
+    },
+    {
+      "id": "swift_test_suite",
+      "parser": "junit_file",
+      "raw_path": "docs/docsync/raw/swift-test.junit.xml",
+      "sha256": "d92ae8293a30bbaec8b6e825fd24d9a6746fa4039b29c9e5102b81e6c0f2304b",
+      "source": "collected"
+    },
+    {
+      "id": "tech_stack_tests",
+      "parser": "junit_file",
+      "raw_path": "docs/docsync/raw/tech-stack-unittest.junit.xml",
+      "sha256": "1e9a996c36efc09919c0fd99dd3a2c0d15766ba4bb0ff4c212970ef1a9914c39",
+      "source": "collected"
+    }
+  ],
+  "facts_sha256": "2bc8e9a10705d0d1234f055d2366e2e5f8f9d19a072e54c5d1ded3c458918669",
   "repository": "coralstay/enclave-ssh-queue",
   "schema_version": 1
 }

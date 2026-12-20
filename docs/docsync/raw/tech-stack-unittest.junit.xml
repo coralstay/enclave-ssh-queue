@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="test_tech_stack_docs.TechStackDocsTest" tests="3" failures="0" errors="0" skipped="0">
+    <testcase classname="test_tech_stack_docs.TechStackDocsTest" name="test_committed_catalog_valid_and_synced" />
+    <testcase classname="test_tech_stack_docs.TechStackDocsTest" name="test_rejects_moving_ref_and_missing_path" />
+    <testcase classname="test_tech_stack_docs.TechStackDocsTest" name="test_rejects_untracked_workflow_action" />
+  </testsuite>
+</testsuites>

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="TestResults" errors="0" tests="41" failures="0" skipped="0" time="15.93774675">
+    <testcase classname="EnclaveSSHQueueCoreTests.CLIBinaryAndGateE2ETests" name="compiledBinarySSHGateRealExecvSamePIDHandoffToAgentSock()" time="14.782738750000002" />
+    <testcase classname="EnclaveSSHQueueCoreTests.CLIBinaryAndGateE2ETests" name="compiledBinaryBlastAndDiffHardenedContracts()" time="14.232456666" />
+    <testcase classname="EnclaveSSHQueueCoreTests.CLIBinaryAndGateE2ETests" name="compiledBinaryCLIContractBlastOutboxKeysAndInvalidFlags()" time="14.232273708" />
+    <testcase classname="EnclaveSSHQueueCoreTests.CLIBinaryAndGateE2ETests" name="compiledBinarySSHGateRejectionBypassAndDaemonDownFallback()" time="14.512291875" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="multiCommitWorkStackAndImmutableDiffSnapshots()" time="14.232194792" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="diffHunkHeaderSpoofingSymlinkTrapAndDiffLineCounter()" time="14.146169542" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="largeDiffLineCapMinifiedLineClampAnd20WayConcurrentSnapshots()" time="15.045532708" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="stagedDiffAndSnapshotsDefendAgainstUnstagedTOCTOU()" time="14.232086166" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="rootCommitAddedDeletedRenamedAndBinaryFiles()" time="14.232335667000001" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="koreanUnicodeSpacesAndSpecialPathsBlastAndDiff()" time="14.232264" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="budgetBypassVectorsBlocked()" time="1.124268167" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="viewerSecurityPathTraversalSymlinkControlCharsAndSystemDefault()" time="1.124081083" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="parseWorkSliceTags()" time="14.144065625" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="gitRefOptionInjectionAndExternalDiffConfigBlocked()" time="14.146373333" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="queueActionPolicyReadOnlyInspectDiffAndInternalWindowExemption()" time="1.124107458" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="zeroOmissionBeyond256ModifiedFiles()" time="14.146231166000002" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="cleanMergeCommitUnpushedAlreadyPushedAndDivergedMergeBase()" time="14.232153542" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalSliceAndViewerTests" name="fiveFileCompressionAndZeroTruncationSplitPlan()" time="1.124101333" />
+    <testcase classname="EnclaveSSHQueueCoreTests.EndToEndOpenSSHAgentTests" name="realSSHAddAndSSHKeygenSignVerifyMixedPolicies()" time="14.342818167" />
+    <testcase classname="EnclaveSSHQueueCoreTests.EndToEndOpenSSHAgentTests" name="splitWriteShortReadAndClientDisconnectAutoCancellation()" time="14.417931124999999" />
+    <testcase classname="EnclaveSSHQueueCoreTests.QueuePolicyBlastAndStressTests" name="blastRadiusMultilingualAndDepthCutoff()" time="1.129609459" />
+    <testcase classname="EnclaveSSHQueueCoreTests.QueuePolicyBlastAndStressTests" name="gateGrantExpirySweepAndSocketConnectionLimit()" time="14.668568542000001" />
+    <testcase classname="EnclaveSSHQueueCoreTests.QueuePolicyBlastAndStressTests" name="queueActionPolicyStrictToggleOffAndScreenLockGuards()" time="0.042781542" />
+    <testcase classname="EnclaveSSHQueueCoreTests.QueuePolicyBlastAndStressTests" name="blastRadiusLargeDiffOver64KiBDoesNotDeadlockPipe()" time="14.153497792" />
+    <testcase classname="EnclaveSSHQueueCoreTests.QueuePolicyBlastAndStressTests" name="concurrentTenRequestsApproveAllAndDoubleClickSingleSignInvariant()" time="14.429724667" />
+    <testcase classname="EnclaveSSHQueueCoreTests.SSHWireAndFramingTests" name="unsignedMPIntEncodingEdgeCases()" time="0.04273125" />
+    <testcase classname="EnclaveSSHQueueCoreTests.SSHWireAndFramingTests" name="openSSHECDSAPublicKeyValidationAndFingerprint()" time="0.044108375" />
+    <testcase classname="EnclaveSSHQueueCoreTests.SSHWireAndFramingTests" name="frameBufferRejectsZeroLengthAndOversizedFrames()" time="0.044182291" />
+    <testcase classname="EnclaveSSHQueueCoreTests.SSHWireAndFramingTests" name="frameBufferHandlesOneByteAndFourByteShortReadSplits()" time="1.129554625" />
+    <testcase classname="EnclaveSSHQueueCoreTests.SSHWireAndFramingTests" name="payloadInspectorClassifiesSSHSigAndUserAuth()" time="1.130666209" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalQueueAndSessionTests" name="queueRejectsUnknownKeyAndOverflowCleanly()" time="14.264699208" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalQueueAndSessionTests" name="toggleModeIndefiniteAndReentrancyGuard()" time="14.411322417" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalQueueAndSessionTests" name="transactionalOutboxAndMultiPolicyCoordination()" time="14.428169041" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalQueueAndSessionTests" name="peerProcessInspectorPureParsers()" time="1.123910875" />
+    <testcase classname="EnclaveSSHQueueCoreTests.ApprovalQueueAndSessionTests" name="timedUnlockLegacyBoundsAndExpiry()" time="1.128405417" />
+    <testcase classname="EnclaveSSHQueueCoreTests.IdentityAndReasonContextTests" name="testOutboxSchemaMigrationAndPendingSnapshot()" time="1.130943" />
+    <testcase classname="EnclaveSSHQueueCoreTests.IdentityAndReasonContextTests" name="testBlastRadiusAnalysisAndPersistence()" time="1.131082042" />
+    <testcase classname="EnclaveSSHQueueCoreTests.IdentityAndReasonContextTests" name="testReasonSummaryAndLinksExtraction()" time="1.129573083" />
+    <testcase classname="EnclaveSSHQueueCoreTests.IdentityAndReasonContextTests" name="refreshPendingUpdatesBlastRadiusReasonAndPrunesDeadPeers()" time="15.93681625" />
+    <testcase classname="EnclaveSSHQueueCoreTests.IdentityAndReasonContextTests" name="preConnectGateSingleUseTicketLockRevocationAndRealSocket()" time="14.552850124999999" />
+    <testcase classname="EnclaveSSHQueueCoreTests.IdentityAndReasonContextTests" name="testIdentityLifecycleAndSecurityInvariant()" time="1.131118375" />
+  </testsuite>
+</testsuites>
