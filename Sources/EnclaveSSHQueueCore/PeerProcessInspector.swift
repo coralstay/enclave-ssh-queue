@@ -5,12 +5,12 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-23'
 // ---
 // [왜] 여러 터미널 창과 AI 세션이 동시에 서명을 요청할 때 아웃박스 카드에 요청 개요(무슨 명령·어느 저장소),
 //   세션 ID, 터미널 창 이름을 함께 보여 주어야 사용자가 안심하고 클릭 승인·거절을 결정할 수 있다.
 // [동작] LOCAL_PEERPID부터 조상 프로세스 체인을 따라 KERN_PROCARGS2·PROC_PIDVNODEPATHINFO·PROC_PIDTBSDINFO를 읽어
-//   명령·작업 디렉터리·세션 ID·창 좌표를 즉시 추출하고, iTerm2 세션 UUID로 실시간 창 제목을 비동기 보강한다.
+//   명령·작업 디렉터리·세션 ID·창 좌표를 추출하고, 채팅 로그를 읽지 않고 불변 Git 메타데이터로만 1줄 요약을 조립한다.
 // [확인] Tests/EnclaveSSHQueueCoreTests의 실제 유닉스 소켓 검사·KERN_PROCARGS2 파서·세션 요약 테스트로 검증한다.
 // [한계] 타 사용자 프로세스나 샌드박스 격리 프로세스의 KERN_PROCARGS2·iTerm2 자동화가 거부되면 안전한 기본값으로 폴백한다.
 
@@ -377,13 +377,12 @@ public enum PeerProcessInspector {
         let terminalWindow = termParts.joined(separator: " ")
 
         // Resolve 1-line approval reason summary + clickable repository/session links (pure local file I/O, <2ms).
+        // Security boundary (Plan C): never scrape plaintext chat transcripts or trust caller-supplied reason overrides.
         let homeURL = FileManager.default.homeDirectoryForCurrentUser
         let gitCtx = resolveGitContext(workingDirectory: effectiveRepoCWD)
-        var llmPrompt = ""
         var sessionLinkURL = ""
         if !agyConversationID.isEmpty {
             let agy = resolveAntigravitySessionContext(conversationID: agyConversationID, homeDirectory: homeURL)
-            llmPrompt = agy.promptSummary
             sessionLinkURL = agy.transcriptURL
         } else if !claudeSessionID.isEmpty {
             let claude = resolveClaudeSessionContext(
@@ -391,15 +390,13 @@ public enum PeerProcessInspector {
                 workingDirectory: effectiveRepoCWD,
                 homeDirectory: homeURL
             )
-            llmPrompt = claude.promptSummary
             sessionLinkURL = claude.transcriptURL
         }
 
-        let explicitReason = (mergedEnv["ENCLAVE_SSH_QUEUE_REASON"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitLink = sanitizeLinkURL(mergedEnv["ENCLAVE_SSH_QUEUE_LINK"] ?? "")
         let reasonSummary = buildReasonSummary(
-            explicitReason: explicitReason,
-            llmPrompt: llmPrompt,
+            explicitReason: "",
+            llmPrompt: "",
             gitRepo: gitCtx.repoLabel,
             gitBranch: gitCtx.branch,
             gitCommit: gitCtx.latestCommitSubject,
@@ -525,7 +522,8 @@ public enum PeerProcessInspector {
         )
     }
 
-    /// Extracts the most recent explicit user request from Antigravity's `transcript.jsonl` tail.
+    /// Resolves Antigravity's local `transcript.jsonl` file link with path-traversal protection.
+    /// Never reads or extracts plaintext user chat prompts (`promptSummary` is always empty).
     public static func resolveAntigravitySessionContext(
         conversationID: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -536,30 +534,11 @@ public enum PeerProcessInspector {
             .appendingPathComponent(conversationID, isDirectory: true)
             .appendingPathComponent(".system_generated/logs/transcript.jsonl")
         guard FileManager.default.fileExists(atPath: logURL.path) else { return ("", "") }
-        let fileLink = logURL.absoluteString
-        let tail = readTailUTF8(url: logURL, maxBytes: 524_288)
-        let prompt = parseLatestAntigravityUserPrompt(tail)
-        return (prompt, fileLink)
+        return ("", logURL.absoluteString)
     }
 
-    private static func parseLatestAntigravityUserPrompt(_ tail: String) -> String {
-        for line in tail.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
-            guard line.contains("\"USER_INPUT\""),
-                  let data = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (obj["type"] as? String) == "USER_INPUT",
-                  (obj["source"] as? String) == "USER_EXPLICIT",
-                  let rawContent = obj["content"] as? String
-            else { continue }
-            let cleaned = cleanOneLinePrompt(rawContent)
-            if !cleaned.isEmpty {
-                return cleaned
-            }
-        }
-        return ""
-    }
-
-    /// Extracts the most recent user message from Claude Code's session `.jsonl` tail.
+    /// Resolves Claude Code's local session `.jsonl` file link with path-traversal protection.
+    /// Never reads or extracts plaintext user chat prompts (`promptSummary` is always empty).
     public static func resolveClaudeSessionContext(
         sessionID: String,
         workingDirectory: String = "",
@@ -596,69 +575,40 @@ public enum PeerProcessInspector {
             }
         }
         guard let logURL = candidateURL else { return ("", "") }
-        let fileLink = logURL.absoluteString
-        let tail = readTailUTF8(url: logURL, maxBytes: 524_288)
-        let prompt = parseLatestClaudeUserPrompt(tail)
-        return (prompt, fileLink)
+        return ("", logURL.absoluteString)
     }
 
-    private static func parseLatestClaudeUserPrompt(_ tail: String) -> String {
-        for line in tail.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
-            guard line.contains("\"user\""),
-                  let data = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (obj["type"] as? String) == "user",
-                  let msg = obj["message"] as? [String: Any]
-            else { continue }
-            var text = ""
-            if let str = msg["content"] as? String {
-                text = str
-            } else if let blocks = msg["content"] as? [[String: Any]] {
-                text = blocks.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }
-                    .joined(separator: " ")
-            }
-            let cleaned = cleanOneLinePrompt(text)
-            if !cleaned.isEmpty {
-                return cleaned
-            }
-        }
-        return ""
-    }
-
+    /// Composes a strictly deterministic 1-line Git approval summary (zero LLM, ignores plaintext chat prompts
+    /// and untrusted caller-supplied reasons).
     public static func buildReasonSummary(
-        explicitReason: String,
-        llmPrompt: String,
+        explicitReason _: String = "",
+        llmPrompt _: String = "",
         gitRepo: String,
         gitBranch: String,
         gitCommit: String,
-        commandSummary: String
+        commandSummary: String,
+        blastRadius: BlastRadiusReport? = nil
     ) -> String {
-        if !explicitReason.isEmpty {
-            return clipOneLine(explicitReason, maxLength: 140)
-        }
         let repoPart: String
         if !gitRepo.isEmpty && !gitBranch.isEmpty {
             repoPart = "\(gitRepo) (\(gitBranch))"
         } else {
             repoPart = gitRepo
         }
-        if !llmPrompt.isEmpty {
-            if !gitCommit.isEmpty {
-                return clipOneLine("요청: \"\(llmPrompt)\" · 최신 커밋: \(gitCommit)", maxLength: 140)
-            }
-            if !repoPart.isEmpty {
-                return clipOneLine("요청: \"\(llmPrompt)\" · \(repoPart)", maxLength: 140)
-            }
-            return clipOneLine("요청: \"\(llmPrompt)\"", maxLength: 140)
+
+        var summaryParts: [String] = []
+        if !repoPart.isEmpty {
+            summaryParts.append(repoPart)
         }
         if !gitCommit.isEmpty {
-            let prefix = repoPart.isEmpty ? "" : "\(repoPart) · "
-            return clipOneLine("\(prefix)최신 커밋: \(gitCommit)", maxLength: 140)
+            summaryParts.append(gitCommit)
+        } else if !commandSummary.isEmpty {
+            summaryParts.append(commandSummary)
         }
-        if !repoPart.isEmpty && !commandSummary.isEmpty {
-            return clipOneLine("\(repoPart) · \(commandSummary)", maxLength: 140)
+        if let report = blastRadius, !report.compactScopeSummary.isEmpty {
+            summaryParts.append(report.compactScopeSummary)
         }
-        return clipOneLine(commandSummary, maxLength: 140)
+        return clipOneLine(summaryParts.joined(separator: " · "), maxLength: 160)
     }
 
     private static func extractGitDashCPath(argv: [String]) -> String? {
@@ -757,23 +707,6 @@ public enum PeerProcessInspector {
             !token.contains("..")
     }
 
-    private static func cleanOneLinePrompt(_ raw: String) -> String {
-        var text = raw
-        text = text.replacingOccurrences(of: "<USER_REQUEST>", with: "")
-        text = text.replacingOccurrences(of: "</USER_REQUEST>", with: "")
-        // Drop any trailing metadata tags if present.
-        if let metaRange = text.range(of: "<ADDITIONAL_METADATA>") {
-            text = String(text[..<metaRange.lowerBound])
-        }
-        let collapsed = text
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .split(separator: " ", omittingEmptySubsequences: true)
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return clipOneLine(collapsed, maxLength: 72)
-    }
-
     private static func clipOneLine(_ text: String, maxLength: Int) -> String {
         let single = text
             .replacingOccurrences(of: "\r", with: " ")
@@ -795,33 +728,26 @@ public enum PeerProcessInspector {
         return false
     }
 
-    /// Re-evaluates the latest 1-line reason summary and repository web URL for a still-waiting peer.
-    /// Used by the popover `[리프레시]` action to reflect newly amended commits or updated session context.
+    /// Re-evaluates the latest deterministic 1-line Git reason summary and repository web URL
+    /// for a still-waiting peer without reading plaintext chat transcripts.
     public static func refreshReasonAndLink(
         workingDirectory: String,
         commandSummary: String,
-        sessionLinkURL: String,
+        sessionLinkURL _: String = "",
         existingReason: String,
-        existingContextLink: String
+        existingContextLink: String,
+        blastRadius: BlastRadiusReport? = nil
     ) -> (reasonSummary: String, contextLinkURL: String) {
         let expanded = (workingDirectory as NSString).expandingTildeInPath
         let gitCtx = resolveGitContext(workingDirectory: expanded)
-        var llmPrompt = ""
-        if sessionLinkURL.hasPrefix("file://"), let url = URL(string: sessionLinkURL) {
-            let tail = readTailUTF8(url: url, maxBytes: 524_288)
-            if url.lastPathComponent == "transcript.jsonl" {
-                llmPrompt = parseLatestAntigravityUserPrompt(tail)
-            } else if url.pathExtension.lowercased() == "jsonl" {
-                llmPrompt = parseLatestClaudeUserPrompt(tail)
-            }
-        }
         let reason = buildReasonSummary(
             explicitReason: "",
-            llmPrompt: llmPrompt,
+            llmPrompt: "",
             gitRepo: gitCtx.repoLabel,
             gitBranch: gitCtx.branch,
             gitCommit: gitCtx.latestCommitSubject,
-            commandSummary: commandSummary
+            commandSummary: commandSummary,
+            blastRadius: blastRadius
         )
         let link = !gitCtx.remoteWebURL.isEmpty ? gitCtx.remoteWebURL : existingContextLink
         return (reason.isEmpty ? existingReason : reason, link)

@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-23'
 // ---
 // [왜] 다중 SSH 서명 요청이 몰릴 때 Touch ID 자동 팝업 교착을 원천 차단하고, 사람 키는 아웃박스 적재 후
 //   토글 ON + 마우스 클릭으로 정확히 1회만 서명하며, AI 키는 대기열 블로킹 없이 즉시 서명하되 감사 원장을 남겨야 한다.
@@ -920,7 +920,8 @@ public actor ApprovalQueueCoordinator {
                         commandSummary: target.commandSummary,
                         sessionLinkURL: target.sessionLinkURL,
                         existingReason: target.reasonSummary,
-                        existingContextLink: target.contextLinkURL
+                        existingContextLink: target.contextLinkURL,
+                        blastRadius: blast
                     )
 
                     var newTitle = target.terminalWindow
@@ -947,8 +948,7 @@ public actor ApprovalQueueCoordinator {
             queue[idx].request = updatedReq
 
             let now = clock()
-            let blastJSON = Self.encodeBlastRadiusJSON(newBlast)
-            try? outboxStore?.updateBlastRadius(id: target.id, summary: newBlast.summaryLine, json: blastJSON, at: now)
+            try? outboxStore?.updateBlastRadius(id: target.id, summary: newBlast.summaryLine, json: "", at: now)
             try? outboxStore?.updateReasonContext(
                 id: target.id,
                 reasonSummary: newReason,
@@ -1031,17 +1031,30 @@ public actor ApprovalQueueCoordinator {
     private func enrichBlastRadius(requestID: UUID, report: BlastRadiusReport) async {
         let now = clock()
         let summary = report.summaryLine
-        let jsonString: String
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        if let encoded = try? encoder.encode(report) {
-            jsonString = String(decoding: encoded, as: UTF8.self)
-        } else {
-            jsonString = ""
-        }
-        try? outboxStore?.updateBlastRadius(id: requestID, summary: summary, json: jsonString, at: now)
+        try? outboxStore?.updateBlastRadius(id: requestID, summary: summary, json: "", at: now)
         if let idx = queue.firstIndex(where: { $0.request.id == requestID }) {
-            queue[idx].request = queue[idx].request.withBlastRadius(report)
+            let currentRequest = queue[idx].request
+            let (updatedReason, updatedLink) = PeerProcessInspector.refreshReasonAndLink(
+                workingDirectory: currentRequest.workingDirectory,
+                commandSummary: currentRequest.commandSummary,
+                sessionLinkURL: currentRequest.sessionLinkURL,
+                existingReason: currentRequest.reasonSummary,
+                existingContextLink: currentRequest.contextLinkURL,
+                blastRadius: report
+            )
+            queue[idx].request = currentRequest.withRefreshedMetadata(
+                terminalWindow: currentRequest.terminalWindow,
+                reasonSummary: updatedReason,
+                contextLinkURL: updatedLink,
+                blastRadius: report
+            )
+            try? outboxStore?.updateReasonContext(
+                id: requestID,
+                reasonSummary: updatedReason,
+                contextLinkURL: updatedLink,
+                terminalWindow: currentRequest.terminalWindow,
+                at: now
+            )
             await notifyObservers()
             return
         }
@@ -1123,19 +1136,11 @@ public actor ApprovalQueueCoordinator {
             contextLinkURL: req.contextLinkURL,
             sessionLinkURL: req.sessionLinkURL,
             blastRadiusSummary: req.blastRadius.summaryLine,
-            blastRadiusJSON: Self.encodeBlastRadiusJSON(req.blastRadius),
+            blastRadiusJSON: "",
             createdAt: req.createdAt,
             updatedAt: now,
             failureReason: failureReason
         )
-    }
-
-    private static func encodeBlastRadiusJSON(_ report: BlastRadiusReport) -> String {
-        guard !report.isEmpty else { return "" }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(report) else { return "" }
-        return String(decoding: data, as: UTF8.self)
     }
 
     private func recordHistory(from req: PendingSignRequest, outcome: DecisionOutcome, at now: Date) {

@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-23'
 // ---
 // [왜] 사람·기계 GitHub 키 관리 모듈의 비파괴 갱신·바이트 멱등성·권한 분리 불변식과,
 //   아웃박스 한줄 사유·클릭 링크(Git·Antigravity·Claude Code)·v0.2→v0.3 스키마 마이그레이션 회귀를 차단한다.
@@ -197,7 +197,7 @@ struct IdentityAndReasonContextTests {
         #expect(gitCtx.remoteWebURL == "https://github.com/example-org/demo-repo/tree/main")
         #expect(gitCtx.latestCommitSubject == "feat: release v0.3.0 identity module")
 
-        // 3) Antigravity transcript.jsonl tail extraction + path traversal guard
+        // 3) Antigravity transcript.jsonl link resolution + path traversal guard (never scrapes plaintext chat)
         let convID = "abc12345-6789-4000-8000-000000000001"
         let agyLogDir = tmp.appendingPathComponent(".gemini/antigravity-cli/brain/\(convID)/.system_generated/logs", isDirectory: true)
         try FileManager.default.createDirectory(at: agyLogDir, withIntermediateDirectories: true)
@@ -207,12 +207,12 @@ struct IdentityAndReasonContextTests {
         try (agyLine + "\n").write(to: agyLogDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
 
         let agyRes = PeerProcessInspector.resolveAntigravitySessionContext(conversationID: convID, homeDirectory: tmp)
-        #expect(agyRes.promptSummary == "v0.3.0 릴리스 푸시해줘")
+        #expect(agyRes.promptSummary.isEmpty)
         #expect(agyRes.transcriptURL.hasPrefix("file://"))
         let traversalRes = PeerProcessInspector.resolveAntigravitySessionContext(conversationID: "../../etc/passwd", homeDirectory: tmp)
         #expect(traversalRes.promptSummary.isEmpty && traversalRes.transcriptURL.isEmpty)
 
-        // 4) Claude Code session .jsonl tail extraction
+        // 4) Claude Code session .jsonl link resolution (never scrapes plaintext chat)
         let claudeID = "sess-9999-claude"
         let claudeDir = tmp.appendingPathComponent(".claude/projects/-tmp-demo", isDirectory: true)
         try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
@@ -221,20 +221,40 @@ struct IdentityAndReasonContextTests {
         """
         try (claudeLine + "\n").write(to: claudeDir.appendingPathComponent("\(claudeID).jsonl"), atomically: true, encoding: .utf8)
         let claudeRes = PeerProcessInspector.resolveClaudeSessionContext(sessionID: claudeID, homeDirectory: tmp)
-        #expect(claudeRes.promptSummary == "테스트 통과 후 origin main으로 푸시")
+        #expect(claudeRes.promptSummary.isEmpty)
         #expect(claudeRes.transcriptURL.hasPrefix("file://"))
 
-        // 5) Reason summary composition
+        // 5) Deterministic Git-only reason summary ignores caller/chat overrides and embeds sensitive path tags
+        let sensitiveReport = BlastRadiusReport(
+            repoRoot: repoDir.path,
+            scopeLabel: "미푸시 커밋",
+            modifiedFiles: [
+                ".github/workflows/ci.yml",
+                "Sources/Security/AuthGuard.swift",
+                "infra/main.tf",
+                "db/migrations/001_init.sql",
+                "Package.swift",
+            ],
+            referencingFiles: ["Tests/AuthGuardTests.swift"]
+        )
+        #expect(sensitiveReport.sensitivePathCategories == ["보안·인증", "CI", "인프라", "DB·SQL", "빌드·의존성"])
+        #expect(sensitiveReport.compactScopeSummary == "수정 5개 · 1-depth 1개 · [민감: 보안·인증·CI·인프라·DB·SQL·빌드·의존성]")
+
         let combined = PeerProcessInspector.buildReasonSummary(
-            explicitReason: "",
-            llmPrompt: agyRes.promptSummary,
+            explicitReason: "README 오타 1줄만 고쳤습니다",
+            llmPrompt: "v0.3.0 릴리스 푸시해줘",
             gitRepo: gitCtx.repoLabel,
             gitBranch: gitCtx.branch,
             gitCommit: gitCtx.latestCommitSubject,
-            commandSummary: "git push origin main"
+            commandSummary: "git push origin main",
+            blastRadius: sensitiveReport
         )
-        #expect(combined.contains("v0.3.0 릴리스 푸시해줘"))
+        #expect(!combined.contains("README 오타 1줄만 고쳤습니다"))
+        #expect(!combined.contains("v0.3.0 릴리스 푸시해줘"))
+        #expect(combined.contains("demo-repo (main)"))
         #expect(combined.contains("feat: release v0.3.0 identity module"))
+        #expect(combined.contains("수정 5개"))
+        #expect(combined.contains("[민감: 보안·인증·CI·인프라·DB·SQL·빌드·의존성]"))
     }
 
     @Test("OutboxStore migrates legacy v0.2 SQLite schema and writes atomic pending-summary snapshot")
@@ -409,7 +429,7 @@ struct IdentityAndReasonContextTests {
         let firstImpact = try #require(fnReport.impacts.first)
         #expect(firstImpact.references.first?.matchedSymbols == ["computeSettlementFee()"])
 
-        // Verify OutboxStore updateBlastRadius persists summary and JSON cleanly
+        // Verify OutboxStore updateBlastRadius persists compact summary while redacting raw JSON blob on disk
         let dbURL = tmp.appendingPathComponent("outbox.db")
         let store = try OutboxStore(databasePath: dbURL.path)
         let reqID = UUID()
@@ -429,19 +449,25 @@ struct IdentityAndReasonContextTests {
             callerKind: "Antigravity",
             peerPID: 101,
             peerLabel: "ssh (PID 101)",
+            blastRadiusJSON: "{\"secret\":\"must-not-persist\"}",
             createdAt: Date(),
             updatedAt: Date()
         )
         try store.insert(rec)
+        let afterInsert = try #require(try store.fetchRecord(id: reqID))
+        #expect(afterInsert.blastRadiusJSON.isEmpty)
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let jsonStr = String(decoding: try enc.encode(report), as: UTF8.self)
         try store.updateBlastRadius(id: reqID, summary: report.summaryLine, json: jsonStr, at: Date())
         let fetched = try #require(try store.fetchRecord(id: reqID))
         #expect(fetched.blastRadiusSummary == report.summaryLine)
-        #expect(fetched.blastRadiusJSON.contains("Tests/LedgerTests.swift"))
-        let decoded = try JSONDecoder().decode(BlastRadiusReport.self, from: Data(fetched.blastRadiusJSON.utf8))
-        #expect(decoded == report)
+        #expect(fetched.blastRadiusJSON.isEmpty)
+
+        // pending-summary.json must also redact blastRadiusJSON on disk
+        store.writePendingSummarySnapshot([rec])
+        let snapshotJSON = try String(contentsOf: tmp.appendingPathComponent("pending-summary.json"), encoding: .utf8)
+        #expect(!snapshotJSON.contains("must-not-persist"))
     }
 
     @Test("PreConnectGateServer handles real Unix socket approval, single-use PID grant handoff, lock revocation, and rejection")
@@ -727,10 +753,12 @@ struct IdentityAndReasonContextTests {
         #expect(refreshed.reasonSummary.contains("tax tweak plus invoice caller"))
         #expect(refreshed.contextLinkURL == "https://github.com/coralstay/refresh-demo/tree/main")
 
-        // Verify persistence in outbox.db
+        // Verify persistence in outbox.db: compact summary + deterministic Git reason kept, raw JSON blob redacted
         let dbLive = try #require(try store.fetchRecord(id: liveID))
-        #expect(dbLive.blastRadiusJSON.contains("app/invoice.py"))
+        #expect(dbLive.blastRadiusJSON.isEmpty)
+        #expect(dbLive.blastRadiusSummary.contains("1-depth 참조"))
         #expect(dbLive.reasonSummary.contains("tax tweak plus invoice caller"))
+        #expect(dbLive.reasonSummary.contains("수정 "))
         let dbDead = try #require(try store.fetchRecord(id: deadID))
         #expect(dbDead.status == .disconnected)
 

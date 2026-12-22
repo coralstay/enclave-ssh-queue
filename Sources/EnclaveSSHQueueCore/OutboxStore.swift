@@ -5,12 +5,14 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-23'
 // ---
 // [왜] SSH 서명 요청이 동시에 쏟아질 때 메모리 배열만으로는 중복 클릭·이중 취소·앱 크래시 시 감사 추적과
-//   단일 점유(Exactly-Once Claim)를 보장하기 어렵다. 영속 트랜잭션 아웃박스 원장으로 모든 상태 전이를 원자화한다.
+//   단일 점유(Exactly-Once Claim)를 보장하기 어렵다. 영속 트랜잭션 아웃박스 원장으로 상태 전이를 원자화하되,
+//   평문 대화 원문과 전체 Diff/JSON 본문은 디스크에 남기지 않고 최소 감사 메타데이터만 기록한다.
 // [동작] macOS 내장 SQLite3(WAL·FULL 동기화)에 outbox_requests 테이블을 두고 BEGIN IMMEDIATE 기반
-//   ENQUEUED -> SIGNING -> APPROVED/FAILED 및 REJECTED/DISCONNECTED/ABORTED_ON_RESTART 전이를 집행한다.
+//   ENQUEUED -> SIGNING -> APPROVED/FAILED 및 REJECTED/DISCONNECTED/ABORTED_ON_RESTART 전이를 집행하며,
+//   blast_radius_json 열은 하위 호환용으로 유지하되 디스크 쓰기 시 항상 빈 문자열로 봉인한다.
 // [확인] Tests/EnclaveSSHQueueCoreTests에서 원자적 단일 점유, 중복 취소 멱등성, 재시작 고아 복구, 이력 영속성을 검증한다.
 // [한계] 로컬 단일 호스트 프로세스용 SQLite 파일(0600)이며, 원격 복제나 다중 데몬 동시 쓰기는 범위 밖이다.
 
@@ -292,7 +294,8 @@ public final class OutboxStore: @unchecked Sendable {
             bindText(stmt, 17, record.contextLinkURL)
             bindText(stmt, 18, record.sessionLinkURL)
             bindText(stmt, 19, record.blastRadiusSummary)
-            bindText(stmt, 20, record.blastRadiusJSON)
+            // Privacy boundary (Plan C): never persist raw diff / full BlastRadiusReport JSON blobs on disk.
+            bindText(stmt, 20, "")
             sqlite3_bind_double(stmt, 21, record.createdAt.timeIntervalSince1970)
             sqlite3_bind_double(stmt, 22, record.updatedAt.timeIntervalSince1970)
             if let reason = record.failureReason {
@@ -350,7 +353,7 @@ public final class OutboxStore: @unchecked Sendable {
         }
     }
 
-    public func updateBlastRadius(id: UUID, summary: String, json: String, at now: Date) throws {
+    public func updateBlastRadius(id: UUID, summary: String, json _: String = "", at now: Date) throws {
         lock.lock()
         defer { lock.unlock() }
         try withImmediateTransactionLocked {
@@ -361,7 +364,8 @@ public final class OutboxStore: @unchecked Sendable {
             }
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, 1, summary)
-            bindText(stmt, 2, json)
+            // Privacy boundary (Plan C): keep column schema-compatible while persisting zero raw diff/JSON on disk.
+            bindText(stmt, 2, "")
             sqlite3_bind_double(stmt, 3, now.timeIntervalSince1970)
             bindText(stmt, 4, id.uuidString)
             guard sqlite3_step(stmt) == SQLITE_DONE else {
@@ -643,10 +647,37 @@ public final class OutboxStore: @unchecked Sendable {
         let mdData = Data((mdLines.joined(separator: "\n") + "\n").utf8)
         Self.writePrivateSnapshot(data: mdData, to: mdURL)
 
+        let redactedPending = pending.map { item in
+            OutboxRecord(
+                id: item.id,
+                status: item.status,
+                keyId: item.keyId,
+                keyName: item.keyName,
+                keyFingerprint: item.keyFingerprint,
+                keyPolicy: item.keyPolicy,
+                summaryTitle: item.summaryTitle,
+                summaryDetail: item.summaryDetail,
+                commandSummary: item.commandSummary,
+                workingDirectory: item.workingDirectory,
+                sessionID: item.sessionID,
+                terminalWindow: item.terminalWindow,
+                callerKind: item.callerKind,
+                peerPID: item.peerPID,
+                peerLabel: item.peerLabel,
+                reasonSummary: item.reasonSummary,
+                contextLinkURL: item.contextLinkURL,
+                sessionLinkURL: item.sessionLinkURL,
+                blastRadiusSummary: item.blastRadiusSummary,
+                blastRadiusJSON: "",
+                createdAt: item.createdAt,
+                updatedAt: item.updatedAt,
+                failureReason: item.failureReason
+            )
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
-        if let jsonData = try? encoder.encode(pending) {
+        if let jsonData = try? encoder.encode(redactedPending) {
             Self.writePrivateSnapshot(data: jsonData, to: jsonURL)
         }
     }
