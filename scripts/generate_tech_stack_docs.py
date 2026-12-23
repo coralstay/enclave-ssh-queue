@@ -6,7 +6,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-19'
-# updated_date: '2026-12-19'
+# updated_date: '2026-12-23'
 # ---
 # [왜] Swift 6 코어, macOS 시스템 프레임워크(CryptoKit·Security·LocalAuthentication·SwiftUI·AppKit·Darwin), SQLite3, OpenSSH, 릴리스·공급망 기술 스택 문서를 수기로 관리하면 소스 파일 경로나 워크플로 액션과 드리프트가 발생한다.
 # [동작] docs/tech-stack/catalog.json을 단일 정본으로 읽어 스키마·로컬 코드 경로 실존·움직이는 브랜치 참조 차단·GitHub Actions 워크플로 역방향 커버리지를 검증하고 README.md 및 영역별 마크다운 문서를 결정론적으로 생성·대조한다(--check).
@@ -47,6 +47,15 @@ GITHUB_BLOB_RE = re.compile(
     r"^https://github\.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/(?:blob|tree)/(?P<ref>[^/]+)/(?P<path>[^#]+)"
 )
 ACTION_USE_RE = re.compile(r"^\s*-?\s*uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@([^\s#]+)")
+REQUIRED_CATALOG_KEYS = (
+    "schema_version",
+    "repo",
+    "license",
+    "created_date",
+    "updated_date",
+    "domains",
+    "technologies",
+)
 REQUIRED_TECH_KEYS = (
     "id",
     "domain",
@@ -71,91 +80,99 @@ def _escape_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ").strip()
 
 
-def _tech_heading(tech: dict[str, Any]) -> str:
-    return f"{tech['name']} (`{tech['version']}`)"
+def _tech_heading(technology: dict[str, Any]) -> str:
+    return f"{technology['name']} (`{technology['version']}`)"
 
 
 def _collect_workflow_actions(repo_root: Path) -> set[str]:
-    wf_dir = repo_root / ".github" / "workflows"
-    found: set[str] = set()
-    if not wf_dir.is_dir():
-        return found
-    for wf in sorted(wf_dir.glob("*.yml")):
-        for line in wf.read_text(encoding="utf-8").splitlines():
+    workflows_dir = repo_root / ".github" / "workflows"
+    found_actions: set[str] = set()
+    if not workflows_dir.is_dir():
+        return found_actions
+    for workflow_file in sorted(workflows_dir.glob("*.yml")):
+        for line in workflow_file.read_text(encoding="utf-8").splitlines():
             match = ACTION_USE_RE.match(line)
             if match:
-                found.add(match.group(1))
-    return found
+                found_actions.add(match.group(1))
+    return found_actions
+
+
+def _validate_used_in_paths(tech_id: str, used_in: list[dict[str, Any]], repo_root: Path) -> list[str]:
+    if not used_in:
+        return [f"[{tech_id}] used_in 최소 1건 필요"]
+    errors: list[str] = []
+    resolved_root_prefix = str(repo_root.resolve()) + "/"
+    for reference in used_in:
+        relative_path = reference.get("path", "")
+        candidate = (repo_root / relative_path).resolve()
+        if not str(candidate).startswith(resolved_root_prefix):
+            errors.append(f"[{tech_id}] 경로 탈출 차단: {relative_path}")
+        elif not candidate.exists():
+            errors.append(f"[{tech_id}] 존재하지 않는 코드 경로: {relative_path}")
+    return errors
+
+
+def _validate_oss_references(tech_id: str, technology: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    oss_ref = str(technology.get("oss_ref", "")).strip()
+    if oss_ref.lower() in FORBIDDEN_MOVING_REFS:
+        errors.append(f"[{tech_id}] 움직이는 브랜치 참조 금지: oss_ref={oss_ref}")
+    for trace in technology.get("oss_traces", []):
+        trace_url = str(trace.get("url", ""))
+        blob_match = GITHUB_BLOB_RE.match(trace_url)
+        if blob_match and blob_match.group("ref").lower() in FORBIDDEN_MOVING_REFS:
+            errors.append(f"[{tech_id}] 움직이는 GitHub 퍼머링크 금지: {trace_url}")
+    return errors
+
+
+def _validate_technology_entry(
+    technology: dict[str, Any],
+    domains: dict[str, dict[str, Any]],
+    seen_ids: set[str],
+    repo_root: Path,
+) -> tuple[list[str], set[str]]:
+    tech_id = technology.get("id", "<missing-id>")
+    errors = [f"[{tech_id}] 필수 키 누락: {key}" for key in REQUIRED_TECH_KEYS if key not in technology]
+    if tech_id in seen_ids:
+        errors.append(f"[{tech_id}] 중복 기술 ID")
+    seen_ids.add(tech_id)
+    if technology.get("domain") not in domains:
+        errors.append(f"[{tech_id}] 알 수 없는 domain: {technology.get('domain')}")
+    errors.extend(_validate_used_in_paths(tech_id, technology.get("used_in", []), repo_root))
+    if not technology.get("official_doc_topics"):
+        errors.append(f"[{tech_id}] official_doc_topics 최소 1건 필요")
+    errors.extend(_validate_oss_references(tech_id, technology))
+    covered_actions = {str(action) for action in technology.get("workflow_actions", [])}
+    return errors, covered_actions
 
 
 def validate_catalog(catalog: dict[str, Any], repo_root: Path) -> list[str]:
     """카탈로그 스키마, 로컬 경로 실존, 움직이는 참조 금지, 워크플로 액션 커버리지를 검증한다."""
-    errors: list[str] = []
-    for key in ("schema_version", "repo", "license", "created_date", "updated_date", "domains", "technologies"):
-        if key not in catalog:
-            errors.append(f"최상위 필수 키 누락: {key}")
-    if errors:
-        return errors
+    top_errors = [f"최상위 필수 키 누락: {key}" for key in REQUIRED_CATALOG_KEYS if key not in catalog]
+    if top_errors:
+        return top_errors
 
-    domains = {d["id"]: d for d in catalog["domains"]}
+    domains = {domain["id"]: domain for domain in catalog["domains"]}
     seen_ids: set[str] = set()
     covered_actions: set[str] = set()
+    errors: list[str] = []
 
-    for tech in catalog["technologies"]:
-        tid = tech.get("id", "<missing-id>")
-        for key in REQUIRED_TECH_KEYS:
-            if key not in tech:
-                errors.append(f"[{tid}] 필수 키 누락: {key}")
-        if tid in seen_ids:
-            errors.append(f"[{tid}] 중복 기술 ID")
-        seen_ids.add(tid)
+    for technology in catalog["technologies"]:
+        entry_errors, entry_actions = _validate_technology_entry(technology, domains, seen_ids, repo_root)
+        errors.extend(entry_errors)
+        covered_actions.update(entry_actions)
 
-        if tech.get("domain") not in domains:
-            errors.append(f"[{tid}] 알 수 없는 domain: {tech.get('domain')}")
-
-        if not tech.get("used_in"):
-            errors.append(f"[{tid}] used_in 최소 1건 필요")
-        for ref in tech.get("used_in", []):
-            rel = ref.get("path", "")
-            candidate = (repo_root / rel).resolve()
-            if not str(candidate).startswith(str(repo_root.resolve()) + "/"):
-                errors.append(f"[{tid}] 경로 탈출 차단: {rel}")
-            elif not candidate.exists():
-                errors.append(f"[{tid}] 존재하지 않는 코드 경로: {rel}")
-
-        if not tech.get("official_doc_topics"):
-            errors.append(f"[{tid}] official_doc_topics 최소 1건 필요")
-
-        oss_ref = str(tech.get("oss_ref", "")).strip()
-        if oss_ref.lower() in FORBIDDEN_MOVING_REFS:
-            errors.append(f"[{tid}] 움직이는 브랜치 참조 금지: oss_ref={oss_ref}")
-
-        for trace in tech.get("oss_traces", []):
-            url = str(trace.get("url", ""))
-            blob = GITHUB_BLOB_RE.match(url)
-            if blob and blob.group("ref").lower() in FORBIDDEN_MOVING_REFS:
-                errors.append(f"[{tid}] 움직이는 GitHub 퍼머링크 금지: {url}")
-
-        for action in tech.get("workflow_actions", []):
-            covered_actions.add(str(action))
-
-    actual_actions = _collect_workflow_actions(repo_root)
-    missing_actions = sorted(actual_actions - covered_actions)
-    for act in missing_actions:
-        errors.append(f"워크플로 액션 미추적: {act}")
+    missing_actions = sorted(_collect_workflow_actions(repo_root) - covered_actions)
+    errors.extend(f"워크플로 액션 미추적: {action}" for action in missing_actions)
     return errors
 
 
-def _render_overview(catalog: dict[str, Any]) -> str:
-    domains = catalog["domains"]
-    techs = catalog["technologies"]
-    by_domain: dict[str, list[dict[str, Any]]] = {d["id"]: [] for d in domains}
-    for t in techs:
-        by_domain[t["domain"]].append(t)
-
-    topic_count = sum(len(t["official_doc_topics"]) for t in techs)
-    trace_count = sum(len(t.get("oss_traces", [])) for t in techs)
-
+def _overview_header_lines(
+    catalog: dict[str, Any],
+    tech_count: int,
+    topic_count: int,
+    trace_count: int,
+) -> list[str]:
     lines = [
         "---",
         f"title: {catalog['overview_title']}",
@@ -177,28 +194,32 @@ def _render_overview(catalog: dict[str, Any]) -> str:
         "",
         "이 디렉터리는 `enclave-ssh-queue` 저장소에 적용된 전체 기술 스택을 **우리 코드 → 공식 문서 루트 → 공식 문서 세부 절 → 표준·오픈소스 고정 참조** 4단계로 추적하는 단일 정본 허브입니다.",
         "",
-        f"- **단일 정본 데이터**: [`catalog.json`](catalog.json) (총 **{len(techs)}종 기술** · 공식 문서 세부 절 **{topic_count}건** · 표준/오픈소스 고정 참조 **{trace_count}건**)",
+        f"- **단일 정본 데이터**: [`catalog.json`](catalog.json) (총 **{tech_count}종 기술** · 공식 문서 세부 절 **{topic_count}건** · 표준/오픈소스 고정 참조 **{trace_count}건**)",
         "- **자동 무결성 검증**: `python3 scripts/generate_tech_stack_docs.py --check` (로컬 코드 경로 실존 · 움직이는 브랜치 금지 · 워크플로 액션 커버리지 · 마크다운 1:1 일치)",
     ]
-    for rel in catalog.get("related_docs", []):
-        lines.append(f"- **연계 문서**: [{rel['label']}]({rel['path']})")
+    for related in catalog.get("related_docs", []):
+        lines.append(f"- **연계 문서**: [{related['label']}]({related['path']})")
+    return lines
 
-    lines.extend(
-        [
-            "",
-            "---",
-            "",
-            "## 1. 영역별 상세 추적 문서",
-            "",
-            "| 영역 문서 | 포함 기술 수 | 다루는 범위 |",
-            "| :--- | ---: | :--- |",
-        ]
-    )
-    for d in domains:
+
+def _overview_tables_lines(
+    domains: list[dict[str, Any]],
+    technologies: list[dict[str, Any]],
+    by_domain: dict[str, list[dict[str, Any]]],
+) -> list[str]:
+    lines = [
+        "",
+        "---",
+        "",
+        "## 1. 영역별 상세 추적 문서",
+        "",
+        "| 영역 문서 | 포함 기술 수 | 다루는 범위 |",
+        "| :--- | ---: | :--- |",
+    ]
+    for domain in domains:
         lines.append(
-            f"| [{d['title']}]({d['filename']}) | {len(by_domain[d['id']])} | {_escape_cell(d['summary'])} |"
+            f"| [{domain['title']}]({domain['filename']}) | {len(by_domain[domain['id']])} | {_escape_cell(domain['summary'])} |"
         )
-
     lines.extend(
         [
             "",
@@ -210,21 +231,36 @@ def _render_overview(catalog: dict[str, Any]) -> str:
             "| :--- | :--- | :--- | :--- | :--- | :--- |",
         ]
     )
-    domain_map = {d["id"]: d for d in domains}
-    for t in techs:
-        d = domain_map[t["domain"]]
-        slug = _anchor_slug(_tech_heading(t))
+    domain_map = {domain["id"]: domain for domain in domains}
+    for technology in technologies:
+        domain = domain_map[technology["domain"]]
+        slug = _anchor_slug(_tech_heading(technology))
         lines.append(
-            f"| {_escape_cell(d['title'])} | **{_escape_cell(t['name'])}** | `{_escape_cell(t['version'])}` | "
-            f"{_escape_cell(t['role'])} | [공식 문서]({t['official_doc_root']}) | "
-            f"[상세 추적]({d['filename']}#{slug}) |"
+            f"| {_escape_cell(domain['title'])} | **{_escape_cell(technology['name'])}** | `{_escape_cell(technology['version'])}` | "
+            f"{_escape_cell(technology['role'])} | [공식 문서]({technology['official_doc_root']}) | "
+            f"[상세 추적]({domain['filename']}#{slug}) |"
         )
     lines.append("")
+    return lines
+
+
+def _render_overview(catalog: dict[str, Any]) -> str:
+    domains = catalog["domains"]
+    technologies = catalog["technologies"]
+    by_domain: dict[str, list[dict[str, Any]]] = {domain["id"]: [] for domain in domains}
+    for technology in technologies:
+        by_domain[technology["domain"]].append(technology)
+
+    topic_count = sum(len(technology["official_doc_topics"]) for technology in technologies)
+    trace_count = sum(len(technology.get("oss_traces", [])) for technology in technologies)
+
+    lines = _overview_header_lines(catalog, len(technologies), topic_count, trace_count)
+    lines.extend(_overview_tables_lines(domains, technologies, by_domain))
     return "\n".join(lines)
 
 
-def _render_domain(catalog: dict[str, Any], domain: dict[str, Any], techs: list[dict[str, Any]]) -> str:
-    lines = [
+def _domain_header_lines(catalog: dict[str, Any], domain: dict[str, Any]) -> list[str]:
+    return [
         "---",
         f"title: enclave-ssh-queue 기술 스택 — {domain['title']}",
         f"description: '{domain['summary']}'",
@@ -249,54 +285,71 @@ def _render_domain(catalog: dict[str, Any], domain: dict[str, Any], techs: list[
         "",
     ]
 
-    for t in techs:
-        lines.extend(
-            [
-                "---",
-                "",
-                f"## {_tech_heading(t)}",
-                "",
-                f"- **분류**: {t['category']}",
-                f"- **역할**: {t['role']}",
-                f"- **공식 문서 루트**: [{t['official_doc_root']}]({t['official_doc_root']})",
-            ]
+
+def _render_technology_card_lines(technology: dict[str, Any]) -> list[str]:
+    lines = [
+        "---",
+        "",
+        f"## {_tech_heading(technology)}",
+        "",
+        f"- **분류**: {technology['category']}",
+        f"- **역할**: {technology['role']}",
+        f"- **공식 문서 루트**: [{technology['official_doc_root']}]({technology['official_doc_root']})",
+    ]
+    if technology.get("oss_repo"):
+        ref_label = f" (`{technology['oss_ref']}`)" if technology.get("oss_ref") else ""
+        lines.append(f"- **오픈소스 · 표준 저장소**: [{technology['oss_repo']}]({technology['oss_repo']}){ref_label}")
+    else:
+        lines.append(
+            f"- **소스 공개 경계**: `{technology['source_kind']}` (비공개 운영체제 시스템 프레임워크 — 공식 문서 및 규격 참조)"
         )
-        if t.get("oss_repo"):
-            ref_label = f" (`{t['oss_ref']}`)" if t.get("oss_ref") else ""
-            lines.append(f"- **오픈소스 · 표준 저장소**: [{t['oss_repo']}]({t['oss_repo']}){ref_label}")
-        else:
-            lines.append(f"- **소스 공개 경계**: `{t['source_kind']}` (비공개 운영체제 시스템 프레임워크 — 공식 문서 및 규격 참조)")
 
-        lines.extend(["", "### 1. 우리 코드 적용 지점", "", "| 경로 | 적용 내용 |", "| :--- | :--- |"])
-        for u in t["used_in"]:
-            lines.append(f"| [`{u['path']}`](../../{u['path']}) | {_escape_cell(u['note'])} |")
+    lines.extend(["", "### 1. 우리 코드 적용 지점", "", "| 경로 | 적용 내용 |", "| :--- | :--- |"])
+    for usage in technology["used_in"]:
+        lines.append(f"| [`{usage['path']}`](../../{usage['path']}) | {_escape_cell(usage['note'])} |")
 
-        lines.extend(["", "### 2. 공식 문서 세부 절 · 동작 원리", "", "| 주제 | 공식 문서 | 동작 원리 |", "| :--- | :--- | :--- |"])
-        for topic in t["official_doc_topics"]:
-            lines.append(
-                f"| {_escape_cell(topic['topic'])} | [링크]({topic['url']}) | {_escape_cell(topic['principle'])} |"
-            )
+    lines.extend(["", "### 2. 공식 문서 세부 절 · 동작 원리", "", "| 주제 | 공식 문서 | 동작 원리 |", "| :--- | :--- | :--- |"])
+    for topic in technology["official_doc_topics"]:
+        lines.append(f"| {_escape_cell(topic['topic'])} | [링크]({topic['url']}) | {_escape_cell(topic['principle'])} |")
 
-        traces = t.get("oss_traces", [])
-        if traces:
-            lines.extend(["", "### 3. 표준 · 오픈소스 고정 참조", "", "| 항목 | 고정 참조 | 근거 |", "| :--- | :--- | :--- |"])
-            for tr in traces:
-                lines.append(
-                    f"| {_escape_cell(tr['label'])} | [참조]({tr['url']}) | {_escape_cell(tr['note'])} |"
-                )
-        lines.append("")
+    traces = technology.get("oss_traces", [])
+    if traces:
+        lines.extend(["", "### 3. 표준 · 오픈소스 고정 참조", "", "| 항목 | 고정 참조 | 근거 |", "| :--- | :--- | :--- |"])
+        for trace in traces:
+            lines.append(f"| {_escape_cell(trace['label'])} | [참조]({trace['url']}) | {_escape_cell(trace['note'])} |")
+    lines.append("")
+    return lines
 
+
+def _render_domain(catalog: dict[str, Any], domain: dict[str, Any], technologies: list[dict[str, Any]]) -> str:
+    lines = _domain_header_lines(catalog, domain)
+    for technology in technologies:
+        lines.extend(_render_technology_card_lines(technology))
     return "\n".join(lines)
 
 
 def build_outputs(catalog: dict[str, Any]) -> dict[str, str]:
     outputs: dict[str, str] = {"README.md": _render_overview(catalog)}
-    by_domain: dict[str, list[dict[str, Any]]] = {d["id"]: [] for d in catalog["domains"]}
-    for t in catalog["technologies"]:
-        by_domain[t["domain"]].append(t)
-    for d in catalog["domains"]:
-        outputs[d["filename"]] = _render_domain(catalog, d, by_domain[d["id"]])
+    by_domain: dict[str, list[dict[str, Any]]] = {domain["id"]: [] for domain in catalog["domains"]}
+    for technology in catalog["technologies"]:
+        by_domain[technology["domain"]].append(technology)
+    for domain in catalog["domains"]:
+        outputs[domain["filename"]] = _render_domain(catalog, domain, by_domain[domain["id"]])
     return outputs
+
+
+def _check_outputs(out_dir: Path, outputs: dict[str, str], tech_count: int) -> int:
+    mismatches = [
+        str((out_dir / filename).relative_to(REPO_ROOT))
+        for filename, expected in outputs.items()
+        if not (out_dir / filename).is_file() or (out_dir / filename).read_text(encoding="utf-8") != expected
+    ]
+    if mismatches:
+        for mismatch in mismatches:
+            sys.stderr.write(f"[tech-stack DRIFT] {mismatch}\n")
+        return 1
+    print(f"[tech-stack PASS] technologies={tech_count} files={len(outputs)} drift=0")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -309,34 +362,18 @@ def main(argv: list[str] | None = None) -> int:
     catalog = json.loads(args.catalog.read_text(encoding="utf-8"))
     errors = validate_catalog(catalog, REPO_ROOT)
     if errors:
-        for err in errors:
-            sys.stderr.write(f"[tech-stack ERROR] {err}\n")
+        for error in errors:
+            sys.stderr.write(f"[tech-stack ERROR] {error}\n")
         return 1
 
     outputs = build_outputs(catalog)
     if args.check:
-        mismatches: list[str] = []
-        for filename, expected in outputs.items():
-            path = args.out_dir / filename
-            if not path.is_file() or path.read_text(encoding="utf-8") != expected:
-                mismatches.append(str(path.relative_to(REPO_ROOT)))
-        if mismatches:
-            for m in mismatches:
-                sys.stderr.write(f"[tech-stack DRIFT] {m}\n")
-            return 1
-        print(
-            f"[tech-stack PASS] technologies={len(catalog['technologies'])} "
-            f"files={len(outputs)} drift=0"
-        )
-        return 0
+        return _check_outputs(args.out_dir, outputs, len(catalog["technologies"]))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for filename, content in outputs.items():
         (args.out_dir / filename).write_text(content, encoding="utf-8")
-    print(
-        f"[tech-stack GENERATED] technologies={len(catalog['technologies'])} "
-        f"files={len(outputs)}"
-    )
+    print(f"[tech-stack GENERATED] technologies={len(catalog['technologies'])} files={len(outputs)}")
     return 0
 
 

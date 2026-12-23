@@ -1,64 +1,35 @@
 // ---
 // title: PeerProcessInspector
-// description: macOS 커널 프로세스 검사기 (요청 개요·명령·작업 폴더·세션 ID·iTerm2 터미널 창 이름 추출)
+// description: macOS 피어 프로세스 조상 체인 검사 및 세션·터미널 컨텍스트 조립기
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
 // updated_date: '2026-12-23'
 // ---
-// [왜] 여러 터미널 창과 AI 세션이 동시에 서명을 요청할 때 아웃박스 카드에 요청 개요(무슨 명령·어느 저장소),
-//   세션 ID, 터미널 창 이름을 함께 보여 주어야 사용자가 안심하고 클릭 승인·거절을 결정할 수 있다.
-// [동작] LOCAL_PEERPID부터 조상 프로세스 체인을 따라 KERN_PROCARGS2·PROC_PIDVNODEPATHINFO·PROC_PIDTBSDINFO를 읽어
-//   명령·작업 디렉터리·세션 ID·창 좌표를 추출하고, 채팅 로그를 읽지 않고 불변 Git 메타데이터로만 1줄 요약을 조립한다.
+// [왜] 여러 터미널 창과 AI 세션이 동시에 서명을 요청할 때 아웃박스 카드에 호출 프로세스·명령·작업 폴더·
+//   세션 ID·터미널 창 정보를 표시해 사용자가 승인 대상을 즉시 식별할 수 있게 해야 한다.
+// [동작] LOCAL_PEERPID부터 최대 10단계 조상 프로세스를 순회해 PeerProcessInfo와 PeerSessionContext를 구성한다.
 // [확인] Tests/EnclaveSSHQueueCoreTests의 실제 유닉스 소켓 검사·KERN_PROCARGS2 파서·세션 요약 테스트로 검증한다.
-// [한계] 타 사용자 프로세스나 샌드박스 격리 프로세스의 KERN_PROCARGS2·iTerm2 자동화가 거부되면 안전한 기본값으로 폴백한다.
+// [한계] Darwin 저수준 커널 조회와 iTerm2 AppleScript 조회는 PeerKernelProbes 확장이 담당한다.
 
 import Darwin
 import Foundation
 
-public struct PeerSessionContext: Equatable, Sendable {
-    public let callerKind: String
-    public let sessionID: String
-    public let terminalWindow: String
-    public let workingDirectory: String
-    public let commandSummary: String
-    public let itermSessionUUID: String?
-    public let ttyName: String
-    public let reasonSummary: String
-    public let contextLinkURL: String
-    public let sessionLinkURL: String
-
-    public init(
-        callerKind: String = "로컬 프로세스",
-        sessionID: String = "",
-        terminalWindow: String = "",
-        workingDirectory: String = "",
-        commandSummary: String = "",
-        itermSessionUUID: String? = nil,
-        ttyName: String = "",
-        reasonSummary: String = "",
-        contextLinkURL: String = "",
-        sessionLinkURL: String = ""
-    ) {
-        self.callerKind = callerKind
-        self.sessionID = sessionID
-        self.terminalWindow = terminalWindow
-        self.workingDirectory = workingDirectory
-        self.commandSummary = commandSummary
-        self.itermSessionUUID = itermSessionUUID
-        self.ttyName = ttyName
-        self.reasonSummary = reasonSummary
-        self.contextLinkURL = contextLinkURL
-        self.sessionLinkURL = sessionLinkURL
-    }
-}
-
 public enum PeerProcessInspector {
-    private static let solLocal: Int32 = 0
-    private static let localPeerPID: Int32 = 0x002
-    private static let maxPathSize = 4096
+    internal static let solLocal: Int32 = 0
+    internal static let localPeerPID: Int32 = 0x002
+    internal static let maxPathSize = 4096
     private static let maxAncestorDepth = 10
+
+    private struct AncestorProcessSnapshot {
+        var mergedEnv: [String: String] = [:]
+        var bestCommand: String = ""
+        var bestCWD: String = ""
+        var gitDashCPath: String = ""
+        var bestTTY: String = ""
+        var ancestorNames: [String] = []
+    }
 
     public static func inspect(socketFD: Int32) -> PeerProcessInfo {
         var pid: pid_t = 0
@@ -81,17 +52,7 @@ public enum PeerProcessInspector {
             ? "pid-\(pid)"
             : URL(fileURLWithPath: execPath).lastPathComponent
 
-        var parentSummary = ""
-        if let ppid = bsdInfo(of: pid)?.ppid, ppid > 1 {
-            let parentPath = executablePath(for: ppid)
-            if !parentPath.isEmpty {
-                let parentName = URL(fileURLWithPath: parentPath).lastPathComponent
-                parentSummary = "\(parentName) (PID \(ppid))"
-            } else {
-                parentSummary = "PID \(ppid)"
-            }
-        }
-
+        let parentSummary = resolveParentSummary(for: pid)
         let context = extractSessionContext(startingAt: pid)
         return PeerProcessInfo(
             pid: pid,
@@ -102,780 +63,249 @@ public enum PeerProcessInspector {
         )
     }
 
-    /// Parses raw macOS `KERN_PROCARGS2` buffer into (argv, envDict). Pure function for deterministic unit tests.
-    public static func parseProcArgs2(_ raw: Data) -> (argv: [String], env: [String: String]) {
-        guard raw.count >= 4 else { return ([], [:]) }
-        let argc = raw.withUnsafeBytes { buf -> Int in
-            Int(buf.loadUnaligned(as: Int32.self))
-        }
-        guard argc >= 0, argc <= 4096 else { return ([], [:]) }
-
-        let bytes = Array(raw)
-        var idx = 4
-        // 1) Skip exec_path C-string
-        while idx < bytes.count, bytes[idx] != 0 { idx += 1 }
-        // 2) Skip trailing NUL padding after exec_path
-        while idx < bytes.count, bytes[idx] == 0 { idx += 1 }
-
-        // 3) Read argc argv strings
-        var argv: [String] = []
-        argv.reserveCapacity(min(argc, 64))
-        for _ in 0 ..< argc {
-            guard idx < bytes.count else { break }
-            let start = idx
-            while idx < bytes.count, bytes[idx] != 0 { idx += 1 }
-            let str = String(decoding: bytes[start ..< idx], as: UTF8.self)
-            argv.append(str)
-            if idx < bytes.count { idx += 1 }
-        }
-
-        // 4) Read environment KEY=VALUE strings until empty or buffer end
-        var env: [String: String] = [:]
-        while idx < bytes.count {
-            if bytes[idx] == 0 {
-                idx += 1
-                continue
-            }
-            let start = idx
-            while idx < bytes.count, bytes[idx] != 0 { idx += 1 }
-            let entry = String(decoding: bytes[start ..< idx], as: UTF8.self)
-            if let eq = entry.firstIndex(of: "=") {
-                let key = String(entry[..<eq])
-                let val = String(entry[entry.index(after: eq)...])
-                if !key.isEmpty {
-                    env[key] = val
-                }
-            }
-            if idx < bytes.count { idx += 1 }
-        }
-
-        return (argv, env)
-    }
-
     /// Formats an iTerm2 `w0t1p0:UUID` session string into a readable window coordinate and UUID.
     public static func parseITermSessionID(_ raw: String) -> (windowCoord: String?, uuid: String?) {
         let parts = raw.split(separator: ":", maxSplits: 1).map(String.init)
         guard !parts.isEmpty else { return (nil, nil) }
         let prefix = parts[0]
         let uuid = parts.count > 1 ? parts[1] : nil
-        // Match w<win>t<tab>p<pane>
         let pattern = #"^w(\d+)t(\d+)p(\d+)$"#
-        if let regex = try? NSRegularExpression(pattern: pattern),
-           let match = regex.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix)),
-           let wRange = Range(match.range(at: 1), in: prefix),
-           let tRange = Range(match.range(at: 2), in: prefix),
-           let pRange = Range(match.range(at: 3), in: prefix)
-        {
-            let w = Int(prefix[wRange]).map { $0 + 1 } ?? 1
-            let t = Int(prefix[tRange]).map { $0 + 1 } ?? 1
-            let p = Int(prefix[pRange]).map { $0 + 1 } ?? 1
-            let panePart = p > 1 ? " · 분할 #\(p)" : ""
-            return ("창 #\(w) · 탭 #\(t)\(panePart)", uuid)
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix)),
+              let windowRange = Range(match.range(at: 1), in: prefix),
+              let tabRange = Range(match.range(at: 2), in: prefix),
+              let paneRange = Range(match.range(at: 3), in: prefix)
+        else {
+            return (nil, uuid)
         }
-        return (nil, uuid)
+        let windowNumber = Int(prefix[windowRange]).map { $0 + 1 } ?? 1
+        let tabNumber = Int(prefix[tabRange]).map { $0 + 1 } ?? 1
+        let paneNumber = Int(prefix[paneRange]).map { $0 + 1 } ?? 1
+        let paneSuffix = paneNumber > 1 ? " · 분할 #\(paneNumber)" : ""
+        return ("창 #\(windowNumber) · 탭 #\(tabNumber)\(paneSuffix)", uuid)
     }
 
-    /// Best-effort bounded-timeout lookup of live iTerm2 window & tab title via AppleScript.
-    /// Returns nil silently if iTerm2 automation permission is denied or times out.
-    public static func resolveITerm2WindowTitle(sessionUUID: String, timeoutSeconds: TimeInterval = 0.35) -> String? {
-        guard !sessionUUID.isEmpty,
-              sessionUUID.range(of: #"^[A-Za-z0-9-]+$"#, options: .regularExpression) != nil
-        else { return nil }
-        guard !ITermTitleCircuitBreaker.shared.isTripped else { return nil }
-
-        let script = """
-        tell application id "com.googlecode.iterm2"
-            repeat with w in windows
-                set wName to name of w
-                repeat with t in tabs of w
-                    repeat with s in sessions of t
-                        if (unique ID of s as text) is "\(sessionUUID)" then
-                            set sName to name of s
-                            return wName & " ||| " & sName
-                        end if
-                    end repeat
-                end repeat
-            end repeat
-        end tell
-        return ""
-        """
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", script]
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        do {
-            try proc.run()
-        } catch {
-            ITermTitleCircuitBreaker.shared.recordFailure()
-            return nil
-        }
-
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while proc.isRunning && Date() < deadline {
-            usleep(10_000)
-        }
-        if proc.isRunning {
-            proc.terminate()
-            ITermTitleCircuitBreaker.shared.recordFailure()
-            return nil
-        }
-
-        guard proc.terminationStatus == 0 else {
-            // Permission denied (-1743) or app unavailable: trip circuit breaker briefly so we never stall or spam prompts.
-            ITermTitleCircuitBreaker.shared.recordFailure()
-            return nil
-        }
-
-        let out = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !out.isEmpty else { return nil }
-        ITermTitleCircuitBreaker.shared.recordSuccess()
-
-        let pieces = out.components(separatedBy: " ||| ")
-        let winTitle = pieces.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let sessTitle = pieces.count > 1 ? pieces[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        if !winTitle.isEmpty && !sessTitle.isEmpty && winTitle != sessTitle {
-            return "\(winTitle) / \(sessTitle)"
-        }
-        return !winTitle.isEmpty ? winTitle : (!sessTitle.isEmpty ? sessTitle : nil)
+    private static func resolveParentSummary(for pid: pid_t) -> String {
+        guard let parentPID = bsdInfo(of: pid)?.ppid, parentPID > 1 else { return "" }
+        let parentPath = executablePath(for: parentPID)
+        guard !parentPath.isEmpty else { return "PID \(parentPID)" }
+        let parentName = URL(fileURLWithPath: parentPath).lastPathComponent
+        return "\(parentName) (PID \(parentPID))"
     }
 
     private static func extractSessionContext(startingAt startPID: pid_t) -> PeerSessionContext {
-        var mergedEnv: [String: String] = [:]
-        var bestCommand = ""
-        var bestCWD = ""
-        var gitDashCPath = ""
-        var bestTTY = ""
-        var ancestorNames: [String] = []
-
-        var currentPID = startPID
-        var visited: Set<pid_t> = []
-
-        for _ in 0 ..< maxAncestorDepth {
-            guard currentPID > 1, !visited.contains(currentPID) else { break }
-            visited.insert(currentPID)
-
-            let info = bsdInfo(of: currentPID)
-            if bestTTY.isEmpty, let tty = info?.ttyName, !tty.isEmpty {
-                bestTTY = tty
-            }
-
-            let path = executablePath(for: currentPID)
-            let name = path.isEmpty ? "" : URL(fileURLWithPath: path).lastPathComponent
-            if !name.isEmpty {
-                ancestorNames.append(name)
-            }
-
-            if bestCWD.isEmpty, let cwd = currentWorkingDirectory(of: currentPID), !cwd.isEmpty {
-                bestCWD = cwd
-            }
-
-            if let raw = readProcArgs2(pid: currentPID) {
-                let (argv, env) = parseProcArgs2(raw)
-                // Keep closest process's env values first, fill missing keys from parents.
-                for (k, v) in env where mergedEnv[k] == nil {
-                    mergedEnv[k] = v
-                }
-                if gitDashCPath.isEmpty, let extractedRepo = extractGitDashCPath(argv: argv) {
-                    gitDashCPath = extractedRepo
-                }
-                if bestCommand.isEmpty || isHigherPriorityCommand(candidateName: name, currentBest: bestCommand) {
-                    let summarized = summarizeCommand(argv: argv, fallbackName: name)
-                    if !summarized.isEmpty {
-                        bestCommand = summarized
-                    }
-                }
-            }
-
-            guard let ppid = info?.ppid, ppid > 1 else { break }
-            currentPID = ppid
-        }
-
-        if bestCWD.isEmpty, let pwd = mergedEnv["PWD"] {
-            bestCWD = pwd
-        }
-        let effectiveRepoCWD: String
-        if !gitDashCPath.isEmpty {
-            if gitDashCPath.hasPrefix("/") {
-                effectiveRepoCWD = gitDashCPath
-            } else if !bestCWD.isEmpty {
-                effectiveRepoCWD = URL(fileURLWithPath: bestCWD)
-                    .appendingPathComponent(gitDashCPath)
-                    .standardizedFileURL.path
-            } else {
-                effectiveRepoCWD = gitDashCPath
-            }
-        } else {
-            effectiveRepoCWD = bestCWD
-        }
+        let ancestorSnapshot = collectAncestorProcessSnapshot(startingAt: startPID)
+        let mergedEnv = ancestorSnapshot.mergedEnv
+        let effectiveRepoCWD = resolveEffectiveRepositoryDirectory(
+            gitDashCPath: ancestorSnapshot.gitDashCPath,
+            workingDirectory: ancestorSnapshot.bestCWD.isEmpty ? (mergedEnv["PWD"] ?? "") : ancestorSnapshot.bestCWD
+        )
         let shortCWD = shortenHomePath(effectiveRepoCWD)
+        let callerKind = detectCallerKind(env: mergedEnv, ancestorNames: ancestorSnapshot.ancestorNames)
 
-        // Identify caller kind (Antigravity / Claude Code / Human terminal)
-        let callerKind: String
-        if let aiAgent = mergedEnv["AI_AGENT"], !aiAgent.isEmpty {
-            callerKind = aiAgent == "antigravity_agy" ? "Antigravity" : aiAgent
-        } else if mergedEnv["ANTIGRAVITY_CONVERSATION_ID"] != nil || ancestorNames.contains("agy") {
-            callerKind = "Antigravity"
-        } else if mergedEnv["CLAUDE_SESSION_ID"] != nil || mergedEnv["CLAUDECODE"] != nil || ancestorNames.contains("claude") {
-            callerKind = "Claude Code"
-        } else {
-            callerKind = "사람 터미널"
-        }
-
-        // Session ID priority: AI conversation/session ID -> iTerm session -> Term session -> tmux -> TTY -> PID
         let itermRaw = mergedEnv["ITERM_SESSION_ID"] ?? mergedEnv["TERM_SESSION_ID"] ?? ""
         let (itermCoord, itermUUID) = parseITermSessionID(itermRaw)
-
         let agyConversationID = mergedEnv["ANTIGRAVITY_CONVERSATION_ID"] ?? ""
         let claudeSessionID = mergedEnv["CLAUDE_SESSION_ID"] ?? ""
 
-        let sessionID: String
-        if !agyConversationID.isEmpty {
-            sessionID = "agy:\(agyConversationID.prefix(8))"
-        } else if !claudeSessionID.isEmpty {
-            sessionID = "claude:\(claudeSessionID.prefix(8))"
-        } else if let itermUUID, !itermUUID.isEmpty {
-            let prefix = itermRaw.split(separator: ":").first.map(String.init) ?? "iterm"
-            sessionID = "\(prefix):\(itermUUID.prefix(8))"
-        } else if let tmuxPane = mergedEnv["TMUX_PANE"], !tmuxPane.isEmpty {
-            sessionID = "tmux:\(tmuxPane)"
-        } else if !bestTTY.isEmpty {
-            sessionID = "tty:\(bestTTY)"
-        } else {
-            sessionID = "pid:\(startPID)"
-        }
+        let sessionID = resolveSessionIdentifier(
+            agyConversationID: agyConversationID,
+            claudeSessionID: claudeSessionID,
+            itermRaw: itermRaw,
+            itermUUID: itermUUID,
+            tmuxPane: mergedEnv["TMUX_PANE"] ?? "",
+            ttyName: ancestorSnapshot.bestTTY,
+            startPID: startPID
+        )
+        let terminalWindow = buildTerminalWindowLabel(
+            env: mergedEnv,
+            itermRaw: itermRaw,
+            itermCoord: itermCoord,
+            ancestorNames: ancestorSnapshot.ancestorNames,
+            ttyName: ancestorSnapshot.bestTTY
+        )
 
-        // Terminal window label (immediate kernel-backed baseline; iTerm2 live title enriched asynchronously)
-        let termProgram = mergedEnv["TERM_PROGRAM"] ?? ""
-        let profile = mergedEnv["ITERM_PROFILE"] ?? ""
-        let customTitle = mergedEnv["ENCLAVE_TERM_TITLE"] ?? mergedEnv["TERM_WINDOW_TITLE"] ?? ""
-
-        var termParts: [String] = []
-        if termProgram == "iTerm.app" || !itermRaw.isEmpty {
-            termParts.append("iTerm2")
-            if let itermCoord { termParts.append(itermCoord) }
-        } else if !termProgram.isEmpty {
-            termParts.append(termProgram)
-        } else if let termApp = ancestorNames.first(where: { ["iTerm2", "Terminal", "Ghostty", "WezTerm", "Code", "Cursor"].contains($0) }) {
-            termParts.append(termApp)
-        } else {
-            termParts.append("터미널")
-        }
-        if !customTitle.isEmpty {
-            termParts.append("\"\(customTitle)\"")
-        } else if !profile.isEmpty {
-            termParts.append("[\(profile)]")
-        }
-        if !bestTTY.isEmpty {
-            termParts.append("(\(bestTTY))")
-        }
-        let terminalWindow = termParts.joined(separator: " ")
-
-        // Resolve 1-line approval reason summary + clickable repository/session links (pure local file I/O, <2ms).
-        // Security boundary (Plan C): never scrape plaintext chat transcripts or trust caller-supplied reason overrides.
-        let homeURL = FileManager.default.homeDirectoryForCurrentUser
-        let gitCtx = resolveGitContext(workingDirectory: effectiveRepoCWD)
-        var sessionLinkURL = ""
-        if !agyConversationID.isEmpty {
-            let agy = resolveAntigravitySessionContext(conversationID: agyConversationID, homeDirectory: homeURL)
-            sessionLinkURL = agy.transcriptURL
-        } else if !claudeSessionID.isEmpty {
-            let claude = resolveClaudeSessionContext(
-                sessionID: claudeSessionID,
-                workingDirectory: effectiveRepoCWD,
-                homeDirectory: homeURL
-            )
-            sessionLinkURL = claude.transcriptURL
-        }
-
+        let gitContext = resolveGitContext(workingDirectory: effectiveRepoCWD)
+        let sessionLinkURL = resolveSessionTranscriptLink(
+            agyConversationID: agyConversationID,
+            claudeSessionID: claudeSessionID,
+            workingDirectory: effectiveRepoCWD
+        )
         let explicitLink = sanitizeLinkURL(mergedEnv["ENCLAVE_SSH_QUEUE_LINK"] ?? "")
         let reasonSummary = buildReasonSummary(
             explicitReason: "",
             llmPrompt: "",
-            gitRepo: gitCtx.repoLabel,
-            gitBranch: gitCtx.branch,
-            gitCommit: gitCtx.latestCommitSubject,
-            commandSummary: bestCommand
+            gitRepo: gitContext.repoLabel,
+            gitBranch: gitContext.branch,
+            gitCommit: gitContext.latestCommitSubject,
+            commandSummary: ancestorSnapshot.bestCommand
         )
-        let contextLinkURL: String
-        if !explicitLink.isEmpty {
-            contextLinkURL = explicitLink
-        } else if !gitCtx.remoteWebURL.isEmpty {
-            contextLinkURL = gitCtx.remoteWebURL
-        } else {
-            contextLinkURL = sessionLinkURL
-        }
+        let contextLinkURL = !explicitLink.isEmpty
+            ? explicitLink
+            : (!gitContext.remoteWebURL.isEmpty ? gitContext.remoteWebURL : sessionLinkURL)
 
         return PeerSessionContext(
             callerKind: callerKind,
             sessionID: sessionID,
             terminalWindow: terminalWindow,
             workingDirectory: shortCWD,
-            commandSummary: bestCommand,
+            commandSummary: ancestorSnapshot.bestCommand,
             itermSessionUUID: itermUUID,
-            ttyName: bestTTY,
+            ttyName: ancestorSnapshot.bestTTY,
             reasonSummary: reasonSummary,
             contextLinkURL: contextLinkURL,
             sessionLinkURL: sessionLinkURL
         )
     }
 
-    // MARK: - Reason Summary & Clickable Context Links (Pure Testable Helpers)
+    private static func collectAncestorProcessSnapshot(startingAt startPID: pid_t) -> AncestorProcessSnapshot {
+        var snapshot = AncestorProcessSnapshot()
+        var currentPID = startPID
+        var visitedPIDs: Set<pid_t> = []
 
-    public struct GitRepoContext: Equatable, Sendable {
-        public let repoLabel: String
-        public let branch: String
-        public let remoteWebURL: String
-        public let latestCommitSubject: String
-    }
+        for _ in 0 ..< maxAncestorDepth {
+            guard currentPID > 1, !visitedPIDs.contains(currentPID) else { break }
+            visitedPIDs.insert(currentPID)
 
-    /// Validates that a URL uses an allowlisted safe scheme (`https`, `http`, `file`) and has no control chars.
-    public static func sanitizeLinkURL(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !trimmed.contains("\n"),
-              !trimmed.contains("\r"),
-              let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              ["https", "http", "file"].contains(scheme)
-        else { return "" }
-        return trimmed
-    }
-
-    /// Converts common Git SSH/HTTPS remote URLs into a safe browsable HTTPS URL.
-    public static func remoteToWebURL(_ remoteURL: String, branch: String = "") -> String {
-        let trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        var base = ""
-        if trimmed.hasPrefix("git@"), let colon = trimmed.firstIndex(of: ":") {
-            let host = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 4)..<colon])
-            var path = String(trimmed[trimmed.index(after: colon)...])
-            if path.hasSuffix(".git") { path = String(path.dropLast(4)) }
-            if !host.isEmpty && !path.isEmpty {
-                base = "https://\(host)/\(path)"
+            let info = bsdInfo(of: currentPID)
+            if snapshot.bestTTY.isEmpty, let tty = info?.ttyName, !tty.isEmpty {
+                snapshot.bestTTY = tty
             }
-        } else if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
-            base = trimmed.hasSuffix(".git") ? String(trimmed.dropLast(4)) : trimmed
-        } else if trimmed.hasPrefix("ssh://git@") {
-            let rest = String(trimmed.dropFirst("ssh://git@".count))
-            base = "https://" + (rest.hasSuffix(".git") ? String(rest.dropLast(4)) : rest)
+
+            let execPath = executablePath(for: currentPID)
+            let execName = execPath.isEmpty ? "" : URL(fileURLWithPath: execPath).lastPathComponent
+            if !execName.isEmpty {
+                snapshot.ancestorNames.append(execName)
+            }
+            if snapshot.bestCWD.isEmpty, let cwd = currentWorkingDirectory(of: currentPID), !cwd.isEmpty {
+                snapshot.bestCWD = cwd
+            }
+            mergeProcArgsSnapshot(pid: currentPID, executableName: execName, into: &snapshot)
+
+            guard let parentPID = info?.ppid, parentPID > 1 else { break }
+            currentPID = parentPID
         }
-        guard !base.isEmpty else { return "" }
-        let safeBase = sanitizeLinkURL(base)
-        guard !safeBase.isEmpty else { return "" }
-        if !branch.isEmpty && !branch.contains(" ") && !branch.contains("..") {
-            return "\(safeBase)/tree/\(branch)"
-        }
-        return safeBase
+        return snapshot
     }
 
-    /// Reads `.git/HEAD`, `.git/config`, and `.git/logs/HEAD` tail with zero subprocesses.
-    public static func resolveGitContext(workingDirectory: String) -> GitRepoContext {
-        guard !workingDirectory.isEmpty else {
-            return GitRepoContext(repoLabel: "", branch: "", remoteWebURL: "", latestCommitSubject: "")
+    private static func mergeProcArgsSnapshot(
+        pid: pid_t,
+        executableName: String,
+        into snapshot: inout AncestorProcessSnapshot
+    ) {
+        guard let rawArgs = readProcArgs2(pid: pid) else { return }
+        let (argv, env) = parseProcArgs2(rawArgs)
+        for (key, value) in env where snapshot.mergedEnv[key] == nil {
+            snapshot.mergedEnv[key] = value
         }
-        guard let (repoRoot, gitDir) = locateGitDirectory(startingAt: URL(fileURLWithPath: workingDirectory)) else {
-            return GitRepoContext(repoLabel: "", branch: "", remoteWebURL: "", latestCommitSubject: "")
+        if snapshot.gitDashCPath.isEmpty, let extractedRepo = extractGitDashCPath(argv: argv) {
+            snapshot.gitDashCPath = extractedRepo
         }
-        let repoLabel = repoRoot.lastPathComponent
-
-        var branch = ""
-        if let headText = try? String(contentsOf: gitDir.appendingPathComponent("HEAD"), encoding: .utf8) {
-            let line = headText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.hasPrefix("ref: refs/heads/") {
-                branch = String(line.dropFirst("ref: refs/heads/".count))
-            } else if line.count >= 7 {
-                branch = String(line.prefix(7))
-            }
-        }
-
-        // For linked worktrees, config lives in commondir if present.
-        let configDir: URL
-        if let commonRel = try? String(contentsOf: gitDir.appendingPathComponent("commondir"), encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !commonRel.isEmpty
+        if snapshot.bestCommand.isEmpty
+            || isHigherPriorityCommand(candidateName: executableName, currentBest: snapshot.bestCommand)
         {
-            configDir = gitDir.appendingPathComponent(commonRel).standardizedFileURL
-        } else {
-            configDir = gitDir
-        }
-
-        var remoteWebURL = ""
-        if let cfgText = try? String(contentsOf: configDir.appendingPathComponent("config"), encoding: .utf8) {
-            let originURL = parseOriginRemoteURL(gitConfigText: cfgText)
-            remoteWebURL = remoteToWebURL(originURL, branch: branch)
-        }
-
-        let latestCommit = parseLatestCommitFromReflog(
-            reflogURL: gitDir.appendingPathComponent("logs/HEAD")
-        )
-        return GitRepoContext(
-            repoLabel: repoLabel,
-            branch: branch,
-            remoteWebURL: remoteWebURL,
-            latestCommitSubject: latestCommit
-        )
-    }
-
-    /// Resolves Antigravity's local `transcript.jsonl` file link with path-traversal protection.
-    /// Never reads or extracts plaintext user chat prompts (`promptSummary` is always empty).
-    public static func resolveAntigravitySessionContext(
-        conversationID: String,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) -> (promptSummary: String, transcriptURL: String) {
-        guard isSafeSessionToken(conversationID) else { return ("", "") }
-        let logURL = homeDirectory
-            .appendingPathComponent(".gemini/antigravity-cli/brain", isDirectory: true)
-            .appendingPathComponent(conversationID, isDirectory: true)
-            .appendingPathComponent(".system_generated/logs/transcript.jsonl")
-        guard FileManager.default.fileExists(atPath: logURL.path) else { return ("", "") }
-        return ("", logURL.absoluteString)
-    }
-
-    /// Resolves Claude Code's local session `.jsonl` file link with path-traversal protection.
-    /// Never reads or extracts plaintext user chat prompts (`promptSummary` is always empty).
-    public static func resolveClaudeSessionContext(
-        sessionID: String,
-        workingDirectory: String = "",
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) -> (promptSummary: String, transcriptURL: String) {
-        guard isSafeSessionToken(sessionID) else { return ("", "") }
-        let projectsRoot = homeDirectory.appendingPathComponent(".claude/projects", isDirectory: true)
-        var candidateURL: URL?
-
-        if !workingDirectory.isEmpty {
-            let encoded = workingDirectory
-                .replacingOccurrences(of: "/", with: "-")
-                .replacingOccurrences(of: "_", with: "-")
-            let direct = projectsRoot
-                .appendingPathComponent(encoded, isDirectory: true)
-                .appendingPathComponent("\(sessionID).jsonl")
-            if FileManager.default.fileExists(atPath: direct.path) {
-                candidateURL = direct
+            let summarized = summarizeCommand(argv: argv, fallbackName: executableName)
+            if !summarized.isEmpty {
+                snapshot.bestCommand = summarized
             }
         }
-        if candidateURL == nil,
-           let dirs = try? FileManager.default.contentsOfDirectory(
-               at: projectsRoot,
-               includingPropertiesForKeys: nil,
-               options: [.skipsHiddenFiles]
-           )
-        {
-            for dir in dirs.prefix(64) {
-                let probe = dir.appendingPathComponent("\(sessionID).jsonl")
-                if FileManager.default.fileExists(atPath: probe.path) {
-                    candidateURL = probe
-                    break
-                }
-            }
-        }
-        guard let logURL = candidateURL else { return ("", "") }
-        return ("", logURL.absoluteString)
     }
 
-    /// Composes a strictly deterministic 1-line Git approval summary (zero LLM, ignores plaintext chat prompts
-    /// and untrusted caller-supplied reasons).
-    public static func buildReasonSummary(
-        explicitReason _: String = "",
-        llmPrompt _: String = "",
-        gitRepo: String,
-        gitBranch: String,
-        gitCommit: String,
-        commandSummary: String,
-        blastRadius: BlastRadiusReport? = nil
+    private static func resolveEffectiveRepositoryDirectory(gitDashCPath: String, workingDirectory: String) -> String {
+        guard !gitDashCPath.isEmpty else { return workingDirectory }
+        if gitDashCPath.hasPrefix("/") {
+            return gitDashCPath
+        }
+        guard !workingDirectory.isEmpty else { return gitDashCPath }
+        return URL(fileURLWithPath: workingDirectory)
+            .appendingPathComponent(gitDashCPath)
+            .standardizedFileURL.path
+    }
+
+    private static func detectCallerKind(env: [String: String], ancestorNames: [String]) -> String {
+        if let aiAgent = env["AI_AGENT"], !aiAgent.isEmpty {
+            return aiAgent == "antigravity_agy" ? "Antigravity" : aiAgent
+        }
+        if env["ANTIGRAVITY_CONVERSATION_ID"] != nil || ancestorNames.contains("agy") {
+            return "Antigravity"
+        }
+        if env["CLAUDE_SESSION_ID"] != nil || env["CLAUDECODE"] != nil || ancestorNames.contains("claude") {
+            return "Claude Code"
+        }
+        return "사람 터미널"
+    }
+
+    private static func resolveSessionIdentifier(
+        agyConversationID: String,
+        claudeSessionID: String,
+        itermRaw: String,
+        itermUUID: String?,
+        tmuxPane: String,
+        ttyName: String,
+        startPID: pid_t
     ) -> String {
-        let repoPart: String
-        if !gitRepo.isEmpty && !gitBranch.isEmpty {
-            repoPart = "\(gitRepo) (\(gitBranch))"
+        if !agyConversationID.isEmpty { return "agy:\(agyConversationID.prefix(8))" }
+        if !claudeSessionID.isEmpty { return "claude:\(claudeSessionID.prefix(8))" }
+        if let itermUUID, !itermUUID.isEmpty {
+            let prefix = itermRaw.split(separator: ":").first.map(String.init) ?? "iterm"
+            return "\(prefix):\(itermUUID.prefix(8))"
+        }
+        if !tmuxPane.isEmpty { return "tmux:\(tmuxPane)" }
+        if !ttyName.isEmpty { return "tty:\(ttyName)" }
+        return "pid:\(startPID)"
+    }
+
+    private static func buildTerminalWindowLabel(
+        env: [String: String],
+        itermRaw: String,
+        itermCoord: String?,
+        ancestorNames: [String],
+        ttyName: String
+    ) -> String {
+        let termProgram = env["TERM_PROGRAM"] ?? ""
+        let profile = env["ITERM_PROFILE"] ?? ""
+        let customTitle = env["ENCLAVE_TERM_TITLE"] ?? env["TERM_WINDOW_TITLE"] ?? ""
+
+        var parts: [String] = []
+        if termProgram == "iTerm.app" || !itermRaw.isEmpty {
+            parts.append("iTerm2")
+            if let itermCoord { parts.append(itermCoord) }
+        } else if !termProgram.isEmpty {
+            parts.append(termProgram)
+        } else if let knownApp = ancestorNames.first(where: {
+            ["iTerm2", "Terminal", "Ghostty", "WezTerm", "Code", "Cursor"].contains($0)
+        }) {
+            parts.append(knownApp)
         } else {
-            repoPart = gitRepo
+            parts.append("터미널")
         }
-
-        var summaryParts: [String] = []
-        if !repoPart.isEmpty {
-            summaryParts.append(repoPart)
+        if !customTitle.isEmpty {
+            parts.append("\"\(customTitle)\"")
+        } else if !profile.isEmpty {
+            parts.append("[\(profile)]")
         }
-        if !gitCommit.isEmpty {
-            summaryParts.append(gitCommit)
-        } else if !commandSummary.isEmpty {
-            summaryParts.append(commandSummary)
+        if !ttyName.isEmpty {
+            parts.append("(\(ttyName))")
         }
-        if let report = blastRadius, !report.compactScopeSummary.isEmpty {
-            summaryParts.append(report.compactScopeSummary)
-        }
-        return clipOneLine(summaryParts.joined(separator: " · "), maxLength: 160)
+        return parts.joined(separator: " ")
     }
 
-    private static func extractGitDashCPath(argv: [String]) -> String? {
-        guard !argv.isEmpty, URL(fileURLWithPath: argv[0]).lastPathComponent == "git" else { return nil }
-        var i = 1
-        while i + 1 < argv.count {
-            if argv[i] == "-C" {
-                return argv[i + 1]
-            }
-            if argv[i] == "-c" || argv[i] == "--git-dir" || argv[i] == "--work-tree" {
-                i += 2
-                continue
-            }
-            if !argv[i].hasPrefix("-") {
-                break
-            }
-            i += 1
+    private static func resolveSessionTranscriptLink(
+        agyConversationID: String,
+        claudeSessionID: String,
+        workingDirectory: String
+    ) -> String {
+        let homeURL = FileManager.default.homeDirectoryForCurrentUser
+        if !agyConversationID.isEmpty {
+            return resolveAntigravitySessionContext(conversationID: agyConversationID, homeDirectory: homeURL).transcriptURL
         }
-        return nil
-    }
-
-    private static func locateGitDirectory(startingAt dir: URL) -> (repoRoot: URL, gitDir: URL)? {
-        var current = dir.standardizedFileURL
-        for _ in 0 ..< 12 {
-            let dotGit = current.appendingPathComponent(".git")
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: dotGit.path, isDirectory: &isDir) {
-                if isDir.boolValue {
-                    return (current, dotGit)
-                }
-                if let text = try? String(contentsOf: dotGit, encoding: .utf8) {
-                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.hasPrefix("gitdir:") {
-                        let rawPath = trimmed.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
-                        let resolved = rawPath.hasPrefix("/")
-                            ? URL(fileURLWithPath: rawPath)
-                            : current.appendingPathComponent(rawPath).standardizedFileURL
-                        return (current, resolved)
-                    }
-                }
-            }
-            let parent = current.deletingLastPathComponent()
-            if parent.path == current.path { break }
-            current = parent
-        }
-        return nil
-    }
-
-    private static func parseOriginRemoteURL(gitConfigText: String) -> String {
-        var inOrigin = false
-        for rawLine in gitConfigText.split(separator: "\n", omittingEmptySubsequences: true) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("[") {
-                inOrigin = (line == "[remote \"origin\"]")
-                continue
-            }
-            if inOrigin, line.hasPrefix("url") {
-                if let eq = line.firstIndex(of: "=") {
-                    return String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-                }
-            }
+        if !claudeSessionID.isEmpty {
+            return resolveClaudeSessionContext(
+                sessionID: claudeSessionID,
+                workingDirectory: workingDirectory,
+                homeDirectory: homeURL
+            ).transcriptURL
         }
         return ""
-    }
-
-    private static func parseLatestCommitFromReflog(reflogURL: URL) -> String {
-        guard FileManager.default.fileExists(atPath: reflogURL.path) else { return "" }
-        let tail = readTailUTF8(url: reflogURL, maxBytes: 8_192)
-        for line in tail.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
-            if let tab = line.firstIndex(of: "\t") {
-                var msg = String(line[line.index(after: tab)...]).trimmingCharacters(in: .whitespaces)
-                for prefix in ["commit (initial): ", "commit (amend): ", "commit: "] {
-                    if msg.hasPrefix(prefix) {
-                        msg = String(msg.dropFirst(prefix.count))
-                        return clipOneLine(msg, maxLength: 72)
-                    }
-                }
-            }
-        }
-        return ""
-    }
-
-    private static func readTailUTF8(url: URL, maxBytes: UInt64) -> String {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
-        defer { try? handle.close() }
-        let fileSize = (try? handle.seekToEnd()) ?? 0
-        let offset = fileSize > maxBytes ? (fileSize - maxBytes) : 0
-        try? handle.seek(toOffset: offset)
-        let data = handle.readDataToEndOfFile()
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    private static func isSafeSessionToken(_ token: String) -> Bool {
-        !token.isEmpty && token.count <= 128 &&
-            token.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil &&
-            !token.contains("..")
-    }
-
-    private static func clipOneLine(_ text: String, maxLength: Int) -> String {
-        let single = text
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard single.count > maxLength else { return single }
-        return String(single.prefix(max(1, maxLength - 1))) + "…"
-    }
-
-    private static func isHigherPriorityCommand(candidateName: String, currentBest: String) -> Bool {
-        // Prefer `git ...` over low-level `ssh-keygen` / `ssh` / `enclave-ssh-queue` child command for human-readable overview.
-        if candidateName == "git"
-            && (currentBest.hasPrefix("ssh-keygen")
-                || currentBest.hasPrefix("ssh ")
-                || currentBest.hasPrefix("enclave-ssh-queue"))
-        {
-            return true
-        }
-        return false
-    }
-
-    /// Re-evaluates the latest deterministic 1-line Git reason summary and repository web URL
-    /// for a still-waiting peer without reading plaintext chat transcripts.
-    public static func refreshReasonAndLink(
-        workingDirectory: String,
-        commandSummary: String,
-        sessionLinkURL _: String = "",
-        existingReason: String,
-        existingContextLink: String,
-        blastRadius: BlastRadiusReport? = nil
-    ) -> (reasonSummary: String, contextLinkURL: String) {
-        let expanded = (workingDirectory as NSString).expandingTildeInPath
-        let gitCtx = resolveGitContext(workingDirectory: expanded)
-        let reason = buildReasonSummary(
-            explicitReason: "",
-            llmPrompt: "",
-            gitRepo: gitCtx.repoLabel,
-            gitBranch: gitCtx.branch,
-            gitCommit: gitCtx.latestCommitSubject,
-            commandSummary: commandSummary,
-            blastRadius: blastRadius
-        )
-        let link = !gitCtx.remoteWebURL.isEmpty ? gitCtx.remoteWebURL : existingContextLink
-        return (reason.isEmpty ? existingReason : reason, link)
-    }
-
-    private static func summarizeCommand(argv: [String], fallbackName: String) -> String {
-        guard !argv.isEmpty else { return fallbackName }
-        let base = URL(fileURLWithPath: argv[0]).lastPathComponent
-        if base == "git" {
-            // Skip `-C <path>` and `-c key=val` pairs to highlight the actual git subcommand.
-            var cleaned: [String] = ["git"]
-            var i = 1
-            while i < argv.count && cleaned.count < 6 {
-                let tok = argv[i]
-                if tok == "-C" || tok == "-c" || tok == "--git-dir" || tok == "--work-tree" {
-                    i += 2
-                    continue
-                }
-                if tok == "-m" && i + 1 < argv.count {
-                    let msg = argv[i + 1].replacingOccurrences(of: "\n", with: " ")
-                    let clipped = msg.count > 44 ? String(msg.prefix(44)) + "…" : msg
-                    cleaned.append("-m \"\(clipped)\"")
-                    i += 2
-                    continue
-                }
-                cleaned.append(tok)
-                i += 1
-            }
-            return cleaned.joined(separator: " ")
-        }
-        if base == "ssh" || base == "ssh-keygen" || base == "enclave-ssh-queue" {
-            let tail = argv.dropFirst().prefix(5).map { tok in
-                tok.count > 40 ? URL(fileURLWithPath: tok).lastPathComponent : tok
-            }
-            return ([base] + tail).joined(separator: " ")
-        }
-        return ""
-    }
-
-    private static func shortenHomePath(_ path: String) -> String {
-        guard !path.isEmpty else { return "" }
-        let home = NSHomeDirectory()
-        if path == home { return "~" }
-        if path.hasPrefix(home + "/") {
-            return "~" + path.dropFirst(home.count)
-        }
-        return path
-    }
-
-    private static func executablePath(for pid: pid_t) -> String {
-        var buffer = [CChar](repeating: 0, count: maxPathSize)
-        let result = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        guard result > 0 else { return "" }
-        let validBytes = buffer.prefix(Int(result)).map { UInt8(bitPattern: $0) }
-        return String(decoding: validBytes, as: UTF8.self)
-    }
-
-    private static func currentWorkingDirectory(of pid: pid_t) -> String? {
-        var vinfo = proc_vnodepathinfo()
-        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
-        let rc = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vinfo, size)
-        guard rc == size else { return nil }
-        return withUnsafePointer(to: vinfo.pvi_cdir.vip_path) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cstr in
-                String(cString: cstr)
-            }
-        }
-    }
-
-    private static func bsdInfo(of pid: pid_t) -> (ppid: pid_t, ttyName: String)? {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        let result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
-        guard result == size else { return nil }
-        let tdev = dev_t(bitPattern: info.e_tdev)
-        var ttyName = ""
-        if tdev != 0 && tdev != -1 {
-            if let cname = devname(tdev, S_IFCHR) {
-                let s = String(cString: cname)
-                if s != "??" { ttyName = s }
-            }
-        }
-        return (pid_t(info.pbi_ppid), ttyName)
-    }
-
-    private static func readProcArgs2(pid: pid_t) -> Data? {
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size: size_t = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
-        // Cap allocation to 256 KiB to avoid pathological environment sizes.
-        let capped = min(size, 256 * 1024)
-        var buffer = Data(count: capped)
-        var actualSize = capped
-        let rc = buffer.withUnsafeMutableBytes { raw in
-            sysctl(&mib, 3, raw.baseAddress, &actualSize, nil, 0)
-        }
-        guard rc == 0, actualSize > 4 else { return nil }
-        buffer.count = actualSize
-        return buffer
-    }
-}
-
-private final class ITermTitleCircuitBreaker: @unchecked Sendable {
-    static let shared = ITermTitleCircuitBreaker()
-    private let lock = NSLock()
-    private var consecutiveFailures = 0
-    private var openUntil: Date = .distantPast
-
-    var isTripped: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return Date() < openUntil
-    }
-
-    func recordFailure() {
-        lock.lock()
-        consecutiveFailures += 1
-        if consecutiveFailures >= 2 {
-            // Back off for 5 minutes if Automation permission is denied or iTerm2 is busy.
-            openUntil = Date().addingTimeInterval(300)
-        }
-        lock.unlock()
-    }
-
-    func recordSuccess() {
-        lock.lock()
-        consecutiveFailures = 0
-        openUntil = .distantPast
-        lock.unlock()
     }
 }

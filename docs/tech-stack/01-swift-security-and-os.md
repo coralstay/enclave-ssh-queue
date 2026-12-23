@@ -159,7 +159,7 @@ updated_date: '2026-12-19'
 | 경로 | 적용 내용 |
 | :--- | :--- |
 | [`Sources/EnclaveSSHQueueCLI/MenuBarAgentApp.swift`](../../Sources/EnclaveSSHQueueCLI/MenuBarAgentApp.swift) | NSWorkspace 및 NSDistributedNotificationCenter 자리 비움 5종 알림 구독 |
-| [`Sources/EnclaveSSHQueueCore/DiffViewerLauncher.swift`](../../Sources/EnclaveSSHQueueCore/DiffViewerLauncher.swift) | 안전 인자 전달(on run argv) 기반 외부 뷰어(VS Code·iTerm2+nvim·TextEdit) 실행 |
+| [`Sources/EnclaveSSHQueueCore/DiffViewerLauncher.swift`](../../Sources/EnclaveSSHQueueCore/DiffViewerLauncher.swift) | 불변 0400 Git 스냅샷 기반 P4Merge 외부 Diff 뷰어(/usr/bin/open -n -a) 비동기 실행 |
 
 ### 2. 공식 문서 세부 절 · 동작 원리
 
