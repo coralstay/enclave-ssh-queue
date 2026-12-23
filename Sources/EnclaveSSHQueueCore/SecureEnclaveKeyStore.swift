@@ -7,10 +7,10 @@
 // created_date: '2026-12-14'
 // updated_date: '2026-12-23'
 // ---
-// [왜] 사람 키(github-auth·git-signing)와 AI 에이전트 키(ai-antigravity·ai-claude-code)를
+// [왜] 사람 키(human-auth-github·human-sign-git)와 AI 에이전트 키(ai-sign-antigravity·ai-sign-claude-code)를
 //   Apple Secure Enclave 비추출 키로 생성·보관하고 정책별 서명과 0600/0700 원자 파일 저장을 보장해야 한다.
 // [동작] LockedValueBox 기반으로 메모리 키 캐시를 표준 Sendable로 보호하고,
-//   키 생성·삭제·조회·서명과 0700 디렉토리/0600 O_NOFOLLOW 원자 쓰기를 수행한다.
+//   키 생성·이름 변경·삭제·조회·서명과 0700 디렉토리/0600 O_NOFOLLOW 원자 쓰기를 수행한다.
 // [확인] 호스트 macOS 실측(SecureEnclave.isAvailable == true) 및 단위·종단간 테스트로 검증한다.
 // [한계] dataRepresentation은 생성한 동일 Mac의 Secure Enclave UID에 묶여 있으므로 다른 기기로 이관할 수 없다.
 
@@ -117,6 +117,55 @@ public final class SecureEnclaveKeyStore: HardwareKeySigner, Sendable {
             state.metadataByID[record.id] = metadata
         }
         return metadata
+    }
+
+    public func renameKey(nameOrID: String, to newName: String) throws -> ManagedKeyMetadata {
+        let trimmedNewName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        try Self.validateKeyName(trimmedNewName)
+
+        let lookupResult: Result<StoredEnclaveKeyRecord, KeyStoreError> = stateBox.withLock { state in
+            guard let targetRecord = state.recordsByID.values.first(where: {
+                $0.name == nameOrID || $0.id.uuidString.caseInsensitiveCompare(nameOrID) == .orderedSame
+            }) else {
+                return .failure(.keyNotFound(nameOrID))
+            }
+            if targetRecord.name != trimmedNewName,
+               state.recordsByID.values.contains(where: { $0.id != targetRecord.id && $0.name == trimmedNewName })
+            {
+                return .failure(.duplicateKeyName(trimmedNewName))
+            }
+            return .success(targetRecord)
+        }
+        let existingRecord = try lookupResult.get()
+
+        if existingRecord.name == trimmedNewName {
+            return try existingRecord.toMetadata()
+        }
+
+        guard let publicKeyBlob = Data(base64Encoded: existingRecord.publicKeyBlobBase64) else {
+            throw KeyStoreError.insecureFileOperation("손상된 공개키 Base64 데이터 (\(existingRecord.name))")
+        }
+        let updatedOpenSSHLine = OpenSSHECDSA.formatAuthorizedKeyLine(
+            publicKeyBlob: publicKeyBlob,
+            comment: "\(trimmedNewName)@enclave-ssh-queue"
+        )
+        let updatedRecord = StoredEnclaveKeyRecord(
+            id: existingRecord.id,
+            name: trimmedNewName,
+            approvalPolicy: existingRecord.approvalPolicy,
+            publicKeyBlobBase64: existingRecord.publicKeyBlobBase64,
+            publicKeyOpenSSH: updatedOpenSSHLine,
+            enclaveDataRepresentationBase64: existingRecord.enclaveDataRepresentationBase64,
+            createdAt: existingRecord.createdAt
+        )
+        let updatedMetadata = try updatedRecord.toMetadata()
+        try persistKeyRecord(updatedRecord)
+
+        stateBox.withLock { state in
+            state.recordsByID[updatedRecord.id] = updatedRecord
+            state.metadataByID[updatedRecord.id] = updatedMetadata
+        }
+        return updatedMetadata
     }
 
     public func deleteKey(nameOrID: String) throws -> ManagedKeyMetadata {

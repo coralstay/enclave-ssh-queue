@@ -1,11 +1,11 @@
 ---
 title: enclave-ssh-queue 기술 스택 — 02. 영속 아웃박스 · OpenSSH 프로토콜 · 에이전트 변경 지점 검토 엔진
-description: 'SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/5656 ECDSA 와이어 포맷, 불변 Git 스냅샷·1-depth 폭발 반경·3~5파일 슬라이스 검토 엔진, XCTest/Swift Testing 및 호스트 스모크 계층'
+description: 'SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/5656 ECDSA 와이어 포맷, 불변 Git 스냅샷·3계층 호출 그래프 영향 범위·3~5파일 슬라이스 검토 엔진, XCTest/Swift Testing 및 호스트 스모크 계층'
 authors: [coralstay, ai-antigravity]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-19'
-updated_date: '2026-12-19'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] 02. 영속 아웃박스 · OpenSSH 프로토콜 · 에이전트 변경 지점 검토 엔진 영역의 기술 채택 근거, 실제 사용 코드 경로, 공식 문서 세부 절 및 표준·오픈소스 참조를 고정한다.
@@ -18,7 +18,7 @@ updated_date: '2026-12-19'
 
 > 상위 허브: [enclave-ssh-queue 기술 스택 추적 허브](README.md) · 단일 정본: [`catalog.json`](catalog.json)
 
-SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/5656 ECDSA 와이어 포맷, 불변 Git 스냅샷·1-depth 폭발 반경·3~5파일 슬라이스 검토 엔진, XCTest/Swift Testing 및 호스트 스모크 계층
+SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/5656 ECDSA 와이어 포맷, 불변 Git 스냅샷·3계층 호출 그래프 영향 범위·3~5파일 슬라이스 검토 엔진, XCTest/Swift Testing 및 호스트 스모크 계층
 
 ---
 
@@ -115,7 +115,7 @@ SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/565
 
 | 경로 | 적용 내용 |
 | :--- | :--- |
-| [`Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift`](../../Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift) | 수정/삭제/이름변경 함수·심볼 추출 및 불변 블롭 기반 1~2 depth 폭발 반경 분석 파사드 |
+| [`Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift`](../../Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift) | 수정/삭제/이름변경 함수·심볼 추출 및 불변 블롭 기반 1~2 depth 영향 범위 분석 파사드 |
 | [`Sources/EnclaveSSHQueueCore/CallGraphEngine.swift`](../../Sources/EnclaveSSHQueueCore/CallGraphEngine.swift) | Tier 2(Swift libIndexStore · Java javap) → Tier 1(Python ast · TypeScript Compiler API · 중괄호 AST) → Tier 3(LEXICAL) 오케스트레이터 |
 | [`Sources/EnclaveSSHQueueCore/HardenedProcessRunner.swift`](../../Sources/EnclaveSSHQueueCore/HardenedProcessRunner.swift) | 단일 정본 하드닝 서브프로세스·Git 실행기(위험 환경 제거·제한 파이프 드레인·타임아웃 가드) |
 | [`Sources/EnclaveSSHQueueCore/ApprovalSlicePolicy.swift`](../../Sources/EnclaveSSHQueueCore/ApprovalSlicePolicy.swift) | 3~5파일 폭발 반경 압축 정책, [업무이름] (k/N) 태그 파싱 및 균등 분할 계획 |

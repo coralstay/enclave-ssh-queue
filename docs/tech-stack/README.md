@@ -5,7 +5,7 @@ authors: [coralstay, ai-antigravity]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-19'
-updated_date: '2026-12-19'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] enclave-ssh-queue에 적용된 언어·시스템 프레임워크·저장소·프로토콜·CI/CD·공급망 전 기술을 코드·공식 문서·표준/오픈소스 참조로 1:1 추적한다.
@@ -32,7 +32,7 @@ updated_date: '2026-12-19'
 | 영역 문서 | 포함 기술 수 | 다루는 범위 |
 | :--- | ---: | :--- |
 | [01. Swift 6 코어 · Apple Secure Enclave · macOS 시스템 계층](01-swift-security-and-os.md) | 7 | 제3자 Swift 패키지 0개를 유지하며 Swift 6, SwiftPM, CryptoKit, Security.framework, LocalAuthentication, SwiftUI, AppKit, Darwin POSIX 커널 API로 하드웨어 키 격리와 메뉴바 승인 UX를 구현한 핵심 계층 |
-| [02. 영속 아웃박스 · OpenSSH 프로토콜 · 에이전트 변경 지점 검토 엔진](02-storage-protocol-and-review-engine.md) | 6 | SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/5656 ECDSA 와이어 포맷, 불변 Git 스냅샷·1-depth 폭발 반경·3~5파일 슬라이스 검토 엔진, XCTest/Swift Testing 및 호스트 스모크 계층 |
+| [02. 영속 아웃박스 · OpenSSH 프로토콜 · 에이전트 변경 지점 검토 엔진](02-storage-protocol-and-review-engine.md) | 6 | SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/5656 ECDSA 와이어 포맷, 불변 Git 스냅샷·3계층 호출 그래프 영향 범위·3~5파일 슬라이스 검토 엔진, XCTest/Swift Testing 및 호스트 스모크 계층 |
 | [03. 지속적 통합(CI) · 릴리스 · 공급망 증명 · 문서 일관성](03-ci-release-and-supply-chain.md) | 7 | GitHub Actions macos-15 워크플로, Apple codesign Hardened Runtime, SLSA v1.0 출처 증명, SPDX 2.3 SBOM, Homebrew Cask Tap, docsync v2.1, source-header·actionlint·Gitleaks 정적 게이트 |
 
 ---
@@ -45,7 +45,7 @@ updated_date: '2026-12-19'
 | 01. Swift 6 코어 · Apple Secure Enclave · macOS 시스템 계층 | **Swift Package Manager** | `6.0 (외부 패키지 의존성 0개)` | EnclaveSSHQueueCore(순수 코어 라이브러리) · EnclaveSSHQueueCLI(메뉴바 앱/CLI) · EnclaveSSHQueueCoreTests 3타깃 분리 빌드 | [공식 문서](https://www.swift.org/documentation/package-manager/) | [상세 추적](01-swift-security-and-os.md#swift-package-manager-60-외부-패키지-의존성-0개) |
 | 01. Swift 6 코어 · Apple Secure Enclave · macOS 시스템 계층 | **Apple CryptoKit & Security.framework (Secure Enclave)** | `macOS 14+ SDK` | Apple Secure Enclave 칩 내부에 비추출 NIST P-256 키를 생성·보관하고 ecdsa-sha2-nistp256 서명을 수행 | [공식 문서](https://developer.apple.com/documentation/cryptokit/secureenclave) | [상세 추적](01-swift-security-and-os.md#apple-cryptokit--securityframework-secure-enclave-macos-14-sdk) |
 | 01. Swift 6 코어 · Apple Secure Enclave · macOS 시스템 계층 | **Apple LocalAuthentication (LAContext)** | `macOS 14+ SDK` | Touch ID 1회 ON/OFF 승인 토글 및 biometry-timed 하드웨어 생체 인증 정책 게이트 구현 | [공식 문서](https://developer.apple.com/documentation/localauthentication/lacontext) | [상세 추적](01-swift-security-and-os.md#apple-localauthentication-lacontext-macos-14-sdk) |
-| 01. Swift 6 코어 · Apple Secure Enclave · macOS 시스템 계층 | **SwiftUI (MenuBarExtra · Popover)** | `macOS 14+ SDK` | 대기열 카드, Touch ID 토글, 1-depth 폭발 반경 배지와 P4Merge 불변 Diff 실행을 macOS 메뉴바 팝오버로 제공 | [공식 문서](https://developer.apple.com/documentation/swiftui/menubarextra) | [상세 추적](01-swift-security-and-os.md#swiftui-menubarextra--popover-macos-14-sdk) |
+| 01. Swift 6 코어 · Apple Secure Enclave · macOS 시스템 계층 | **SwiftUI (MenuBarExtra · Popover)** | `macOS 14+ SDK` | 대기열 카드, Touch ID 토글, 영향 범위 배지, 사람/AI 분리 키 관리와 P4Merge 불변 Diff 실행을 macOS 메뉴바 팝오버로 제공 | [공식 문서](https://developer.apple.com/documentation/swiftui/menubarextra) | [상세 추적](01-swift-security-and-os.md#swiftui-menubarextra--popover-macos-14-sdk) |
 | 01. Swift 6 코어 · Apple Secure Enclave · macOS 시스템 계층 | **AppKit (NSWorkspace · 자리 비움 5종 감시)** | `macOS 14+ SDK` | 화면 잠금·화면 보호기·디스플레이 절전·시스템 잠자기·빠른 사용자 전환 5종 이벤트 시 승인 토글을 자동 OFF로 잠금 | [공식 문서](https://developer.apple.com/documentation/appkit/nsworkspace) | [상세 추적](01-swift-security-and-os.md#appkit-nsworkspace--자리-비움-5종-감시-macos-14-sdk) |
 | 01. Swift 6 코어 · Apple Secure Enclave · macOS 시스템 계층 | **Darwin / POSIX Kernel API (AF_UNIX · poll · self-pipe · sysctl)** | `macOS Darwin XNU` | 0600 UNIX 도메인 소켓, self-pipe poll 대기(CPU 0%), getpeereid 권한 검증, KERN_PROCARGS2 피어 프로세스 검사, O_NOFOLLOW 심볼릭 링크 탈출 차단 | [공식 문서](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/) | [상세 추적](01-swift-security-and-os.md#darwin--posix-kernel-api-af_unix--poll--self-pipe--sysctl-macos-darwin-xnu) |
 | 02. 영속 아웃박스 · OpenSSH 프로토콜 · 에이전트 변경 지점 검토 엔진 | **SQLite3 (WAL · BEGIN IMMEDIATE · FULLMUTEX)** | `macOS 시스템 libsqlite3` | 승인 대기열과 감사 원장(outbox.db, 권한 0600)을 WAL 모드와 BEGIN IMMEDIATE 원자 단일 점유로 영속화 | [공식 문서](https://www.sqlite.org/wal.html) | [상세 추적](02-storage-protocol-and-review-engine.md#sqlite3-wal--begin-immediate--fullmutex-macos-시스템-libsqlite3) |

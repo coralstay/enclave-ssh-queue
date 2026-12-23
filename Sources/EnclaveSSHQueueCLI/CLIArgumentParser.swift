@@ -46,6 +46,7 @@ internal func printHelp() {
       identity     사람·기계(AI) GitHub 인증·서명 키 세트 전 생애주기를 선언적으로 관리합니다.
       keygen       Apple Secure Enclave P-256 키를 생성하고 OpenSSH 공개키를 출력합니다.
       keys         관리 중인 Secure Enclave 키 목록과 승인 정책을 출력합니다.
+      rename-key   하드웨어 개인키와 지문을 유지한 채 기존 키의 표시 이름만 변경합니다.
       outbox       영속 트랜잭션 아웃박스(outbox.db) 서명 요청·한줄 사유·링크 감사 이력을 조회합니다.
       export-pub   지정한 키의 OpenSSH 공개키(.pub) 한 줄을 출력합니다.
       delete-key   지정한 키를 로컬 저장소에서 삭제합니다.
@@ -88,9 +89,13 @@ internal func printHelp() {
       (--config <경로>로 기본 ~/.config/enclave-ssh-queue/identities.json 위치 변경 가능)
 
     keygen 옵션:
-      --name <이름>        키 이름 (필수, 예: github-auth, git-signing, ai-antigravity)
+      --name <이름>        키 이름 (필수, 예: human-auth-github, human-sign-git, ai-sign-antigravity)
       --policy <정책>      승인 정책: toggle-click (기본, 사람 키) | auto-sign (AI 키) | biometry-timed (5분 하드웨어 제한)
       --no-biometry        --policy auto-sign 별칭
+
+    rename-key 옵션:
+      --from <기존이름>    이름을 바꿀 기존 키 이름 또는 UUID
+      --to <새이름>        새 키 이름 (예: human-auth-github, human-sign-git, ai-sign-antigravity)
 
     outbox 옵션:
       --limit <개수>       조회할 최근 레코드 개수 (기본: 20)
@@ -126,6 +131,7 @@ private func parseSubcommandOptions(command: String, tokens: [String]) -> Result
         "--data-dir", "--socket", "--name", "--policy", "--limit",
         "--config", "--agents", "--human-signing-policy", "--human-signers-file",
         "--repo", "--max-files", "--max-refs", "--depth", "--work", "--viewer",
+        "--from", "--to",
     ]
     let boolFlags: Set<String> = [
         "--json", "--no-biometry", "--open-window", "--pending",

@@ -909,4 +909,111 @@ struct IdentityAndReasonContextTests {
         await coordinator.reject(requestID: fetchRequestID)
         _ = await fetchTask.value
     }
+
+    @Test("In-place key rename preserves fingerprint, unified default profile names, and gate key selection")
+    func testInPlaceKeyRenameAndUnifiedNaming() async throws {
+        let defaultProfile = IdentityProfile.defaultProfile()
+        #expect(defaultProfile.identities.map(\.name) == [
+            "human-auth-github",
+            "human-sign-git",
+            "ai-sign-antigravity",
+            "ai-sign-claude-code",
+        ])
+        #expect(KeyApprovalPolicy.toggleClick.isHumanPolicy == true)
+        #expect(KeyApprovalPolicy.biometryTimed.isHumanPolicy == true)
+        #expect(KeyApprovalPolicy.autoSign.isHumanPolicy == false)
+        #expect(KeyApprovalPolicy.toggleClick.displayBadge.contains("사람"))
+        #expect(KeyApprovalPolicy.autoSign.displayBadge.contains("AI"))
+
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-rename-test-\(UUID().uuidString)", isDirectory: true)
+        let keysDirectory = tempDirectory.appendingPathComponent("keys", isDirectory: true)
+        try FileManager.default.createDirectory(at: keysDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+        func seedStoredRecord(name: String, policy: KeyApprovalPolicy) throws -> (UUID, String, Data) {
+            let privateKey = P256.Signing.PrivateKey()
+            let publicBlob = try OpenSSHECDSA.encodePublicKeyBlob(x963PublicKey: privateKey.publicKey.x963Representation)
+            let openSSHLine = OpenSSHECDSA.formatAuthorizedKeyLine(
+                publicKeyBlob: publicBlob,
+                comment: "\(name)@enclave-ssh-queue"
+            )
+            let recordID = UUID()
+            let record = StoredEnclaveKeyRecord(
+                id: recordID,
+                name: name,
+                approvalPolicy: policy,
+                publicKeyBlobBase64: publicBlob.base64EncodedString(),
+                publicKeyOpenSSH: openSSHLine,
+                enclaveDataRepresentationBase64: Data("opaque-enclave-handle-\(name)".utf8).base64EncodedString(),
+                createdAt: Date()
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let encoded = try encoder.encode(record)
+            try SecureEnclaveKeyStore.writePrivateFileAtomically(
+                data: encoded,
+                to: keysDirectory.appendingPathComponent("\(recordID.uuidString).json")
+            )
+            return (recordID, OpenSSHECDSA.fingerprintSHA256(publicKeyBlob: publicBlob), publicBlob)
+        }
+
+        let (authID, authFingerprint, authBlob) = try seedStoredRecord(name: "github-auth", policy: .toggleClick)
+        let (aiID, aiFingerprint, aiBlob) = try seedStoredRecord(name: "ai-antigravity", policy: .autoSign)
+
+        let store = try SecureEnclaveKeyStore(baseDirectory: tempDirectory)
+        let renamedAuth = try store.renameKey(nameOrID: "github-auth", to: "human-auth-github")
+        #expect(renamedAuth.id == authID)
+        #expect(renamedAuth.name == "human-auth-github")
+        #expect(renamedAuth.fingerprint == authFingerprint)
+        #expect(renamedAuth.publicKeyBlob == authBlob)
+        #expect(renamedAuth.publicKeyOpenSSH.hasSuffix(" human-auth-github@enclave-ssh-queue"))
+
+        let renamedAI = try store.renameKey(nameOrID: aiID.uuidString, to: "ai-sign-antigravity")
+        #expect(renamedAI.id == aiID)
+        #expect(renamedAI.name == "ai-sign-antigravity")
+        #expect(renamedAI.fingerprint == aiFingerprint)
+        #expect(renamedAI.publicKeyBlob == aiBlob)
+
+        #expect(throws: KeyStoreError.self) {
+            _ = try store.renameKey(nameOrID: "human-auth-github", to: "ai-sign-antigravity")
+        }
+        #expect(throws: KeyStoreError.self) {
+            _ = try store.renameKey(nameOrID: "human-auth-github", to: "../bad-name")
+        }
+
+        let reloadedStore = try SecureEnclaveKeyStore(baseDirectory: tempDirectory)
+        let reloadedNames = Set(reloadedStore.listKeys().map(\.name))
+        #expect(reloadedNames == ["human-auth-github", "ai-sign-antigravity"])
+
+        // Pre-connect gate selects human-auth-github even when human-sign-git is registered first
+        let multiSigner = try InMemoryP256Signer(specs: [
+            (name: "human-sign-git", policy: .toggleClick),
+            (name: "human-auth-github", policy: .toggleClick),
+            (name: "ai-sign-antigravity", policy: .autoSign),
+        ])
+        let testClock = TestClock()
+        let coordinator = ApprovalQueueCoordinator(
+            signer: multiSigner,
+            unlockSession: UnlockSessionManager(unlocker: FakeBiometricUnlocker(), clock: { testClock.now() }),
+            resolveITermTitles: false,
+            clock: { testClock.now() }
+        )
+        let gateRequestID = UUID()
+        let gateTask = Task {
+            await coordinator.enqueuePreConnectGate(
+                requestID: gateRequestID,
+                hostSummary: "git@github.com",
+                remoteCommand: "git-receive-pack 'coralstay/demo.git'",
+                peer: PeerProcessInfo(pid: getpid(), executableName: "ssh", executablePath: "/usr/bin/ssh")
+            )
+        }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let snapshot = await coordinator.snapshot()
+        let pendingGate = try #require(snapshot.pending.first { $0.id == gateRequestID })
+        #expect(pendingGate.keyName == "human-auth-github")
+        await coordinator.reject(requestID: gateRequestID)
+        _ = await gateTask.value
+    }
 }

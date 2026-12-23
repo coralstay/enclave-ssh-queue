@@ -3,7 +3,7 @@
   "repo": "enclave-ssh-queue",
   "license": "AGPL-3.0-only",
   "created_date": "2026-12-19",
-  "updated_date": "2026-12-19",
+  "updated_date": "2026-12-23",
   "overview_title": "enclave-ssh-queue 기술 스택 · 공식 문서 · 표준·오픈소스 추적 허브",
   "overview_description": "enclave-ssh-queue의 Swift 6 코어, Apple Secure Enclave 및 macOS 시스템 프레임워크, SQLite3·OpenSSH·변경 지점 검토 엔진, CI/CD·공급망 전 기술 스택 추적 지도",
   "related_docs": [
@@ -35,7 +35,7 @@
       "id": "02-storage-protocol-and-review-engine",
       "filename": "02-storage-protocol-and-review-engine.md",
       "title": "02. 영속 아웃박스 · OpenSSH 프로토콜 · 에이전트 변경 지점 검토 엔진",
-      "summary": "SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/5656 ECDSA 와이어 포맷, 불변 Git 스냅샷·1-depth 폭발 반경·3~5파일 슬라이스 검토 엔진, XCTest/Swift Testing 및 호스트 스모크 계층"
+      "summary": "SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/5656 ECDSA 와이어 포맷, 불변 Git 스냅샷·3계층 호출 그래프 영향 범위·3~5파일 슬라이스 검토 엔진, XCTest/Swift Testing 및 호스트 스모크 계층"
     },
     {
       "id": "03-ci-release-and-supply-chain",
@@ -133,7 +133,7 @@
       "used_in": [
         {
           "path": "Sources/EnclaveSSHQueueCore/SecureEnclaveKeyStore.swift",
-          "note": "Secure Enclave 키 생성·조회·정책별(toggle-click/biometry-timed/auto-sign) 서명 실행"
+          "note": "Secure Enclave 키 생성·제자리 이름 변경·조회·정책별(toggle-click/biometry-timed/auto-sign) 서명 실행"
         },
         {
           "path": "Sources/EnclaveSSHQueueCore/IdentityManager.swift",
@@ -186,7 +186,7 @@
       "name": "SwiftUI (MenuBarExtra · Popover)",
       "version": "macOS 14+ SDK",
       "category": "데스크톱 사용자 인터페이스",
-      "role": "대기열 카드, Touch ID 토글, 1-depth 폭발 반경 배지와 P4Merge 불변 Diff 실행을 macOS 메뉴바 팝오버로 제공",
+      "role": "대기열 카드, Touch ID 토글, 영향 범위 배지, 사람/AI 분리 키 관리와 P4Merge 불변 Diff 실행을 macOS 메뉴바 팝오버로 제공",
       "official_doc_root": "https://developer.apple.com/documentation/swiftui/menubarextra",
       "source_kind": "apple_system_framework",
       "used_in": [
@@ -413,7 +413,7 @@
       "used_in": [
         {
           "path": "Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift",
-          "note": "수정/삭제/이름변경 함수·심볼 추출 및 불변 블롭 기반 1~2 depth 폭발 반경 분석 파사드"
+          "note": "수정/삭제/이름변경 함수·심볼 추출 및 불변 블롭 기반 1~2 depth 영향 범위 분석 파사드"
         },
         {
           "path": "Sources/EnclaveSSHQueueCore/CallGraphEngine.swift",

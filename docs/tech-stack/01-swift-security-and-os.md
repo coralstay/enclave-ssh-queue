@@ -5,7 +5,7 @@ authors: [coralstay, ai-antigravity]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-19'
-updated_date: '2026-12-19'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] 01. Swift 6 코어 · Apple Secure Enclave · macOS 시스템 계층 영역의 기술 채택 근거, 실제 사용 코드 경로, 공식 문서 세부 절 및 표준·오픈소스 참조를 고정한다.
@@ -90,7 +90,7 @@ updated_date: '2026-12-19'
 
 | 경로 | 적용 내용 |
 | :--- | :--- |
-| [`Sources/EnclaveSSHQueueCore/SecureEnclaveKeyStore.swift`](../../Sources/EnclaveSSHQueueCore/SecureEnclaveKeyStore.swift) | Secure Enclave 키 생성·조회·정책별(toggle-click/biometry-timed/auto-sign) 서명 실행 |
+| [`Sources/EnclaveSSHQueueCore/SecureEnclaveKeyStore.swift`](../../Sources/EnclaveSSHQueueCore/SecureEnclaveKeyStore.swift) | Secure Enclave 키 생성·제자리 이름 변경·조회·정책별(toggle-click/biometry-timed/auto-sign) 서명 실행 |
 | [`Sources/EnclaveSSHQueueCore/IdentityManager.swift`](../../Sources/EnclaveSSHQueueCore/IdentityManager.swift) | 사람 인증·서명 키와 AI 에이전트 서명 키 분리 생성 및 .pub 내보내기 |
 
 ### 2. 공식 문서 세부 절 · 동작 원리
@@ -127,7 +127,7 @@ updated_date: '2026-12-19'
 ## SwiftUI (MenuBarExtra · Popover) (`macOS 14+ SDK`)
 
 - **분류**: 데스크톱 사용자 인터페이스
-- **역할**: 대기열 카드, Touch ID 토글, 1-depth 폭발 반경 배지와 P4Merge 불변 Diff 실행을 macOS 메뉴바 팝오버로 제공
+- **역할**: 대기열 카드, Touch ID 토글, 영향 범위 배지, 사람/AI 분리 키 관리와 P4Merge 불변 Diff 실행을 macOS 메뉴바 팝오버로 제공
 - **공식 문서 루트**: [https://developer.apple.com/documentation/swiftui/menubarextra](https://developer.apple.com/documentation/swiftui/menubarextra)
 - **소스 공개 경계**: `apple_system_framework` (비공개 운영체제 시스템 프레임워크 — 공식 문서 및 규격 참조)
 

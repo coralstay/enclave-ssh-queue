@@ -81,7 +81,7 @@ private func handleKeys(args: CLIArgs, dataDir: URL) throws -> Int32 {
         return 0
     }
     if keys.isEmpty {
-        print("등록된 키가 없습니다. 'enclave-ssh-queue keygen --name github-auth'로 생성하세요.")
+        print("등록된 키가 없습니다. 'enclave-ssh-queue keygen --name human-auth-github'로 생성하세요.")
         return 0
     }
     for key in keys {
@@ -139,6 +139,19 @@ private func handleExportPub(args: CLIArgs, dataDir: URL) throws -> Int32 {
     return 0
 }
 
+private func handleRenameKey(args: CLIArgs, dataDir: URL) throws -> Int32 {
+    let sourceIdentifier = args.options["--from"] ?? (args.positional.count >= 1 ? args.positional[0] : "")
+    let targetName = args.options["--to"] ?? (args.positional.count >= 2 ? args.positional[1] : "")
+    guard !sourceIdentifier.isEmpty, !targetName.isEmpty else {
+        fputs("오류: rename-key에는 --from <기존이름> --to <새이름> 옵션(또는 위치 인자 2개)이 필요합니다.\n", stderr)
+        return 2
+    }
+    let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
+    let updated = try store.renameKey(nameOrID: sourceIdentifier, to: targetName)
+    print("이름 변경 완료: \(sourceIdentifier) → \(updated.name) (\(updated.fingerprint))")
+    return 0
+}
+
 private func handleDeleteKey(args: CLIArgs, dataDir: URL) throws -> Int32 {
     guard let target = args.positional.first else {
         fputs("오류: 삭제할 키 이름 또는 UUID를 지정하세요.\n", stderr)
@@ -180,7 +193,7 @@ private func handleStatus(args: CLIArgs, socketURL: URL) throws -> Int32 {
 }
 
 private func handleSSHConfig(args: CLIArgs, socketURL: URL) -> Int32 {
-    let keyName = args.options["--name"] ?? "github-auth"
+    let keyName = args.options["--name"] ?? "github_auth"
     print("""
     # enclave-ssh-queue (Secure Enclave + Touch ID 토글 + 클릭 승인 아웃박스)
     Host github.com
@@ -241,6 +254,8 @@ private func runCLI() -> Int32 {
             return try handleKeygen(args: args, dataDir: dataDir)
         case "keys":
             return try handleKeys(args: args, dataDir: dataDir)
+        case "rename-key":
+            return try handleRenameKey(args: args, dataDir: dataDir)
         case "outbox":
             return try handleOutbox(args: args, dataDir: dataDir)
         case "export-pub":

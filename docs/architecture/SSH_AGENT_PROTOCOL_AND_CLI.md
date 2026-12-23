@@ -5,7 +5,7 @@ authors: [coralstay]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-17'
-updated_date: '2026-12-17'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] OpenSSH 바이너리(ssh, ssh-add, ssh-keygen)와의 바이트 수준 상호운용 규격과 명령줄 인터페이스의 입출력·종료 코드 계약을 명세한다.
@@ -74,12 +74,17 @@ updated_date: '2026-12-17'
 | :--- | :--- | :--- |
 | `enclave-ssh-queue serve` | `[--open-window]` `[--socket <경로>]` | 메뉴바 아웃박스 화면 및 유닉스 도메인 소켓 서버 기동 |
 | `enclave-ssh-queue autostart <install\|uninstall\|status>` | — | `~/Library/LaunchAgents/com.coralstay.enclave-ssh-queue.plist` 등록·해제·상태 확인 |
+| `enclave-ssh-queue gate <install\|uninstall\|status>` | `[--json]` | Git 연결 전 승인 대기 게이트(`core.sshCommand`) 등록·해제·점검 |
+| `enclave-ssh-queue ssh-gate [ssh 인자...]` | — | `core.sshCommand` 진입점(`gate.sock` 승인 대기 후 동일 `PID`로 `/usr/bin/ssh` `execv`) |
+| `enclave-ssh-queue blast` | `[--repo]` `[--staged\|--unpushed\|--head]` `[--depth 1\|2]` `[--max-files N]` `[--max-refs M]` `[--work <이름>]` `[--plan-split]` `[--fail-on-large]` `[--json]` | 수정 파일·수정 함수·1~2 depth 영향 범위 및 3~5파일 분할 계획 출력(예산 초과 시 종료 코드 `3`) |
+| `enclave-ssh-queue diff <상대경로>` | `[--repo]` `[--staged\|--unpushed\|--head]` `[--viewer p4merge]` `[--ref]` `[--stdout]` | 불변 `0400` Git 스냅샷 Diff를 P4Merge 또는 표준출력으로 표시 |
 | `enclave-ssh-queue identity <init\|apply\|verify\|status>` | `[--config]` `[--agents]` `[--human-signing-policy]` `[--dry-run]` `[--register-github]` `[--json]` | 사람·기계(AI) GitHub 인증·서명 키 세트 선언적 관리 및 분리 불변식 검증 |
 | `enclave-ssh-queue keygen` | `--name <이름>` `[--policy toggle-click\|auto-sign\|biometry-timed]` | Secure Enclave P-256 키 생성 및 OpenSSH `.pub` 출력 |
 | `enclave-ssh-queue keys` | `[--json]` | 관리 중인 키 목록·정책·`SHA256:` 지문 조회 |
+| `enclave-ssh-queue rename-key` | `--from <기존이름\|UUID>` `--to <새이름>` | 하드웨어 개인키와 `SHA256:` 지문을 유지한 채 기존 키 표시 이름·주석 제자리 변경 |
 | `enclave-ssh-queue outbox` | `[--pending]` `[--limit N]` `[--json]` | `outbox.db` 대기 요청·한줄 사유·링크·감사 이력 조회 |
 | `enclave-ssh-queue export-pub <이름>` | — | 지정 키의 OpenSSH `.pub` 한 줄 출력 |
 | `enclave-ssh-queue delete-key <이름\|UUID>` | — | 로컬 키 저장소에서 키 삭제 |
 | `enclave-ssh-queue status` | `[--json]` `[--socket <경로>]` | 소켓 실행 여부 및 노출 공개키 개수 출력(미실행 시 종료 코드 `1`) |
 | `enclave-ssh-queue ssh-config` | `[--name <이름>]` `[--socket <경로>]` | `~/.ssh/config` `Host github.com` 설정 조각 출력 |
-| `enclave-ssh-queue --version` / `--help` | — | 버전(`enclave-ssh-queue 0.3.0`) / 도움말 출력(종료 코드 `0`) |
+| `enclave-ssh-queue --version` / `--help` | — | 버전(`enclave-ssh-queue 0.5.2`) / 도움말 출력(종료 코드 `0`) |

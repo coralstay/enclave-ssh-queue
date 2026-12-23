@@ -104,12 +104,12 @@ public struct IdentityProfile: Codable, Equatable, Sendable {
 
     public static func defaultProfile(
         humanSigningPolicy: KeyApprovalPolicy = .toggleClick,
-        agentNames: [String] = ["ai-antigravity", "ai-claude-code"],
+        agentNames: [String] = ["ai-sign-antigravity", "ai-sign-claude-code"],
         humanSignersPath: String? = nil
     ) -> IdentityProfile {
         var specs: [IdentitySpec] = [
             IdentitySpec(
-                name: "github-auth",
+                name: "human-auth-github",
                 role: .humanAuth,
                 policy: .toggleClick,
                 principal: nil,
@@ -117,7 +117,7 @@ public struct IdentityProfile: Codable, Equatable, Sendable {
                 validDays: 365
             ),
             IdentitySpec(
-                name: "git-signing",
+                name: "human-sign-git",
                 role: .humanSigning,
                 policy: humanSigningPolicy,
                 principal: "human",

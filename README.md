@@ -5,11 +5,11 @@ authors: [coralstay, ai-antigravity]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-14'
-updated_date: '2026-12-19'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] AI 코딩 에이전트와 협업할 때 변경 범위가 한꺼번에 커져 수정 지점을 파악하기 어렵고, 원격 푸시·서명 시점에 실제 변경 파일과 영향 범위를 확인하지 못한 채 승인하게 되는 문제를 해결하기 위해,
-  불변 Git 스냅샷 기반 1-depth 폭발 반경·3~5파일 슬라이스 검토·내장 Diff 뷰어와 Touch ID 1회 ON/OFF 토글 + SQLite WAL 아웃박스 마우스 클릭 승인을 결합한다.
+  불변 Git 스냅샷 기반 3계층 호출 그래프 영향 범위·3~5파일 슬라이스 검토·P4Merge 불변 Diff 뷰어와 Touch ID 1회 ON/OFF 토글 + SQLite WAL 아웃박스 마우스 클릭 승인을 결합한다.
 [동작] enclave-ssh-queue의 파일럿 배경, 핵심 구조, 저장소 구성, 설치 및 신원 키 구성, 설계·운영·기술 스택 추적 문서 지도, 적용 경계와 라이선스를 요약한다.
 [확인] make test, make smoke-host, make lint, make tech-stack-check, make docsync-check로 검증한다.
 [한계] macOS 14 이상 Apple Silicon(또는 T2) 환경의 NIST P-256 키만 지원하며, 상세 튜토리얼·명령 사전은 docs/GUIDE.md에 분리한다.
@@ -17,7 +17,7 @@ updated_date: '2026-12-19'
 
 # enclave-ssh-queue
 
-- **소개**: AI 코딩 에이전트와 협업하는 과정에서 변경 지점이 한꺼번에 커지거나 원격 푸시·서명 직전에 수정 범위와 호출 영향을 놓치기 쉬운 문제를 풀기 위해 시작한 파일럿 프로젝트입니다. Apple Secure Enclave 하드웨어 키를 직접 제어하면서, 불변 Git 스냅샷 기반 **1-depth 폭발 반경·3~5파일 슬라이스·내장 Diff 뷰어**로 변경 지점을 먼저 검토하고, 영속 아웃박스(`SQLite3` Write-Ahead Logging)에서 Touch ID 1회 ON/OFF 토글과 마우스 클릭으로 개별·일괄 승인하는 macOS 메뉴바 SSH 에이전트입니다.
+- **소개**: AI 코딩 에이전트와 협업하는 과정에서 변경 지점이 한꺼번에 커지거나 원격 푸시·서명 직전에 수정 범위와 호출 영향을 놓치기 쉬운 문제를 풀기 위해 시작한 파일럿 프로젝트입니다. Apple Secure Enclave 하드웨어 키를 직접 제어하면서, 불변 Git 스냅샷 기반 **3계층 호출 그래프 영향 범위·3~5파일 슬라이스·P4Merge 불변 Diff 뷰어**로 변경 지점을 먼저 검토하고, 영속 아웃박스(`SQLite3` Write-Ahead Logging)에서 Touch ID 1회 ON/OFF 토글과 마우스 클릭으로 개별·일괄 승인하는 macOS 메뉴바 SSH 에이전트입니다.
 - **실측 · 특징**: 제3자 Swift 패키지 의존성 `0`개(macOS 시스템 프레임워크 전용), `self-pipe` 이벤트 소켓 대기 CPU `0%` · 동시 연결 상한 `64`, `BEGIN IMMEDIATE` 원자 단일 점유 및 연결 전 게이트(`gate.sock` · `ssh-gate`) 유휴 만료 `0`건, 불변 스냅샷 TOCTOU·심볼릭 링크·옵션 주입 차단, 기술 스택 `20`종 자동 추적(`--check`), `SLSA v1.0`/`SPDX 2.3` 릴리스.
 - **설치 · 쇼케이스**: `brew tap coralstay/tap && brew install --cask coralstay/tap/enclave-ssh-queue` · [상세 사용 가이드 (`docs/GUIDE.md`)](docs/GUIDE.md) · [릴리스 및 Homebrew 가이드](docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md)
 - **설계 · 운영 문서**: [아키텍처](docs/architecture/ARCHITECTURE.md) · [아웃박스·동시성](docs/architecture/OUTBOX_AND_CONCURRENCY_DESIGN.md) · [프로토콜·CLI](docs/architecture/SSH_AGENT_PROTOCOL_AND_CLI.md) · [CI/CD·검증 가이드](docs/operations/CICD_AND_VERIFICATION_GUIDE.md) · [배포·릴리스](docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md) · [이전·장애 런북](docs/operations/MIGRATION_AND_RUNBOOK.md) · [보안 감사·위협 모델](docs/security/THREAT_MODEL_AND_AUDIT.md) · [지원 환경·한계](docs/compatibility.md) · [기술 스택 추적 (20종)](docs/tech-stack/README.md) · [전체 문서](docs/README.md)
@@ -31,11 +31,11 @@ updated_date: '2026-12-19'
 flowchart LR
     SSH["git / ssh / ssh-keygen"] -->|"AF_UNIX (0600) + self-pipe poll"| SRV["SSHAgentSocketServer (연결 상한 64)"]
     GATE["ssh-gate (core.sshCommand)"] -->|"gate.sock 연결 전 무제한 대기"| Q["actor ApprovalQueueCoordinator"]
-    SRV -->|"KERN_PROCARGS2 · 불변 Git 1-depth 폭발 반경"| INSP["PeerProcessInspector · BlastRadiusAnalyzer"]
+    SRV -->|"KERN_PROCARGS2 · 불변 Git 영향 범위"| INSP["PeerProcessInspector · BlastRadiusAnalyzer"]
     INSP -->|"3~5파일 슬라이스 · 불변 Diff 스냅샷"| DIFF["ApprovalSlicePolicy · DiffViewerLauncher"]
     INSP --> Q
     Q <-->|"BEGIN IMMEDIATE 원자 단일 점유"| DB["OutboxStore (SQLite3 WAL outbox.db)"]
-    UI["메뉴바 팝오버 (내장 Diff · Touch ID 1회 토글)"] -->|"generation 재진입 차단"| U["actor UnlockSessionManager"]
+    UI["메뉴바 팝오버 (P4Merge Diff · Touch ID 1회 토글)"] -->|"generation 재진입 차단"| U["actor UnlockSessionManager"]
     UI -->|"변경 지점 확인 후 [승인] · [리프레시]"| Q
     Q -->|"전용 직렬 큐 (액터 비블로킹)"| SE["SecureEnclaveKeyStore (Apple Secure Enclave P-256)"]
     SE -->|"ecdsa-sha2-nistp256 서명"| SRV
@@ -43,9 +43,9 @@ flowchart LR
 
 | 키 역할 (예시 이름) | 권장 정책 | 동작 및 보안 의도 |
 | :--- | :--- | :--- |
-| **원격 저장소 인증 키** (`github-auth`) | `toggle-click` | 변경 파일·1-depth 폭발 반경·Diff 검토 후 Touch ID 1회 ON/OFF 토글 + 마우스 클릭 승인, `gate.sock` 사전 대기로 GitHub 유휴 끊김 차단 |
-| **사람 커밋·승인 서명 키** (`git-signing`) | `toggle-click` 또는 `biometry-timed` | 사람 전용 `allowed_signers` · `human-signers` 등록. 동일 사용자 우회 차단 시 `biometry-timed` 선택 |
-| **인공지능 에이전트 서명 키** (`ai-antigravity`, `ai-claude-code`) | `auto-sign` | 비추출 하드웨어 키 즉시 서명 + `outbox.db` `AUTO_APPROVED` 영구 감사 기록, 사람 게이트와 분리 |
+| **원격 저장소 인증 키** (`human-auth-github`) | `toggle-click` | 변경 파일·영향 범위·P4Merge Diff 검토 후 Touch ID 1회 ON/OFF 토글 + 마우스 클릭 승인, `gate.sock` 사전 대기로 GitHub 유휴 끊김 차단 |
+| **사람 커밋·승인 서명 키** (`human-sign-git`) | `toggle-click` 또는 `biometry-timed` | 사람 전용 `allowed_signers` · `human-signers` 등록. 동일 사용자 우회 차단 시 `biometry-timed` 선택 |
+| **인공지능 에이전트 서명 키** (`ai-sign-antigravity`, `ai-sign-claude-code`) | `auto-sign` | 비추출 하드웨어 키 즉시 서명 + `outbox.db` `AUTO_APPROVED` 영구 감사 기록, 사람 게이트와 분리 |
 
 ---
 
@@ -54,8 +54,8 @@ flowchart LR
 ```text
 enclave-ssh-queue/
 ├── Package.swift          # Swift 6 패키지 및 실행 타깃 정의 (macOS 14+, 외부 의존성 0개)
-├── Sources/               # EnclaveSSHQueueCore(프로토콜·아웃박스·폭발 반경·Diff·키) · EnclaveSSHQueueCLI(메뉴바 앱·CLI)
-├── Tests/                 # 7개 스위트 단위 · 정책 · 폭발 반경 · TOCTOU · 10중 동시성 · OpenSSH/ssh-gate 종단간 테스트
+├── Sources/               # EnclaveSSHQueueCore(프로토콜·아웃박스·영향 범위·Diff·키) · EnclaveSSHQueueCLI(메뉴바 앱·CLI)
+├── Tests/                 # 8개 스위트 단위 · 정책 · 3계층 호출 그래프 · TOCTOU · 10중 동시성 · OpenSSH/ssh-gate 종단간 테스트
 ├── scripts/               # 4계층 호스트 스모크(smoke_host.py) · 기술 스택 추적 생성/검증기(generate_tech_stack_docs.py)
 ├── docs/                  # GUIDE · 아키텍처 · 운영/CI/런북 · 보안 · 호환성 · 기술 스택 추적(20종) · 운영/docsync 리포트
 ├── references/            # 적용 외부 표준 규격(OpenSSH · RFC 4251/5656 · SQLite3 · SLSA/SPDX) 및 내부 계약
@@ -80,15 +80,15 @@ xattr -dr com.apple.quarantine /Applications/EnclaveSSHQueue.app
 ### 소스 빌드 · 전체 검증 및 사람·기계(AI) 키 세트 일괄 구성
 
 ```bash
-make test                                                           # 1~3계층 단위·폭발 반경·동시성·OpenSSH/ssh-gate 종단간 테스트
+make test                                                           # 1~3계층 단위·영향 범위·동시성·OpenSSH/ssh-gate 종단간 테스트
 make lint && make tech-stack-check && make docsync-check            # 헤더 · 기술 스택 20종 정합성 · docsync v2.1 엄격 검증
 make smoke-host                                                     # 4계층 호스트 실소켓·신원·코드서명·린트·CLI 감사 스모크
-enclave-ssh-queue identity init --agents ai-antigravity,ai-claude-code
+enclave-ssh-queue identity init --agents ai-sign-antigravity,ai-sign-claude-code
 enclave-ssh-queue identity apply --register-github                  # 키 생성·.pub·allowed_signers·~/.ssh/config 비파괴 적용
 enclave-ssh-queue identity verify                                   # 사람/AI 키 분리 불변식 일괄 검증
 ```
 
-`SLSA v1` 출처 증명 검증(`gh attestation verify`), 수동 `keygen`, 전체 14개 명령줄 인터페이스 사전(`serve` · `gate` · `blast` · `diff` · `outbox` 등)은 [상세 가이드 (`docs/GUIDE.md`)](docs/GUIDE.md)를 참고합니다.
+`SLSA v1` 출처 증명 검증(`gh attestation verify`), 수동 `keygen`/`rename-key`, 전체 15개 명령줄 인터페이스 사전(`serve` · `gate` · `blast` · `diff` · `rename-key` · `outbox` 등)은 [상세 가이드 (`docs/GUIDE.md`)](docs/GUIDE.md)를 참고합니다.
 
 ---
 
@@ -96,7 +96,7 @@ enclave-ssh-queue identity verify                                   # 사람/AI 
 
 | 문서 | 경로 | 내용 |
 | :--- | :--- | :--- |
-| **상세 사용 가이드** | [`docs/GUIDE.md`](docs/GUIDE.md) | 6대 설계 원칙, 키 역할 분리 상세, 설치·`identity` 절차, 14개 명령줄 사전, 정책별 신뢰 경계 |
+| **상세 사용 가이드** | [`docs/GUIDE.md`](docs/GUIDE.md) | 6대 설계 원칙, 키 역할 분리 상세, 설치·`identity` 절차, 15개 명령줄 사전, 정책별 신뢰 경계 |
 | **시스템 아키텍처** | [`docs/architecture/ARCHITECTURE.md`](docs/architecture/ARCHITECTURE.md) | `Core` 대 `CLI` 모듈 경계, 액터·스레드 격리, 의존성 역전, 외부 결합 `0` 구조 |
 | **아웃박스 · 동시성 설계** | [`docs/architecture/OUTBOX_AND_CONCURRENCY_DESIGN.md`](docs/architecture/OUTBOX_AND_CONCURRENCY_DESIGN.md) | `SQLite3 WAL` 스키마, `BEGIN IMMEDIATE` 상태 머신, `self-pipe`, `generation` 재진입 방어 |
 | **OpenSSH 프로토콜 · CLI** | [`docs/architecture/SSH_AGENT_PROTOCOL_AND_CLI.md`](docs/architecture/SSH_AGENT_PROTOCOL_AND_CLI.md) | 4바이트 프레이밍, `ecdsa-sha2-nistp256`, 커널 피어 검사기, 명령줄 인터페이스 계약 |

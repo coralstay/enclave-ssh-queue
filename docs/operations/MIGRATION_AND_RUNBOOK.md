@@ -5,7 +5,7 @@ authors: [coralstay]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-17'
-updated_date: '2026-12-17'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] 기존 SSH 에이전트에서 enclave-ssh-queue로 무중단·무잠금(Zero-Lockout) 이전하는 안전한 순서와 실운영 장애 대응 절차를 문서화한다.
@@ -27,7 +27,7 @@ updated_date: '2026-12-17'
 ### 가장 빠른 방법: `enclave-ssh-queue identity` 선언적 모듈 (v0.3.0+)
 ```bash
 # 1) 프로파일 생성 (~/.config/enclave-ssh-queue/identities.json)
-enclave-ssh-queue identity init --agents ai-antigravity,ai-claude-code
+enclave-ssh-queue identity init --agents ai-sign-antigravity,ai-sign-claude-code
 
 # 2) 미리보기 후 적용 (키 생성 · .pub 내보내기 · allowed_signers/ssh_config 비파괴 갱신 · GitHub 등록)
 enclave-ssh-queue identity apply --dry-run
@@ -42,19 +42,22 @@ enclave-ssh-queue identity verify
 ### ① 4종 `Secure Enclave` 키 생성 및 공개키 내보내기
 ```bash
 # 사람 키 2종 (Touch ID 1회 토글 ON + 마우스 클릭 승인; 고위험 서명 키는 biometry-timed 선택 가능)
-enclave-ssh-queue keygen --name github-auth --policy toggle-click
-enclave-ssh-queue keygen --name git-signing --policy toggle-click
+enclave-ssh-queue keygen --name human-auth-github --policy toggle-click
+enclave-ssh-queue keygen --name human-sign-git --policy toggle-click
 
 # 인공지능 에이전트 키 2종 (비추출 하드웨어 자동 서명 + 아웃박스 AUTO_APPROVED 감사 기록)
-enclave-ssh-queue keygen --name ai-antigravity --policy auto-sign
-enclave-ssh-queue keygen --name ai-claude-code --policy auto-sign
+enclave-ssh-queue keygen --name ai-sign-antigravity --policy auto-sign
+enclave-ssh-queue keygen --name ai-sign-claude-code --policy auto-sign
 
-# 공개키 내보내기
-enclave-ssh-queue export-pub github-auth > ~/.ssh/enclave_ssh_queue_github_auth.pub
-enclave-ssh-queue export-pub git-signing > ~/.ssh/enclave_ssh_queue_git_signing.pub
-enclave-ssh-queue export-pub ai-antigravity > ~/.ssh/enclave_ssh_queue_ai_antigravity.pub
-enclave-ssh-queue export-pub ai-claude-code > ~/.ssh/enclave_ssh_queue_ai_claude_code.pub
+# 공개키 내보내기 (기존 설정 호환을 위해 .pub 파일명 유지)
+enclave-ssh-queue export-pub human-auth-github > ~/.ssh/enclave_ssh_queue_github_auth.pub
+enclave-ssh-queue export-pub human-sign-git > ~/.ssh/enclave_ssh_queue_git_signing.pub
+enclave-ssh-queue export-pub ai-sign-antigravity > ~/.ssh/enclave_ssh_queue_ai_antigravity.pub
+enclave-ssh-queue export-pub ai-sign-claude-code > ~/.ssh/enclave_ssh_queue_ai_claude_code.pub
 chmod 0644 ~/.ssh/enclave_ssh_queue_*.pub
+
+# 기존 구 명칭 키를 재생성·GitHub 재등록 없이 제자리 이름 변경할 때
+# enclave-ssh-queue rename-key --from <기존이름> --to <새이름>
 
 # 실행 중인 메뉴바 데몬이 새 키 4종을 즉시 노출하도록 재로드
 /Applications/EnclaveSSHQueue.app/Contents/MacOS/enclave-ssh-queue autostart install
@@ -94,7 +97,7 @@ gh ssh-key add ~/.ssh/enclave_ssh_queue_ai_claude_code.pub --type signing --titl
   ```zsh
   export SSH_AUTH_SOCK="$HOME/Library/Application Support/enclave-ssh-queue/agent.sock"
   ```
-- `~/.ssh/allowed_signers`에 `human`, `ai-antigravity`, `ai-claude-code` 3행 추가(기존 행 유지), 사람 승인 게이트(`human-signers`)를 쓰는 경우 오직 `git-signing` 지문만 추가.
+- `~/.ssh/allowed_signers`에 `human`, `ai-antigravity`, `ai-claude-code` 주체 3행 추가(기존 행 유지), 사람 승인 게이트(`human-signers`)를 쓰는 경우 오직 사람 서명 키(`human-sign-git`) 지문만 추가.
 
 ### ④ 실하드웨어 검증
 ```bash

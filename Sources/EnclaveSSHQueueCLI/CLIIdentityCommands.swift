@@ -58,7 +58,7 @@ private func handleIdentityInit(args: CLIArgs, manager: IdentityManager) throws 
     if let rawAgents = args.options["--agents"] {
         agentNames = rawAgents.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
     } else {
-        agentNames = ["ai-antigravity", "ai-claude-code"]
+        agentNames = ["ai-sign-antigravity", "ai-sign-claude-code"]
     }
 
     let profile = IdentityProfile.defaultProfile(

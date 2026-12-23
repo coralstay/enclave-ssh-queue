@@ -5,7 +5,7 @@ authors: [coralstay]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-17'
-updated_date: '2026-12-17'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] Secure Enclave 기반 SSH 에이전트의 보안 보장 범위, 의도적 트레이드오프, 잔여 위협과 취약점 제보 경로를 투명하게 공개한다.
@@ -20,8 +20,8 @@ updated_date: '2026-12-17'
 
 | 버전 | 보안 패치 지원 |
 | :--- | :--- |
-| `0.2.x` | 지원 중 (최신) |
-| `0.1.x` | 지원 종료 (`0.2.0` 이상으로 업그레이드 권장) |
+| `0.5.x` | 지원 중 (`0.5.2` 최신) |
+| `0.4.x` 이하 | 지원 종료 (`0.5.x` 이상으로 업그레이드 권장) |
 
 ---
 
@@ -47,7 +47,7 @@ updated_date: '2026-12-17'
 
 | 잔여 위협 | 발생 조건 | 완화 방법 |
 | :--- | :--- | :--- |
-| **동일 사용자 악성 프로세스의 키 핸들 직접 호출** | `toggle-click` 키는 애플 펌웨어 300초 제한(`.biometryCurrentSet`)을 피하기 위해 하드웨어 속성에 `[.privateKeyUsage]`만 사용하므로, 같은 macOS 로그인 사용자 권한을 이미 탈취한 악성 코드가 `keys/*.json`을 읽어 `CryptoKit`으로 직접 서명 호출 가능 | 고위험 키(예: 사람 최종 승인 서명 키 `git-signing`)에는 `--policy biometry-timed`를 지정하면 하드웨어 `.biometryCurrentSet`가 강제되어 동일 사용자 프로세스가 파일을 훔쳐도 Touch ID 없이는 `Secure Enclave`가 서명을 거부합니다(직렬 아웃박스 덕분에 멀티 인증 교착은 여전히 0건). |
+| **동일 사용자 악성 프로세스의 키 핸들 직접 호출** | `toggle-click` 키는 애플 펌웨어 300초 제한(`.biometryCurrentSet`)을 피하기 위해 하드웨어 속성에 `[.privateKeyUsage]`만 사용하므로, 같은 macOS 로그인 사용자 권한을 이미 탈취한 악성 코드가 `keys/*.json`을 읽어 `CryptoKit`으로 직접 서명 호출 가능 | 고위험 키(예: 사람 최종 승인 서명 키 `human-sign-git`)에는 `--policy biometry-timed`를 지정하면 하드웨어 `.biometryCurrentSet`가 강제되어 동일 사용자 프로세스가 파일을 훔쳐도 Touch ID 없이는 `Secure Enclave`가 서명을 거부합니다(직렬 아웃박스 덕분에 멀티 인증 교착은 여전히 0건). |
 | **화면 잠금 전 장시간 유휴 상태** | 화면 보호기·잠금 대기 시간이 길 때 토글을 `ON`으로 둔 채 자리를 비운 경우 | 토글이 `ON`이어도 마우스 클릭 없이는 서명되지 않으며, macOS 화면 잠금 시간을 짧게 두거나 메뉴바 팝오버의 `창 닫을 때 자동 OFF` 옵션을 켤 수 있습니다. |
 | **미공증(Ad-hoc 서명) Gatekeeper 경고** | Apple Developer ID 유료 인증서 공증 전 배포본 | GitHub Release 자산의 `SHA256SUMS.txt`와 `gh attestation verify` 빌드 출처 증명을 검증한 뒤 `xattr -dr com.apple.quarantine`으로 격리 속성을 해제합니다. |
 

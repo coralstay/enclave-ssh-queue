@@ -34,6 +34,8 @@ final class QueueViewModel: ObservableObject {
     @Published var selectedTab: PopoverTab = .queue
     @Published var newKeyName: String = ""
     @Published var newKeyPolicy: KeyApprovalPolicy = .toggleClick
+    @Published var renamingKeyID: UUID?
+    @Published var renameKeyDraft: String = ""
     @Published var errorBanner: String?
     @Published var toastMessage: String?
     @Published var isRefreshing: Bool = false
@@ -260,6 +262,33 @@ final class QueueViewModel: ObservableObject {
                 created.publicKeyOpenSSH,
                 toast: "키 '\(created.name)' (\(policy.displayBadge)) 생성 및 공개키 복사 완료"
             )
+        } catch {
+            errorBanner = describe(error)
+        }
+    }
+
+    func beginRenamingKey(_ key: ManagedKeyMetadata) {
+        errorBanner = nil
+        renamingKeyID = key.id
+        renameKeyDraft = key.name
+    }
+
+    func cancelRenamingKey() {
+        renamingKeyID = nil
+        renameKeyDraft = ""
+    }
+
+    func commitRenamingKey(keyID: UUID) {
+        errorBanner = nil
+        let targetName = renameKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetName.isEmpty else { return }
+        let previousName = keys.first(where: { $0.id == keyID })?.name ?? keyID.uuidString
+        do {
+            let updated = try keyStore.renameKey(nameOrID: keyID.uuidString, to: targetName)
+            keys = keyStore.listKeys()
+            renamingKeyID = nil
+            renameKeyDraft = ""
+            showToast("키 이름 변경 완료: '\(previousName)' → '\(updated.name)'")
         } catch {
             errorBanner = describe(error)
         }
