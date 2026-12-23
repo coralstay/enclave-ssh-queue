@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-18'
+// updated_date: '2026-12-23'
 // ---
 // [왜] 파일 A의 함수를 수정·삭제하거나 이름을 바꿨을 때 파일명만 보거나 작업 트리 디스크를 그대로 읽으면
 //   TOCTOU 변조·심볼릭 링크 탈출·머지 커밋 누락·한글 경로 깨짐·헝크 헤더 위조로 1-depth 참조가 빠질 수 있다.
@@ -217,6 +217,98 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
             return "\(tagPart)수정 \(modifiedFiles.count) · 함수 \(modifiedSymbols.count) · 1-depth \(referencingFiles.count)"
         }
         return "\(tagPart)수정 \(modifiedFiles.count) · 1-depth \(referencingFiles.count)"
+    }
+
+    /// Deterministic risk categories derived strictly from immutable modified file paths (zero LLM).
+    public var sensitivePathCategories: [String] {
+        guard !modifiedFiles.isEmpty else { return [] }
+        var categories: [String] = []
+        var hasSecurity = false
+        var hasCI = false
+        var hasInfra = false
+        var hasDatabase = false
+        var hasBuildDependency = false
+
+        for rawPath in modifiedFiles {
+            let normalizedPath = rawPath.lowercased()
+            let fileName = URL(fileURLWithPath: normalizedPath).lastPathComponent
+
+            if normalizedPath.hasPrefix(".github/workflows/")
+                || normalizedPath.contains("/.github/workflows/")
+                || normalizedPath.hasPrefix("rulesets/")
+                || normalizedPath.contains("/rulesets/")
+            {
+                hasCI = true
+            }
+            if normalizedPath.contains("security")
+                || normalizedPath.contains("auth")
+                || normalizedPath.contains("rls")
+                || normalizedPath.contains("secret")
+                || fileName == ".env"
+                || fileName.hasPrefix(".env.")
+                || fileName.hasSuffix(".entitlements")
+                || fileName.hasSuffix(".pem")
+                || fileName.hasSuffix(".key")
+            {
+                hasSecurity = true
+            }
+            if normalizedPath.hasPrefix("infra/")
+                || normalizedPath.contains("/infra/")
+                || normalizedPath.contains("terraform")
+                || fileName.hasSuffix(".tf")
+                || fileName.hasSuffix(".tfvars")
+                || normalizedPath.hasPrefix("helm/")
+                || normalizedPath.contains("/helm/")
+                || normalizedPath.hasPrefix("k8s/")
+                || normalizedPath.contains("/k8s/")
+                || fileName == "dockerfile"
+                || fileName.hasPrefix("dockerfile.")
+                || fileName.hasPrefix("docker-compose")
+            {
+                hasInfra = true
+            }
+            if fileName.hasSuffix(".sql")
+                || normalizedPath.contains("migration")
+                || normalizedPath.contains("alembic")
+                || normalizedPath.contains("flyway")
+            {
+                hasDatabase = true
+            }
+            if fileName == "package.swift"
+                || fileName == "package.json"
+                || fileName == "package-lock.json"
+                || fileName == "pyproject.toml"
+                || fileName == "build.gradle"
+                || fileName == "build.gradle.kts"
+                || fileName == "pom.xml"
+                || fileName == "makefile"
+                || fileName == ".tool-versions"
+            {
+                hasBuildDependency = true
+            }
+        }
+
+        if hasSecurity { categories.append("보안·인증") }
+        if hasCI { categories.append("CI") }
+        if hasInfra { categories.append("인프라") }
+        if hasDatabase { categories.append("DB·SQL") }
+        if hasBuildDependency { categories.append("빌드·의존성") }
+        return categories
+    }
+
+    /// Concise deterministic scope tag embedded inside the 1-line Git approval summary.
+    public var compactScopeSummary: String {
+        guard !modifiedFiles.isEmpty else { return "" }
+        let truncationSuffix = truncated ? "+" : ""
+        var summaryParts: [String] = ["수정 \(modifiedFiles.count)개"]
+        if !referencingFiles.isEmpty {
+            summaryParts.append("1-depth \(referencingFiles.count)\(truncationSuffix)개")
+        }
+        let sensitiveCategories = sensitivePathCategories
+        if !sensitiveCategories.isEmpty {
+            summaryParts.append("[민감: \(sensitiveCategories.joined(separator: "·"))]")
+        }
+        return summaryParts.joined(separator: " · ")
     }
 
     /// Concise 1-line summary for outbox cards, pending-summary.md, and CLI output.
