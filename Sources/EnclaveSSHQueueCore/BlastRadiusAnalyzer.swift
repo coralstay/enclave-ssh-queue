@@ -24,21 +24,6 @@ public enum BlastRadiusAnalyzer {
     internal static let maxBatchOutputBytes = 32 * 1024 * 1024
     internal static let gitTimeoutSeconds: TimeInterval = 2.5
 
-    internal static let dangerousGitEnvKeys: Set<String> = [
-        "GIT_EXTERNAL_DIFF",
-        "GIT_TEXTCONV",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_PAGER",
-    ]
-
     internal static let genericStemStoplist: Set<String> = [
         "main", "index", "readme", "license", "changelog", "security", "contributing",
         "init", "__init__", "mod", "lib", "app", "test", "tests", "spec", "config",

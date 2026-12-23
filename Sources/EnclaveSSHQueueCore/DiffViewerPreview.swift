@@ -7,8 +7,8 @@
 // created_date: '2026-12-23'
 // updated_date: '2026-12-23'
 // ---
-// [왜] Diff 미리보기 페이로드 조립(바이너리 감지·참조 소스 하이라이트·160KB 상한)을
-//   라인 단위 파서(DiffViewerLineParser)와 분리해 400줄 이하로 유지한다.
+// [왜] DiffTargetDescriptor 매개변수 객체(Introduce Parameter Object)로 7~9개 중복 매개변수 뭉치를 제거하고
+//   미리보기 조립 로직을 라인 단위 파서(DiffViewerLineParser)와 분리해 가독성을 높인다.
 // [동작] 검증된 Git 커밋/인덱스에서 Unified Diff와 참조 소스 미리보기를 생성해 DiffPreviewPayload로 반환한다.
 // [확인] Tests/EnclaveSSHQueueCoreTests/ApprovalSliceAndViewerTests.swift의 Diff 미리보기·바이너리 테스트로 검증한다.
 // [한계] 바이너리 파일은 텍스트 Diff 대신 안내 메시지를 반환하며 최대 3,000줄·160KB 초과분은 절단된다.
@@ -17,7 +17,6 @@ import Foundation
 
 extension DiffViewerLauncher {
     /// Builds an immutable diff or reference-file preview straight from Git commit/index objects (TOCTOU-safe).
-    /// Pre-parses display lines off the main thread with bounded line & per-line char caps.
     public static func buildPreview(
         repoRoot: String,
         relativePath: String,
@@ -27,86 +26,56 @@ extension DiffViewerLauncher {
         isReferenceOnly: Bool,
         matchedSymbols: [String] = []
     ) -> DiffPreviewPayload {
-        do {
-            _ = try validateRelativePath(relativePath, inside: repoRoot)
-            if let oldPath = oldRelativePath {
-                _ = try validateRelativePath(oldPath, inside: repoRoot)
-            }
-            try validateGitRef(baseRef)
-            try validateGitRef(headRef)
-        } catch {
-            return errorPreviewPayload(
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                oldRelativePath: oldRelativePath,
-                baseRef: baseRef,
-                headRef: headRef,
-                isReferenceOnly: isReferenceOnly,
-                message: error.localizedDescription
-            )
-        }
-
-        if isReferenceOnly {
-            return buildReferencePreview(
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                baseRef: baseRef,
-                headRef: headRef,
-                matchedSymbols: matchedSymbols
-            )
-        }
-
-        let diffOutcome = fetchUnifiedDiff(
+        let target = DiffTargetDescriptor(
             repoRoot: repoRoot,
             relativePath: relativePath,
             oldRelativePath: oldRelativePath,
             baseRef: baseRef,
-            headRef: headRef
+            headRef: headRef,
+            isReferenceOnly: isReferenceOnly
         )
-        switch diffOutcome {
-        case let .failure(error):
-            return errorPreviewPayload(
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                oldRelativePath: oldRelativePath,
-                baseRef: baseRef,
-                headRef: headRef,
-                isReferenceOnly: false,
-                message: error.localizedDescription
-            )
-        case let .success(rawDiffData):
-            return buildUnifiedDiffPayload(
-                rawDiffData: rawDiffData,
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                oldRelativePath: oldRelativePath,
-                baseRef: baseRef,
-                headRef: headRef
-            )
+        return buildPreview(for: target, matchedSymbols: matchedSymbols)
+    }
+
+    /// Parameter-object entry point for immutable diff or reference-file preview generation.
+    public static func buildPreview(
+        for target: DiffTargetDescriptor,
+        matchedSymbols: [String] = []
+    ) -> DiffPreviewPayload {
+        do {
+            try validateTargetDescriptor(target)
+        } catch {
+            return errorPreviewPayload(for: target, message: error.localizedDescription)
         }
+
+        if target.isReferenceOnly {
+            return buildReferencePreview(for: target, matchedSymbols: matchedSymbols)
+        }
+
+        switch fetchUnifiedDiff(for: target) {
+        case let .failure(error):
+            return errorPreviewPayload(for: target, message: error.localizedDescription)
+        case let .success(rawDiffData):
+            return buildUnifiedDiffPayload(rawDiffData: rawDiffData, target: target)
+        }
+    }
+
+    internal static func validateTargetDescriptor(_ target: DiffTargetDescriptor) throws {
+        _ = try validateRelativePath(target.relativePath, inside: target.repoRoot)
+        if let oldPath = target.oldRelativePath {
+            _ = try validateRelativePath(oldPath, inside: target.repoRoot)
+        }
+        try validateGitRef(target.baseRef)
+        try validateGitRef(target.headRef)
     }
 
     private static func buildUnifiedDiffPayload(
         rawDiffData: Data,
-        repoRoot: String,
-        relativePath: String,
-        oldRelativePath: String?,
-        baseRef: String,
-        headRef: String
+        target: DiffTargetDescriptor
     ) -> DiffPreviewPayload {
         if isBinaryData(rawDiffData) {
             let notice = "(바이너리 파일은 텍스트 Diff를 표시할 수 없습니다)"
-            return singleNoticePayload(
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                oldRelativePath: oldRelativePath,
-                baseRef: baseRef,
-                headRef: headRef,
-                isReferenceOnly: false,
-                contentKind: .binaryFile,
-                diffText: notice,
-                displayNotice: notice
-            )
+            return singleNoticePayload(for: target, contentKind: .binaryFile, diffText: notice, displayNotice: notice)
         }
 
         let rawDiff = String(decoding: rawDiffData, as: UTF8.self)
@@ -116,12 +85,7 @@ extension DiffViewerLauncher {
         if isBinaryPatch {
             let summaryNotice = "(바이너리 파일 변경 — 텍스트 Diff를 표시할 수 없습니다)"
             return singleNoticePayload(
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                oldRelativePath: oldRelativePath,
-                baseRef: baseRef,
-                headRef: headRef,
-                isReferenceOnly: false,
+                for: target,
                 contentKind: .binaryFile,
                 diffText: summaryNotice + "\n" + rawDiff,
                 displayNotice: summaryNotice
@@ -130,28 +94,18 @@ extension DiffViewerLauncher {
 
         if rawDiff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let emptyNotice = "(변경 diff 텍스트가 비어 있거나 바이너리 파일입니다)"
-            return singleNoticePayload(
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                oldRelativePath: oldRelativePath,
-                baseRef: baseRef,
-                headRef: headRef,
-                isReferenceOnly: false,
-                contentKind: .emptyNoChanges,
-                diffText: emptyNotice,
-                displayNotice: emptyNotice
-            )
+            return singleNoticePayload(for: target, contentKind: .emptyNoChanges, diffText: emptyNotice, displayNotice: emptyNotice)
         }
 
         let lineCounts = countDiffLines(rawDiff)
         let parsed = parseUnifiedDiffLines(rawDiff)
         let truncatedPreview = applyCharacterCap(rawDiff, alreadyTruncated: parsed.isTruncated)
         return DiffPreviewPayload(
-            repoRoot: repoRoot,
-            relativePath: relativePath,
-            oldRelativePath: oldRelativePath,
-            baseRef: baseRef,
-            headRef: headRef,
+            repoRoot: target.repoRoot,
+            relativePath: target.relativePath,
+            oldRelativePath: target.oldRelativePath,
+            baseRef: target.baseRef,
+            headRef: target.headRef,
             isReferenceOnly: false,
             contentKind: .unifiedDiff,
             diffText: truncatedPreview.text,
@@ -164,48 +118,23 @@ extension DiffViewerLauncher {
     }
 
     private static func buildReferencePreview(
-        repoRoot: String,
-        relativePath: String,
-        baseRef: String,
-        headRef: String,
+        for target: DiffTargetDescriptor,
         matchedSymbols: [String]
     ) -> DiffPreviewPayload {
-        let blobOutcome = readImmutableBlob(repoRoot: repoRoot, ref: headRef, relativePath: relativePath)
+        let blobOutcome = readImmutableBlob(
+            repoRoot: target.repoRoot,
+            ref: target.headRef,
+            relativePath: target.relativePath
+        )
         if let errorMessage = blobOutcome.errorMessage {
-            return errorPreviewPayload(
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                oldRelativePath: nil,
-                baseRef: baseRef,
-                headRef: headRef,
-                isReferenceOnly: true,
-                message: errorMessage
-            )
+            return errorPreviewPayload(for: target, message: errorMessage)
         }
         guard let blobData = blobOutcome.data else {
-            return errorPreviewPayload(
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                oldRelativePath: nil,
-                baseRef: baseRef,
-                headRef: headRef,
-                isReferenceOnly: true,
-                message: "참조 파일 내용을 읽을 수 없습니다."
-            )
+            return errorPreviewPayload(for: target, message: "참조 파일 내용을 읽을 수 없습니다.")
         }
         if isBinaryData(blobData) {
             let notice = "(바이너리 파일은 텍스트 미리보기를 지원하지 않습니다)"
-            return singleNoticePayload(
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                oldRelativePath: nil,
-                baseRef: baseRef,
-                headRef: headRef,
-                isReferenceOnly: true,
-                contentKind: .binaryFile,
-                diffText: notice,
-                displayNotice: notice
-            )
+            return singleNoticePayload(for: target, contentKind: .binaryFile, diffText: notice, displayNotice: notice)
         }
 
         let content = String(decoding: blobData, as: UTF8.self)
@@ -214,10 +143,10 @@ extension DiffViewerLauncher {
         let displayLines = buildReferenceDisplayLines(sourceLines: sourceLines, matchedLineNumbers: matchedLineNumbers)
         let truncatedPreview = applyCharacterCap(content, alreadyTruncated: sourceLines.count > maxPreviewLines)
         return DiffPreviewPayload(
-            repoRoot: repoRoot,
-            relativePath: relativePath,
-            baseRef: baseRef,
-            headRef: headRef,
+            repoRoot: target.repoRoot,
+            relativePath: target.relativePath,
+            baseRef: target.baseRef,
+            headRef: target.headRef,
             isReferenceOnly: true,
             contentKind: .referenceSource,
             diffText: truncatedPreview.text,
@@ -277,44 +206,34 @@ extension DiffViewerLauncher {
     }
 
     private static func errorPreviewPayload(
-        repoRoot: String,
-        relativePath: String,
-        oldRelativePath: String?,
-        baseRef: String,
-        headRef: String,
-        isReferenceOnly: Bool,
+        for target: DiffTargetDescriptor,
         message: String
     ) -> DiffPreviewPayload {
         DiffPreviewPayload(
-            repoRoot: repoRoot,
-            relativePath: relativePath,
-            oldRelativePath: oldRelativePath,
-            baseRef: baseRef,
-            headRef: headRef,
-            isReferenceOnly: isReferenceOnly,
+            repoRoot: target.repoRoot,
+            relativePath: target.relativePath,
+            oldRelativePath: target.isReferenceOnly ? nil : target.oldRelativePath,
+            baseRef: target.baseRef,
+            headRef: target.headRef,
+            isReferenceOnly: target.isReferenceOnly,
             diffText: "",
             errorMessage: message
         )
     }
 
     private static func singleNoticePayload(
-        repoRoot: String,
-        relativePath: String,
-        oldRelativePath: String?,
-        baseRef: String,
-        headRef: String,
-        isReferenceOnly: Bool,
+        for target: DiffTargetDescriptor,
         contentKind: DiffContentKind,
         diffText: String,
         displayNotice: String
     ) -> DiffPreviewPayload {
         DiffPreviewPayload(
-            repoRoot: repoRoot,
-            relativePath: relativePath,
-            oldRelativePath: oldRelativePath,
-            baseRef: baseRef,
-            headRef: headRef,
-            isReferenceOnly: isReferenceOnly,
+            repoRoot: target.repoRoot,
+            relativePath: target.relativePath,
+            oldRelativePath: target.isReferenceOnly ? nil : target.oldRelativePath,
+            baseRef: target.baseRef,
+            headRef: target.headRef,
+            isReferenceOnly: target.isReferenceOnly,
             contentKind: contentKind,
             diffText: diffText,
             parsedLines: [DiffDisplayLine(id: 1, lineNumberLabel: "—", text: displayNotice, style: .normal)],

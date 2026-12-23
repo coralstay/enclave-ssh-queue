@@ -104,10 +104,10 @@ SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/565
 
 ---
 
-## Git 불변 스냅샷 · 1-depth 폭발 반경 · 3~5파일 슬라이스 검토 엔진 (`Git 2.47+ (하드닝 옵션 고정)`)
+## Git 불변 스냅샷 · 3계층 하이브리드 호출 그래프 · 3~5파일 슬라이스 검토 엔진 (`Git 2.47+ · libIndexStore · javap · Python ast · TypeScript Compiler API`)
 
 - **분류**: 에이전트 변경 지점 검토
-- **역할**: 파일럿 프로젝트 핵심 질문(에이전트와 변경 지점을 안전하게 확인)을 불변 ls-tree/cat-file 스냅샷, 1-depth 심볼 역추적, 3~5파일 슬라이스 정책, TOCTOU 차단 Diff 뷰어로 구현
+- **역할**: 불변 ls-tree/cat-file 스냅샷, 3계층 호출 그래프(Tier 2 SEMANTIC 컴파일러 인덱스/바이트코드 · Tier 1 AST · Tier 3 LEXICAL), 1~2 depth 역추적, 3~5파일 슬라이스 정책, TOCTOU 차단 P4Merge Diff 뷰어로 에이전트 변경 지점을 검증
 - **공식 문서 루트**: [https://git-scm.com/docs](https://git-scm.com/docs)
 - **오픈소스 · 표준 저장소**: [https://github.com/git/git](https://github.com/git/git) (`v2.47.0`)
 
@@ -115,9 +115,11 @@ SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/565
 
 | 경로 | 적용 내용 |
 | :--- | :--- |
-| [`Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift`](../../Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift) | 수정/삭제/이름변경 함수·심볼 추출 및 불변 블롭 기반 1-depth 참조 역추적 |
+| [`Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift`](../../Sources/EnclaveSSHQueueCore/BlastRadiusAnalyzer.swift) | 수정/삭제/이름변경 함수·심볼 추출 및 불변 블롭 기반 1~2 depth 폭발 반경 분석 파사드 |
+| [`Sources/EnclaveSSHQueueCore/CallGraphEngine.swift`](../../Sources/EnclaveSSHQueueCore/CallGraphEngine.swift) | Tier 2(Swift libIndexStore · Java javap) → Tier 1(Python ast · TypeScript Compiler API · 중괄호 AST) → Tier 3(LEXICAL) 오케스트레이터 |
+| [`Sources/EnclaveSSHQueueCore/HardenedProcessRunner.swift`](../../Sources/EnclaveSSHQueueCore/HardenedProcessRunner.swift) | 단일 정본 하드닝 서브프로세스·Git 실행기(위험 환경 제거·제한 파이프 드레인·타임아웃 가드) |
 | [`Sources/EnclaveSSHQueueCore/ApprovalSlicePolicy.swift`](../../Sources/EnclaveSSHQueueCore/ApprovalSlicePolicy.swift) | 3~5파일 폭발 반경 압축 정책, [업무이름] (k/N) 태그 파싱 및 균등 분할 계획 |
-| [`Sources/EnclaveSSHQueueCore/DiffViewerLauncher.swift`](../../Sources/EnclaveSSHQueueCore/DiffViewerLauncher.swift) | mkdtemp 0700→0500/0400 불변 스냅샷 추출, 옵션 주입 차단, 사전 파싱 3,000줄 미리보기 |
+| [`Sources/EnclaveSSHQueueCore/DiffViewerLauncher.swift`](../../Sources/EnclaveSSHQueueCore/DiffViewerLauncher.swift) | mkdtemp 0700→0500/0400 불변 스냅샷 추출, 옵션 주입 차단 및 P4Merge 외부 Diff 실행 |
 | [`Sources/EnclaveSSHQueueCore/QueueActionPolicy.swift`](../../Sources/EnclaveSSHQueueCore/QueueActionPolicy.swift) | 토글 상태·슬라이스·개별/일괄 승인 정책 판정 |
 
 ### 2. 공식 문서 세부 절 · 동작 원리
@@ -135,10 +137,10 @@ SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/565
 
 ---
 
-## XCTest & Swift Testing (7대 테스트 스위트) (`Swift 6.0 Toolchain`)
+## XCTest & Swift Testing (8대 테스트 스위트) (`Swift 6.0 Toolchain`)
 
 - **분류**: 자동 검증 · 회귀 테스트
-- **역할**: 순수 프로토콜·정책·폭발 반경·TOCTOU 보안·10중 동시성·실제 OpenSSH/ssh-gate 바이너리 종단간 7개 스위트 자동 검증
+- **역할**: 순수 프로토콜·정책·3계층 호출 그래프·TOCTOU 보안·10중 동시성·실제 OpenSSH/ssh-gate 바이너리 종단간 8개 스위트 자동 검증
 - **공식 문서 루트**: [https://developer.apple.com/documentation/testing](https://developer.apple.com/documentation/testing)
 - **오픈소스 · 표준 저장소**: [https://github.com/swiftlang/swift-testing](https://github.com/swiftlang/swift-testing) (`swift-6.0-RELEASE`)
 
@@ -146,6 +148,7 @@ SQLite3 WAL 아웃박스, OpenSSH PROTOCOL.agent·sshsig·ssh-gate, RFC 4251/565
 
 | 경로 | 적용 내용 |
 | :--- | :--- |
+| [`Tests/EnclaveSSHQueueCoreTests/CallGraphHybridEngineTests.swift`](../../Tests/EnclaveSSHQueueCoreTests/CallGraphHybridEngineTests.swift) | Python AST · TypeScript Compiler API · 중괄호 AST · Swift libIndexStore · Java javap · TOCTOU 가드 · 1~2 depth 테스트 |
 | [`Tests/EnclaveSSHQueueCoreTests/ApprovalSliceAndViewerTests.swift`](../../Tests/EnclaveSSHQueueCoreTests/ApprovalSliceAndViewerTests.swift) | TOCTOU·심볼릭 링크·옵션 주입·슬라이스 우회 차단 테스트 |
 | [`Tests/EnclaveSSHQueueCoreTests/CLIBinaryAndGateE2ETests.swift`](../../Tests/EnclaveSSHQueueCoreTests/CLIBinaryAndGateE2ETests.swift) | 컴파일된 바이너리 CLI 계약 및 ssh-gate execv 종단간 테스트 |
 | [`Tests/EnclaveSSHQueueCoreTests/IdentityAndReasonContextTests.swift`](../../Tests/EnclaveSSHQueueCoreTests/IdentityAndReasonContextTests.swift) | 사람/AI 키 분리 및 요청 사유 컨텍스트 테스트 |

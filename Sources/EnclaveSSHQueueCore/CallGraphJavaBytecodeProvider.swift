@@ -32,8 +32,7 @@ public struct JavaBytecodeCallGraphProvider: CallGraphProvider {
     public init() {}
 
     public func canAnalyze(query: CallGraphQuery, remainingModifiedFiles: Set<String>) -> Bool {
-        guard !query.headRef.isEmpty,
-              query.headRef != DiffViewerLauncher.stagedHeadSentinel,
+        guard CallGraphFreshnessGuard.isImmutableCommitHead(query.headRef),
               remainingModifiedFiles.contains(where: { $0.lowercased().hasSuffix(".java") }),
               resolveJavapExecutable() != nil
         else { return false }
@@ -41,8 +40,7 @@ public struct JavaBytecodeCallGraphProvider: CallGraphProvider {
     }
 
     public func analyze(query: CallGraphQuery, targetModifiedFiles: Set<String>) -> CallGraphProviderResult? {
-        guard !query.headRef.isEmpty,
-              query.headRef != DiffViewerLauncher.stagedHeadSentinel,
+        guard CallGraphFreshnessGuard.isImmutableCommitHead(query.headRef),
               let javapPath = resolveJavapExecutable()
         else { return nil }
 
@@ -188,22 +186,21 @@ public struct JavaBytecodeCallGraphProvider: CallGraphProvider {
         var fresh: [(file: String, internalClass: String)] = []
         for targetFile in javaTargets {
             guard let expectedBlob = blobContentsByPath[targetFile],
-                  let diskData = BlastRadiusAnalyzer.readRegularFileNoFollow(
+                  let javaMtime = CallGraphFreshnessGuard.verifiedDiskModificationDate(
                       relativePath: targetFile,
-                      inside: repoRoot,
-                      maxBytes: BlastRadiusAnalyzer.maxFileBytes
-                  ),
-                  String(decoding: diskData, as: UTF8.self) == expectedBlob
+                      repoRoot: repoRoot,
+                      expectedBlob: expectedBlob
+                  )
             else { continue }
 
             let internalClass = extractInternalClassName(relativePath: targetFile, content: expectedBlob)
-            guard let classFilePath = classFilesByInternalName[internalClass] else { continue }
-            let javaFullPath = URL(fileURLWithPath: repoRoot).appendingPathComponent(targetFile).path
-            guard let javaAttrs = try? fileManager.attributesOfItem(atPath: javaFullPath),
+            guard let classFilePath = classFilesByInternalName[internalClass],
                   let classAttrs = try? fileManager.attributesOfItem(atPath: classFilePath),
-                  let javaMtime = javaAttrs[.modificationDate] as? Date,
                   let classMtime = classAttrs[.modificationDate] as? Date,
-                  classMtime.timeIntervalSince1970 + 2.0 >= javaMtime.timeIntervalSince1970
+                  CallGraphFreshnessGuard.isArtifactFresh(
+                      artifactMtimeSeconds: classMtime.timeIntervalSince1970,
+                      sourceModificationDate: javaMtime
+                  )
             else { continue }
             fresh.append((targetFile, internalClass))
         }

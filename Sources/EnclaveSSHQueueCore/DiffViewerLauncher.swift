@@ -24,21 +24,6 @@ public enum DiffViewerLauncher {
     public static let maxGitBlobBytes = 8 * 1024 * 1024
     internal static let binaryCheckBytes = 8_192
 
-    internal static let dangerousGitEnvKeys: Set<String> = [
-        "GIT_EXTERNAL_DIFF",
-        "GIT_TEXTCONV",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_PAGER",
-    ]
-
     /// Resolves installed macOS P4Merge `.app` bundle path (verifies executable `Contents/MacOS/p4merge`).
     public static func resolveP4MergeApp(searchDirectories: [URL]? = nil) -> String? {
         let directories: [URL]
@@ -168,40 +153,27 @@ public enum DiffViewerLauncher {
         _ command: ViewerLaunchCommand,
         snapshotDirectory: URL?
     ) -> Result<String, DiffViewerError> {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: command.executablePath)
-        process.arguments = command.arguments
-        process.standardOutput = FileHandle.nullDevice
-        let stderrPipe = Pipe()
-        process.standardError = stderrPipe
-
-        let stderrBox = LockedValueBox(Data())
-        let stderrDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .utility).async {
-            stderrBox.set(readBounded(handle: stderrPipe.fileHandleForReading, maxBytes: 65_536))
-            stderrDone.signal()
-        }
-
-        do {
-            try process.run()
-        } catch {
-            if let snapshotDir = snapshotDirectory { removeSnapshotDirectory(snapshotDir) }
-            return .failure(.launchFailed(error.localizedDescription))
-        }
-
-        if !waitForProcessCompletion(process, timeoutSeconds: 4.0, pollIntervalMicros: 10_000) {
-            _ = stderrDone.wait(timeout: .now() + 0.5)
+        let outcome = HardenedProcessRunner.runProcess(
+            executablePath: command.executablePath,
+            arguments: command.arguments,
+            maxStdoutBytes: 0,
+            maxStderrBytes: 65_536,
+            timeoutSeconds: 4.0,
+            pollIntervalMicros: 10_000
+        )
+        switch outcome {
+        case .success:
+            return .success(command.summary)
+        case .timedOut:
             if let snapshotDir = snapshotDirectory { removeSnapshotDirectory(snapshotDir) }
             return .failure(.launchFailed("\(command.summary) 실행 시간이 4초를 초과했습니다."))
-        }
-        _ = stderrDone.wait(timeout: .now() + 1.0)
-        if process.terminationStatus != 0 {
-            let errorText = String(decoding: stderrBox.get(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+        case let .nonZeroExit(code, errorText):
             if let snapshotDir = snapshotDirectory { removeSnapshotDirectory(snapshotDir) }
-            return .failure(.launchFailed(errorText.isEmpty ? "exit \(process.terminationStatus)" : errorText))
+            return .failure(.launchFailed(errorText.isEmpty ? "exit \(code)" : errorText))
+        case let .launchFailed(message):
+            if let snapshotDir = snapshotDirectory { removeSnapshotDirectory(snapshotDir) }
+            return .failure(.launchFailed(message))
         }
-        return .success(command.summary)
     }
 
     private static func executableSearchCandidates(for name: String) -> [String] {

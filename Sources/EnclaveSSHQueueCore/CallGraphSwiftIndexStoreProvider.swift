@@ -42,8 +42,7 @@ public struct SwiftIndexStoreCallGraphProvider: CallGraphProvider {
     public init() {}
 
     public func canAnalyze(query: CallGraphQuery, remainingModifiedFiles: Set<String>) -> Bool {
-        guard !query.headRef.isEmpty,
-              query.headRef != DiffViewerLauncher.stagedHeadSentinel,
+        guard CallGraphFreshnessGuard.isImmutableCommitHead(query.headRef),
               remainingModifiedFiles.contains(where: { $0.lowercased().hasSuffix(".swift") }),
               SwiftIndexStoreLibrary.resolveAvailableLibraryPath() != nil
         else { return false }
@@ -51,8 +50,7 @@ public struct SwiftIndexStoreCallGraphProvider: CallGraphProvider {
     }
 
     public func analyze(query: CallGraphQuery, targetModifiedFiles: Set<String>) -> CallGraphProviderResult? {
-        guard !query.headRef.isEmpty,
-              query.headRef != DiffViewerLauncher.stagedHeadSentinel,
+        guard CallGraphFreshnessGuard.isImmutableCommitHead(query.headRef),
               let storePath = resolveIndexStorePath(repoRoot: query.repoRoot),
               let api = SwiftIndexStoreLibrary(),
               let store = api.openStore(atPath: storePath)
@@ -151,26 +149,19 @@ public struct SwiftIndexStoreCallGraphProvider: CallGraphProvider {
         blobContentsByPath: [String: String],
         repoRecords: [String: IndexedRecordEntry]
     ) -> [String] {
-        let fileManager = FileManager.default
         var freshTargets: [String] = []
         for relativePath in swiftTargets {
             guard let recordEntry = repoRecords[relativePath],
-                  let expectedBlob = blobContentsByPath[relativePath],
-                  let diskData = BlastRadiusAnalyzer.readRegularFileNoFollow(
+                  let diskDate = CallGraphFreshnessGuard.verifiedDiskModificationDate(
                       relativePath: relativePath,
-                      inside: repoRoot,
-                      maxBytes: BlastRadiusAnalyzer.maxFileBytes
+                      repoRoot: repoRoot,
+                      expectedBlob: blobContentsByPath[relativePath]
                   )
             else { continue }
-            let diskContent = String(decoding: diskData, as: UTF8.self)
-            guard diskContent == expectedBlob else { continue }
-
-            let diskFullPath = URL(fileURLWithPath: repoRoot).appendingPathComponent(relativePath).path
-            guard let attributes = try? fileManager.attributesOfItem(atPath: diskFullPath),
-                  let modificationDate = attributes[.modificationDate] as? Date
-            else { continue }
-            let diskMtimeSeconds = Int64(modificationDate.timeIntervalSince1970)
-            if recordEntry.unitMtimeSeconds + 2 >= diskMtimeSeconds {
+            if CallGraphFreshnessGuard.isArtifactFresh(
+                artifactMtimeSeconds: TimeInterval(recordEntry.unitMtimeSeconds),
+                sourceModificationDate: diskDate
+            ) {
                 freshTargets.append(relativePath)
             }
         }
