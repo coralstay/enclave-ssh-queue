@@ -82,6 +82,25 @@ struct CallGraphHybridEngineTests {
         def handle_checkout():
             return process_order(500)
         """)
+        try writeFixture(tempDir, "cli/entry_cli.py", """
+        from billing.core import calculate_settlement
+
+        def main():
+            return calculate_settlement(10)
+        """)
+        try writeFixture(tempDir, "cli/real_main_caller.py", """
+        from cli import entry_cli
+
+        def invoke_cli():
+            return entry_cli.main()
+        """)
+        try writeFixture(tempDir, "scripts/unrelated_script.py", """
+        def main():
+            return 42
+
+        if __name__ == "__main__":
+            main()
+        """)
         try writeFixture(tempDir, "Makefile", "check:\n\tpython3 billing/core.py\n")
 
         let candidates = [
@@ -91,6 +110,9 @@ struct CallGraphHybridEngineTests {
             "audit/audit_runner.py",
             "checkout/order_service.py",
             "api/route_handler.py",
+            "cli/entry_cli.py",
+            "cli/real_main_caller.py",
+            "scripts/unrelated_script.py",
             "Makefile",
         ]
 
@@ -106,10 +128,11 @@ struct CallGraphHybridEngineTests {
 
         #expect(depth1Report.analysisTier == .ast)
         #expect(depth1Report.callGraphProviders.contains("python-ast"))
-        #expect(depth1Report.referencingFiles == ["Makefile", "checkout/order_service.py"])
+        #expect(depth1Report.referencingFiles == ["Makefile", "checkout/order_service.py", "cli/entry_cli.py"])
         #expect(!depth1Report.referencingFiles.contains("docs/comments_only.py"))
         #expect(!depth1Report.referencingFiles.contains("audit/audit_runner.py"))
         #expect(!depth1Report.referencingFiles.contains("api/route_handler.py"))
+        #expect(!depth1Report.referencingFiles.contains("scripts/unrelated_script.py"))
 
         let orderRef = try #require(
             depth1Report.impacts.first?.references.first(where: { $0.file == "checkout/order_service.py" })
@@ -129,6 +152,8 @@ struct CallGraphHybridEngineTests {
             maxDepth: 2
         )
         #expect(depth2Report.referencingFiles.contains("api/route_handler.py"))
+        #expect(depth2Report.referencingFiles.contains("cli/real_main_caller.py"))
+        #expect(!depth2Report.referencingFiles.contains("scripts/unrelated_script.py"))
         let routeRef = try #require(
             depth2Report.impacts.first?.references.first(where: { $0.file == "api/route_handler.py" })
         )
@@ -313,6 +338,10 @@ struct CallGraphHybridEngineTests {
                     && edge.callerFile.hasSuffix(".swift")
             }
             #expect(hasDiffCaller)
+            let refined = liveResult.refinedSymbolsByFile[targetRelPath] ?? []
+            #expect(!refined.contains(where: { $0.hasPrefix("getter:") || $0.hasPrefix("setter:") }))
+            #expect(!refined.contains("searchDirectories"))
+            #expect(!refined.contains("relativePath"))
         }
 
         // TOCTOU Guard 1: staged changes MUST NEVER use .build compiler index!

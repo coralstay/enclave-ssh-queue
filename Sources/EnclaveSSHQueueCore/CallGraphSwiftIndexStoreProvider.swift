@@ -221,13 +221,13 @@ public struct SwiftIndexStoreCallGraphProvider: CallGraphProvider {
         let isDeclarationOrDefinition = (occurrence.roles & (IndexStoreRoleMask.declaration | IndexStoreRoleMask.definition)) != 0
         let isNearChangedLine = changedLines.contains(where: { abs($0 - occurrence.line) <= 2 })
 
-        if isDeclarationOrDefinition, !occurrence.symbolUSR.isEmpty,
+        if isDeclarationOrDefinition,
+           !occurrence.symbolUSR.isEmpty,
+           Self.isEligibleTargetOccurrence(occurrence, baseName: baseName),
            extractedSymbols.contains(baseName) || isNearChangedLine
         {
-            if BlastRadiusAnalyzer.isUsefulSymbol(baseName) {
-                descriptorsByUSR[occurrence.symbolUSR] = TargetSymbolDescriptor(file: targetFile, displayName: baseName)
-                fileRefinedSymbols.insert(baseName)
-            }
+            descriptorsByUSR[occurrence.symbolUSR] = TargetSymbolDescriptor(file: targetFile, displayName: baseName)
+            fileRefinedSymbols.insert(baseName)
             recordOverriddenProtocolUSRs(
                 relations: occurrence.relations,
                 targetFile: targetFile,
@@ -239,11 +239,31 @@ public struct SwiftIndexStoreCallGraphProvider: CallGraphProvider {
         for relation in occurrence.relations
         where (relation.roles & (IndexStoreRoleMask.relationContainedBy | IndexStoreRoleMask.relationCalledBy)) != 0 {
             let enclosingBase = Self.baseSymbolIdentifier(from: relation.symbolName)
-            if !relation.symbolUSR.isEmpty && BlastRadiusAnalyzer.isUsefulSymbol(enclosingBase) {
+            if !relation.symbolUSR.isEmpty,
+               !relation.symbolName.hasPrefix("getter:"),
+               !relation.symbolName.hasPrefix("setter:"),
+               BlastRadiusAnalyzer.isUsefulSymbol(enclosingBase)
+            {
                 descriptorsByUSR[relation.symbolUSR] = TargetSymbolDescriptor(file: targetFile, displayName: enclosingBase)
                 fileRefinedSymbols.insert(enclosingBase)
             }
         }
+    }
+
+    private static func isEligibleTargetOccurrence(
+        _ occurrence: IndexStoreOccurrenceInfo,
+        baseName: String
+    ) -> Bool {
+        guard (occurrence.roles & IndexStoreRoleMask.implicit) == 0,
+              occurrence.symbolKind != IndexStoreRoleMask.parameterSymbolKind,
+              occurrence.symbolSubkind == 0,
+              !occurrence.symbolName.hasPrefix("getter:"),
+              !occurrence.symbolName.hasPrefix("setter:"),
+              !occurrence.symbolName.hasPrefix("willSet:"),
+              !occurrence.symbolName.hasPrefix("didSet:"),
+              !baseName.contains(":")
+        else { return false }
+        return BlastRadiusAnalyzer.isUsefulSymbol(baseName)
     }
 
     private func recordOverriddenProtocolUSRs(
@@ -359,9 +379,14 @@ public struct SwiftIndexStoreCallGraphProvider: CallGraphProvider {
     }
 
     internal static func baseSymbolIdentifier(from rawIndexStoreName: String) -> String {
-        if let parenIndex = rawIndexStoreName.firstIndex(of: "(") {
-            return String(rawIndexStoreName[..<parenIndex])
+        var cleaned = rawIndexStoreName
+        for prefix in ["getter:", "setter:", "willSet:", "didSet:"] where cleaned.hasPrefix(prefix) {
+            cleaned = String(cleaned.dropFirst(prefix.count))
+            break
         }
-        return rawIndexStoreName
+        if let parenIndex = cleaned.firstIndex(of: "(") {
+            return String(cleaned[..<parenIndex])
+        }
+        return cleaned
     }
 }
