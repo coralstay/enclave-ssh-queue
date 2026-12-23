@@ -92,7 +92,7 @@ private struct PendingQueueToolbarView: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
         .disabled(viewModel.isRefreshing)
-        .help("대기 중인 요청의 최신 수정 파일·1-depth 폭발 반경·요청 사유·연결 생존 여부를 새로고침합니다.")
+        .help("대기 중인 요청의 최신 수정 파일·영향 범위·요청 사유·연결 생존 여부를 새로고침합니다.")
     }
 
     @ViewBuilder
@@ -181,7 +181,7 @@ private struct PendingRequestCardView: View {
             PendingCardHeaderRow(item: item)
             metadataLines
             if !item.blastRadius.isEmpty {
-                BlastRadiusDisclosureView(viewModel: viewModel, report: item.blastRadius)
+                BlastRadiusDisclosureView(viewModel: viewModel, requestID: item.id, report: item.blastRadius)
             }
             PendingCardActionRow(viewModel: viewModel, item: item)
         }
@@ -266,13 +266,27 @@ private struct PendingCardActionRow: View {
     let item: PendingSignRequest
 
     var body: some View {
-        HStack(spacing: 6) {
-            contextLinks
-            Spacer()
-            refreshItemButton
-            rejectItemButton
-            approveItemButton
+        VStack(alignment: .leading, spacing: 5) {
+            if hasExternalLinks {
+                HStack(spacing: 10) {
+                    contextLinks
+                    Spacer()
+                }
+            }
+            HStack(spacing: 6) {
+                if !item.blastRadius.impacts.isEmpty {
+                    OpenP4MergeDetailControl(viewModel: viewModel, report: item.blastRadius)
+                }
+                Spacer()
+                refreshItemButton
+                rejectItemButton
+                approveItemButton
+            }
         }
+    }
+
+    private var hasExternalLinks: Bool {
+        validExternalURL(item.contextLinkURL) != nil || validExternalURL(item.sessionLinkURL) != nil
     }
 
     @ViewBuilder
@@ -308,7 +322,7 @@ private struct PendingCardActionRow: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
         .disabled(viewModel.isRefreshing)
-        .help("이 요청의 최신 수정 파일·1-depth 폭발 반경·요청 사유를 즉시 새로고침합니다.")
+        .help("이 요청의 최신 수정 파일·영향 범위·요청 사유를 즉시 새로고침합니다.")
     }
 
     private var rejectItemButton: some View {

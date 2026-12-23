@@ -195,7 +195,7 @@ private struct HistoryEntryCardView: View {
             headerRow
             summaryText
             if !entry.blastRadiusSummary.isEmpty {
-                Text("폭발 반경: \(entry.blastRadiusSummary)")
+                Text("영향 범위: \(entry.blastRadiusSummary)")
                     .font(.caption2)
                     .foregroundStyle(.orange)
                     .lineLimit(1)

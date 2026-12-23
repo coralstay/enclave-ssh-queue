@@ -46,6 +46,8 @@ private struct DiffHunkHeader {
 private struct DiffSymbolParserState {
     var symbolsByFile: [String: Set<String>] = [:]
     var changedLineNumbersByFile: [String: [Int]] = [:]
+    var addedLinesByFile: [String: Int] = [:]
+    var deletedLinesByFile: [String: Int] = [:]
     var isInHeader = true
     var oldRemaining = 0
     var newRemaining = 0
@@ -131,9 +133,15 @@ private struct DiffSymbolParserState {
         if line.hasPrefix("\\ ") { return }
         if line.hasPrefix("+") {
             if newRemaining > 0 { newRemaining -= 1 }
+            if !currentFile.isEmpty {
+                addedLinesByFile[currentFile, default: 0] += 1
+            }
             recordDeclarationIfPresent(from: String(line.dropFirst()))
         } else if line.hasPrefix("-") {
             if oldRemaining > 0 { oldRemaining -= 1 }
+            if !currentFile.isEmpty {
+                deletedLinesByFile[currentFile, default: 0] += 1
+            }
             recordDeclarationIfPresent(from: String(line.dropFirst()))
         } else if line.hasPrefix(" ") || line.isEmpty {
             if oldRemaining > 0 { oldRemaining -= 1 }
@@ -152,6 +160,8 @@ private struct DiffSymbolParserState {
 internal struct ExtractedDiffSymbols {
     let symbolsByFile: [String: [String]]
     let changedLineNumbersByFile: [String: [Int]]
+    let addedLinesByFile: [String: Int]
+    let deletedLinesByFile: [String: Int]
 }
 
 extension BlastRadiusAnalyzer {
@@ -178,7 +188,12 @@ extension BlastRadiusAnalyzer {
         preloadedBlobs: [String: String]? = nil
     ) -> ExtractedDiffSymbols {
         guard !diffText.isEmpty else {
-            return ExtractedDiffSymbols(symbolsByFile: [:], changedLineNumbersByFile: [:])
+            return ExtractedDiffSymbols(
+                symbolsByFile: [:],
+                changedLineNumbersByFile: [:],
+                addedLinesByFile: [:],
+                deletedLinesByFile: [:]
+            )
         }
         var parserState = DiffSymbolParserState()
         for rawLine in diffText.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -205,7 +220,9 @@ extension BlastRadiusAnalyzer {
         }
         return ExtractedDiffSymbols(
             symbolsByFile: symbolsByFile,
-            changedLineNumbersByFile: parserState.changedLineNumbersByFile
+            changedLineNumbersByFile: parserState.changedLineNumbersByFile,
+            addedLinesByFile: parserState.addedLinesByFile,
+            deletedLinesByFile: parserState.deletedLinesByFile
         )
     }
 

@@ -767,4 +767,146 @@ struct IdentityAndReasonContextTests {
         _ = await liveTask.value
         _ = await deadTask.value
     }
+
+    @Test("Pending commit subject, read-only fetch filter, diff line deltas, and impact disclosure header")
+    func testPendingCommitSubjectReadOnlyFetchAndLineDeltas() async throws {
+        #expect(PeerProcessInspector.isReadOnlyRemoteGitCommand("git fetch --update-head-ok origin main"))
+        #expect(PeerProcessInspector.isReadOnlyRemoteGitCommand("git pull --ff-only"))
+        #expect(PeerProcessInspector.isReadOnlyRemoteGitCommand("git ls-remote origin"))
+        #expect(!PeerProcessInspector.isReadOnlyRemoteGitCommand("git push origin main"))
+        #expect(!PeerProcessInspector.isReadOnlyRemoteGitCommand("git commit -S -m \"feat: update\""))
+
+        let sampleImpact = BlastRadiusFileImpact(
+            modifiedFile: "billing/tax.py",
+            changeKind: .modified,
+            addedLines: 3,
+            deletedLines: 1,
+            modifiedSymbols: ["calculate_vat"],
+            referencedBy: ["checkout/order_service.py"]
+        )
+        let sampleReport = BlastRadiusReport(
+            repoRoot: "/tmp/demo",
+            scopeLabel: "커밋 스테이지",
+            modifiedFiles: ["billing/tax.py"],
+            modifiedSymbols: ["calculate_vat"],
+            referencingFiles: ["checkout/order_service.py"],
+            impacts: [sampleImpact],
+            analysisTier: .ast
+        )
+        #expect(sampleImpact.lineDeltaBadge == "+3/-1")
+        #expect(sampleReport.totalAddedLines == 3)
+        #expect(sampleReport.totalDeletedLines == 1)
+        #expect(sampleReport.lineChangeSummary == "+3/-1")
+        #expect(sampleReport.disclosureHeaderLine == "영향 범위 · [커밋 스테이지] 수정 1 (+3/-1) · 연관 1")
+        #expect(!sampleReport.disclosureHeaderLine.contains("[AST]"))
+
+        // Pending commit message from `-m "..."` must override stale previous HEAD reflog subject
+        let commitReason = PeerProcessInspector.buildReasonSummary(
+            gitRepo: "enclave-playground",
+            gitBranch: "main",
+            gitCommit: "chore: old baseline commit",
+            commandSummary: "git commit -S -m \"feat: [세율변경] (1/1) 부가세율 12% 조정\"",
+            blastRadius: sampleReport
+        )
+        #expect(commitReason.contains("feat: [세율변경] (1/1) 부가세율 12% 조정"))
+        #expect(!commitReason.contains("chore: old baseline commit"))
+        #expect(commitReason.contains("수정 1개"))
+
+        // Read-only git fetch must display remote sync label and suppress stale HEAD impact scope
+        let fetchReason = PeerProcessInspector.buildReasonSummary(
+            gitRepo: "github-governance",
+            gitBranch: "main",
+            gitCommit: "chore: unrelated old commit",
+            commandSummary: "git fetch --update-head-ok origin main",
+            blastRadius: sampleReport
+        )
+        #expect(fetchReason.contains("원격 동기화"))
+        #expect(fetchReason.contains("git fetch --update-head-ok origin main"))
+        #expect(!fetchReason.contains("unrelated old commit"))
+        #expect(!fetchReason.contains("수정 1개"))
+
+        // End-to-end staged diff line count + read-only fetch skipping stale HEAD blast radius
+        let temporaryRepository = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-delta-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temporaryRepository, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporaryRepository) }
+
+        func runGit(_ arguments: [String]) throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            process.arguments = arguments
+            process.currentDirectoryURL = temporaryRepository
+            process.standardOutput = Pipe()
+            process.standardError = Pipe()
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+
+        try runGit(["init", "-b", "main"])
+        try runGit(["config", "user.name", "Tester"])
+        try runGit(["config", "user.email", "tester@example.com"])
+        try runGit(["config", "commit.gpgsign", "false"])
+        try "def compute_tax(amount):\n    return amount * 0.10\n".write(
+            to: temporaryRepository.appendingPathComponent("tax.py"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try runGit(["add", "tax.py"])
+        try runGit(["commit", "-m", "chore: initial"])
+
+        try "def compute_tax(amount):\n    rate = 0.12\n    return amount * rate\n".write(
+            to: temporaryRepository.appendingPathComponent("tax.py"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try runGit(["add", "tax.py"])
+
+        let stagedReport = BlastRadiusAnalyzer.analyze(
+            workingDirectory: temporaryRepository.path,
+            commandSummary: "git commit -S -m \"feat: adjust rate\"",
+            isCommitSigning: true
+        )
+        let taxImpact = try #require(stagedReport.impacts.first { $0.modifiedFile == "tax.py" })
+        #expect(taxImpact.addedLines == 2)
+        #expect(taxImpact.deletedLines == 1)
+        #expect(taxImpact.lineDeltaBadge == "+2/-1")
+
+        let testClock = TestClock()
+        let testSigner = try InMemoryP256Signer(name: "github-auth", approvalPolicy: .toggleClick)
+        let testUnlock = UnlockSessionManager(unlocker: FakeBiometricUnlocker(), clock: { testClock.now() })
+        let coordinator = ApprovalQueueCoordinator(
+            signer: testSigner,
+            unlockSession: testUnlock,
+            resolveITermTitles: false,
+            clock: { testClock.now() }
+        )
+        let fetchRequestID = UUID()
+        let fetchPeer = PeerProcessInfo(
+            pid: getpid(),
+            executableName: "enclave-ssh-queue",
+            executablePath: "/usr/local/bin/enclave-ssh-queue",
+            sessionContext: PeerSessionContext(
+                workingDirectory: temporaryRepository.path,
+                commandSummary: "git fetch origin main"
+            )
+        )
+        let fetchTask = Task {
+            await coordinator.enqueuePreConnectGate(
+                requestID: fetchRequestID,
+                hostSummary: "git@github.com",
+                remoteCommand: "git-upload-pack 'coralstay/demo.git'",
+                peer: fetchPeer
+            )
+        }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        _ = await coordinator.refreshPending(requestID: fetchRequestID, checkPeerLiveness: false)
+        let snapshotAfterFetchRefresh = await coordinator.snapshot()
+        let pendingFetch = try #require(snapshotAfterFetchRefresh.pending.first { $0.id == fetchRequestID })
+        #expect(pendingFetch.blastRadius.isEmpty)
+        #expect(pendingFetch.reasonSummary.contains("원격 동기화"))
+
+        await coordinator.reject(requestID: fetchRequestID)
+        _ = await fetchTask.value
+    }
 }

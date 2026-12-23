@@ -170,6 +170,6 @@ public struct WorkSliceSummary: Codable, Equatable, Sendable {
         guard exceedsBudget else { return nil }
         let name = primaryWorkTag?.workName ?? ApprovalSlicePolicy.defaultWorkName
         let sliceCount = max(2, suggestedSplits.count)
-        return "폭발 반경 압축 권고: 사람 수정 파일 \(humanModifiedFiles.count)개 > 상한 \(maxModifiedFilesBudget)개 — [\(name)] (1/\(sliceCount))~(\(sliceCount)/\(sliceCount)) 분할 권장"
+        return "영향 범위 압축 권고: 사람 수정 파일 \(humanModifiedFiles.count)개 > 상한 \(maxModifiedFilesBudget)개 — [\(name)] (1/\(sliceCount))~(\(sliceCount)/\(sliceCount)) 분할 권장"
     }
 }

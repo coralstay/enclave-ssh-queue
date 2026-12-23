@@ -1,16 +1,16 @@
 // ---
 // title: QueuePopoverBlastSection
-// description: 승인 카드 내 1-depth 폭발 반경 펼침 뷰·분할 커밋 목록·P4Merge 파일 링크 행 컴포넌트
+// description: 승인 카드 내 영향 범위 요약·펼침 뷰·분할 커밋 목록·P4Merge 상세보기 및 파일 링크 컴포넌트
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
 // updated_date: '2026-12-23'
 // ---
-// [왜] QueuePopoverView에서 가장 깊은 중첩(11단계)을 유발하던 폭발 반경 DisclosureGroup과
-//   커밋·수정 파일·참조 파일 목록을 독립 컴포넌트로 분해해 중첩 깊이를 5 이하로 유지한다.
-// [동작] 수정 파일·심볼·1-depth 참조 파일 전수 목록을 평탄화해 렌더링하고 클릭 시 P4Merge 불변 Diff를 연다.
-// [확인] swift build 컴파일 및 호스트 macOS 메뉴바 팝오버에서 폭발 반경 펼침·P4Merge 실행으로 검증한다.
+// [왜] QueuePopoverView에서 가장 깊은 중첩(11단계)을 유발하던 영향 범위 DisclosureGroup과
+//   커밋·수정 파일·참조 파일 목록 및 P4Merge 상세보기 컨트롤을 독립 컴포넌트로 분해해 중첩 깊이를 5 이하로 유지한다.
+// [동작] 수정 파일·줄 변경량·심볼·연관 참조 파일 목록을 렌더링하고 P4Merge 불변 Diff 실행 버튼/메뉴를 제공한다.
+// [확인] swift build 컴파일 및 호스트 macOS 메뉴바 팝오버에서 영향 범위 펼침·상세보기 P4Merge 실행으로 검증한다.
 // [한계] macOS 14 이상 SwiftUI 데스크톱 레이아웃 전용이다.
 
 import EnclaveSSHQueueCore
@@ -86,15 +86,29 @@ internal func blastRadiusTooltip(_ report: BlastRadiusReport) -> String {
 
 struct BlastRadiusDisclosureView: View {
     @ObservedObject var viewModel: QueueViewModel
+    let requestID: UUID
     let report: BlastRadiusReport
+
+    private var isExpandedBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.isImpactExpanded(for: requestID) },
+            set: { viewModel.setImpactExpanded($0, for: requestID) }
+        )
+    }
 
     var body: some View {
         let slice = report.workSlice
         let flatRows = flattenBlastRows(report)
-        return DisclosureGroup {
-            BlastDisclosureBodyView(viewModel: viewModel, report: report, slice: slice, flatRows: flatRows)
-        } label: {
-            BlastDisclosureHeaderView(report: report)
+        let isExpanded = viewModel.isImpactExpanded(for: requestID)
+        return VStack(alignment: .leading, spacing: 4) {
+            DisclosureGroup(isExpanded: isExpandedBinding) {
+                BlastDisclosureBodyView(viewModel: viewModel, report: report, slice: slice, flatRows: flatRows)
+            } label: {
+                BlastDisclosureHeaderView(report: report)
+            }
+            if !isExpanded {
+                BlastCompactPreviewListView(impacts: report.impacts)
+            }
         }
         .padding(6)
         .background(
@@ -104,15 +118,135 @@ struct BlastRadiusDisclosureView: View {
     }
 }
 
+private struct BlastCompactPreviewListView: View {
+    let impacts: [BlastRadiusFileImpact]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(impacts.prefix(3).enumerated()), id: \.offset) { _, impact in
+                Text(formatCompactImpactLine(impact))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if impacts.count > 3 {
+                Text("… 외 \(impacts.count - 3)개 수정 파일 (펼쳐서 전체 보기)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.leading, 16)
+    }
+
+    private func formatCompactImpactLine(_ impact: BlastRadiusFileImpact) -> String {
+        let isGenerated = ApprovalSlicePolicy.isGeneratedPath(impact.modifiedFile)
+        let prefix = isGenerated ? "G" : impact.changeKind.rawValue
+        var segments: [String] = ["\(prefix) \(impact.modifiedFile)"]
+        if !impact.lineDeltaBadge.isEmpty {
+            segments.append("(\(impact.lineDeltaBadge))")
+        }
+        if !impact.modifiedSymbols.isEmpty {
+            let symbolPreview = impact.modifiedSymbols.prefix(2).joined(separator: ", ")
+            segments.append("[\(symbolPreview)]")
+        }
+        if let primaryReference = selectPrimaryReference(from: impact.references) {
+            let extraCount = impact.references.count - 1
+            let extraSuffix = extraCount > 0 ? " 외 \(extraCount)" : ""
+            segments.append("← \(primaryReference.file)\(extraSuffix)")
+        }
+        return segments.joined(separator: " ")
+    }
+
+    private func selectPrimaryReference(from references: [BlastRadiusReference]) -> BlastRadiusReference? {
+        references.max { lhs, rhs in
+            if lhs.analysisTier.rank != rhs.analysisTier.rank {
+                return lhs.analysisTier.rank < rhs.analysisTier.rank
+            }
+            if lhs.callerSymbols.isEmpty != rhs.callerSymbols.isEmpty {
+                return lhs.callerSymbols.isEmpty && !rhs.callerSymbols.isEmpty
+            }
+            return lhs.file > rhs.file
+        }
+    }
+}
+
+/// Top-level 1-click P4Merge launcher placed directly on each pending request card.
+/// Opens P4Merge immediately for a single modified file, or opens a file picker menu when multiple files changed.
+struct OpenP4MergeDetailControl: View {
+    @ObservedObject var viewModel: QueueViewModel
+    let report: BlastRadiusReport
+
+    var body: some View {
+        if report.impacts.count == 1, let singleImpact = report.impacts.first {
+            Button {
+                viewModel.openBlastFile(
+                    report: report,
+                    relativePath: singleImpact.modifiedFile,
+                    oldRelativePath: singleImpact.oldPath,
+                    isReferenceOnly: false,
+                    matchedSymbols: singleImpact.modifiedSymbols
+                )
+            } label: {
+                Label("상세보기 (P4Merge)", systemImage: "rectangle.split.2x1")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(viewModel.isRefreshing)
+            .help("P4Merge로 불변 Diff 열기: \(singleImpact.modifiedFile)")
+        } else if report.impacts.count > 1 {
+            Menu {
+                Section("수정 파일 (\(report.impacts.count))") {
+                    ForEach(report.impacts, id: \.modifiedFile) { impact in
+                        Button(menuLabel(for: impact)) {
+                            viewModel.openBlastFile(
+                                report: report,
+                                relativePath: impact.modifiedFile,
+                                oldRelativePath: impact.oldPath,
+                                isReferenceOnly: false,
+                                matchedSymbols: impact.modifiedSymbols
+                            )
+                        }
+                    }
+                }
+                if !report.referencingFiles.isEmpty {
+                    Section("연관 파일 (\(report.referencingFiles.count))") {
+                        ForEach(Array(report.referencingFiles.prefix(15)), id: \.self) { referenceFile in
+                            Button("↳ \(referenceFile)") {
+                                viewModel.openBlastFile(
+                                    report: report,
+                                    relativePath: referenceFile,
+                                    oldRelativePath: nil,
+                                    isReferenceOnly: true
+                                )
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label("상세보기 (P4Merge)", systemImage: "rectangle.split.2x1")
+            }
+            .controlSize(.small)
+            .disabled(viewModel.isRefreshing)
+            .help("수정·연관 파일 중 하나를 선택해 P4Merge 불변 Diff로 엽니다.")
+        }
+    }
+
+    private func menuLabel(for impact: BlastRadiusFileImpact) -> String {
+        let deltaSuffix = impact.lineDeltaBadge.isEmpty ? "" : " (\(impact.lineDeltaBadge))"
+        return "\(impact.changeKind.rawValue) \(impact.modifiedFile)\(deltaSuffix)"
+    }
+}
+
 private struct BlastDisclosureHeaderView: View {
     let report: BlastRadiusReport
 
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: report.isLargeChange() ? "exclamationmark.triangle.fill" : "burst.fill")
+            Image(systemName: report.isLargeChange() ? "exclamationmark.triangle.fill" : "scope")
                 .font(.caption2)
                 .foregroundStyle(report.isLargeChange() ? .red : .orange)
-            Text("폭발 반경(전수 \(report.modifiedFiles.count)수정·\(report.referencingFiles.count)참조): \(report.summaryLine)")
+            Text(report.disclosureHeaderLine)
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -262,6 +396,7 @@ private struct BlastSingleRowView: View {
         switch row.kind {
         case let .modified(impact, isGenerated):
             let prefix = isGenerated ? "G" : impact.changeKind.rawValue
+            let deltaPart = impact.lineDeltaBadge.isEmpty ? "" : "(\(impact.lineDeltaBadge)) "
             let symbolPart = impact.modifiedSymbols.isEmpty
                 ? (isGenerated ? "[generated]" : (impact.changeKind == .deleted ? "[삭제됨]" : ""))
                 : "[\(impact.modifiedSymbols.joined(separator: ", "))]"
@@ -272,7 +407,7 @@ private struct BlastSingleRowView: View {
                 relativePath: impact.modifiedFile,
                 oldRelativePath: impact.oldPath,
                 prefix: prefix,
-                detail: symbolPart + renamePart,
+                detail: (deltaPart + symbolPart + renamePart).trimmingCharacters(in: .whitespaces),
                 isReferenceOnly: false,
                 matchedSymbols: impact.modifiedSymbols
             )
