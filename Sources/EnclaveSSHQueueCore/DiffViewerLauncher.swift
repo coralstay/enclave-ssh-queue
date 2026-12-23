@@ -5,41 +5,32 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-18'
-// updated_date: '2026-12-18'
+// updated_date: '2026-12-23'
 // ---
 // [왜] 승인 팝오버에서 수정 파일·1-depth 참조 파일을 클릭해 검사할 때 작업 트리 변조(TOCTOU), 심볼릭 링크 탈출,
-//   Git 외부 diff·옵션 주입, /usr/bin/open 활성 확장자 실행, Neovim 모델라인·AppleScript 문자열 주입을 원천 차단해야 한다.
+//   Git 외부 diff·옵션 주입, 제어 문자 주입을 원천 차단하고 P4Merge 좌우 비교 창으로 안전하게 열어야 한다.
 // [동작] 검증된 커밋/인덱스 해시에서 하드닝된 git 환경으로 불변 바이너리 안전 스냅샷(mkdtemp 0700→0500, 파일 0400)을 생성하고,
-//   내장 뷰어용 사전 파싱 줄(최대 3,000줄)과 Visual Studio Code·iTerm2+Neovim(on run argv)·TextEdit(-e) 실행 명령을 구성한다.
-// [확인] Tests/EnclaveSSHQueueCoreTests/ApprovalSliceAndViewerTests.swift의 보안·TOCTOU·경계·동시성 테스트로 검증한다.
-// [한계] 외부 GUI 앱 실행(Visual Studio Code·iTerm2)은 호스트 macOS에 해당 도구 설치와 자동화 권한이 필요하다.
+//   CLI 표준출력(--stdout)용 Diff 미리보기와 P4Merge(/usr/bin/open -n -a ... --args) 비동기 실행 명령을 구성한다.
+// [확인] Tests/EnclaveSSHQueueCoreTests/ApprovalSliceAndViewerTests.swift의 보안·TOCTOU·경계·P4Merge 명령 테스트로 검증한다.
+// [한계] 외부 GUI Diff 실행은 호스트 macOS에 P4Merge(/Applications/p4merge.app, brew install --cask p4v) 설치가 필요하다.
 
 import Darwin
 import Foundation
 
 public enum FileViewerMode: String, Codable, CaseIterable, Equatable, Identifiable, Sendable {
-    case builtinDiff = "builtin"
-    case vscode = "vscode"
-    case itermNvim = "iterm-nvim"
-    case systemDefault = "system"
+    case p4merge = "p4merge"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .builtinDiff: return "내장 Diff"
-        case .vscode: return "VS Code"
-        case .itermNvim: return "iTerm2 + nvim"
-        case .systemDefault: return "기본 텍스트 앱"
+        case .p4merge: return "P4Merge"
         }
     }
 
     public var shortBadge: String {
         switch self {
-        case .builtinDiff: return "내장 Diff"
-        case .vscode: return "VS Code"
-        case .itermNvim: return "iTerm+nvim"
-        case .systemDefault: return "텍스트 앱"
+        case .p4merge: return "P4Merge"
         }
     }
 }
@@ -198,22 +189,6 @@ public enum DiffViewerLauncher {
         "GIT_CONFIG_SYSTEM",
         "GIT_PAGER",
     ]
-
-    private static let iTermNvimAppleScript = """
-    on run argv
-        set targetCmd to item 1 of argv
-        tell application "iTerm2"
-            activate
-            if (count of windows) = 0 then
-                create window with default profile command targetCmd
-            else
-                tell current window
-                    create tab with default profile command targetCmd
-                end tell
-            end if
-        end tell
-    end run
-    """
 
     /// Validates that a Git ref cannot inject options (`--output=...`), whitespace, control characters, or pathspec tricks.
     public static func validateGitRef(_ ref: String) throws {
@@ -727,14 +702,42 @@ public enum DiffViewerLauncher {
         }
     }
 
-    /// Pure command builder for external diff/file viewers (unit-testable without launching external apps).
-    /// Enforces absolute local file URLs, zero control chars, `--clean -n -M --cmd 'set nomodeline noexrc' --` for Neovim,
-    /// `on run argv` for AppleScript, and `/usr/bin/open -e` (TextEdit plain text) for `.systemDefault`.
+    /// Resolves installed macOS P4Merge `.app` bundle path (verifies executable `Contents/MacOS/p4merge`).
+    public static func resolveP4MergeApp(
+        searchDirectories: [URL]? = nil
+    ) -> String? {
+        let directories: [URL]
+        if let searchDirectories {
+            directories = searchDirectories
+        } else {
+            let homeApplications = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Applications", isDirectory: true)
+            directories = [
+                URL(fileURLWithPath: "/Applications", isDirectory: true),
+                homeApplications,
+            ]
+        }
+        let bundleNames = ["p4merge.app", "P4Merge.app"]
+        for directory in directories {
+            for bundleName in bundleNames {
+                let appURL = directory.appendingPathComponent(bundleName, isDirectory: true)
+                let binaryURL = appURL.appendingPathComponent("Contents/MacOS/p4merge")
+                if isExecutableRegularFile(atPath: binaryURL.path) {
+                    return appURL.path
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Pure command builder for P4Merge external diff launches (unit-testable without launching GUI apps).
+    /// Launches P4Merge non-blockingly via `/usr/bin/open -n -a <p4merge.app> --args <left> <right>`
+    /// so the 4-second launcher guard never kills the viewer window.
     public static func buildExternalCommand(
-        mode: FileViewerMode,
+        mode: FileViewerMode = .p4merge,
         beforeURL: URL?,
         afterURL: URL,
-        lineNumber: Int? = nil,
+        lineNumber _: Int? = nil,
         toolResolver: (String) -> String? = DiffViewerLauncher.resolveExecutable(named:)
     ) throws -> ViewerLaunchCommand {
         try validateExternalFileURL(afterURL)
@@ -743,68 +746,25 @@ public enum DiffViewerLauncher {
         }
 
         switch mode {
-        case .builtinDiff:
-            throw DiffViewerError.launchFailed("내장 Diff 모드는 외부 실행 명령을 사용하지 않습니다.")
-
-        case .vscode:
-            guard let codeBin = toolResolver("code") else {
-                throw DiffViewerError.toolNotFound("code (Visual Studio Code CLI)")
+        case .p4merge:
+            guard let resolvedTarget = toolResolver("p4merge") else {
+                throw DiffViewerError.toolNotFound("p4merge (/Applications/p4merge.app — brew install --cask p4v)")
             }
-            if let beforeURL {
-                return ViewerLaunchCommand(
-                    executablePath: codeBin,
-                    arguments: ["--reuse-window", "--diff", beforeURL.path, afterURL.path],
-                    summary: "VS Code Diff (\(afterURL.lastPathComponent))"
-                )
-            }
-            if let line = lineNumber, line > 0 {
-                return ViewerLaunchCommand(
-                    executablePath: codeBin,
-                    arguments: ["--reuse-window", "--goto", "\(afterURL.path):\(line)"],
-                    summary: "VS Code (\(afterURL.lastPathComponent):\(line))"
-                )
-            }
-            return ViewerLaunchCommand(
-                executablePath: codeBin,
-                arguments: ["--reuse-window", afterURL.path],
-                summary: "VS Code (\(afterURL.lastPathComponent))"
-            )
-
-        case .itermNvim:
-            guard let nvimBin = toolResolver("nvim") else {
-                throw DiffViewerError.toolNotFound("nvim (Neovim)")
-            }
-            let hardenedFlags = "--clean -n -M --cmd 'set nomodeline noexrc'"
-            let shellCmd: String
-            if let beforeURL {
-                shellCmd = "\(shellSingleQuote(nvimBin)) \(hardenedFlags) -d -R -- \(shellSingleQuote(beforeURL.path)) \(shellSingleQuote(afterURL.path))"
-            } else if let line = lineNumber, line > 0 {
-                shellCmd = "\(shellSingleQuote(nvimBin)) \(hardenedFlags) -R +\(line) -- \(shellSingleQuote(afterURL.path))"
-            } else {
-                shellCmd = "\(shellSingleQuote(nvimBin)) \(hardenedFlags) -R -- \(shellSingleQuote(afterURL.path))"
-            }
-            // Use static `on run argv` so zero untrusted text is ever interpolated into AppleScript source.
-            return ViewerLaunchCommand(
-                executablePath: "/usr/bin/osascript",
-                arguments: ["-e", iTermNvimAppleScript, "--", shellCmd],
-                summary: "iTerm2 + nvim (\(afterURL.lastPathComponent))"
-            )
-
-        case .systemDefault:
-            // Strictly `-e` (TextEdit plain text) to prevent macOS LaunchServices from executing
-            // `.terminal`, `.command`, `.workflow`, `.webloc`, or `.pkg` files.
+            let leftPath = (beforeURL ?? afterURL).path
+            let rightPath = afterURL.path
+            let summaryPrefix = beforeURL == nil ? "P4Merge" : "P4Merge Diff"
             return ViewerLaunchCommand(
                 executablePath: "/usr/bin/open",
-                arguments: ["-e", afterURL.path],
-                summary: "기본 텍스트 편집기 (\(afterURL.lastPathComponent))"
+                arguments: ["-n", "-a", resolvedTarget, "--args", leftPath, rightPath],
+                summary: "\(summaryPrefix) (\(afterURL.lastPathComponent))"
             )
         }
     }
 
-    /// Launches the requested external viewer with immutable `0400` Git snapshots (even for 1-depth reference files).
+    /// Launches P4Merge with immutable `0400` Git snapshots (even for 1-depth reference files).
     /// Cleans up temporary snapshots on failure and drains `stderr` off-thread to prevent pipe deadlocks.
     public static func launchExternal(
-        mode: FileViewerMode,
+        mode: FileViewerMode = .p4merge,
         repoRoot: String,
         relativePath: String,
         oldRelativePath: String? = nil,
@@ -816,7 +776,6 @@ public enum DiffViewerLauncher {
     ) -> Result<String, DiffViewerError> {
         var createdSnapshotDir: URL?
         do {
-            let forceTextExt = (mode == .systemDefault)
             let snaps = try prepareImmutableSnapshots(
                 repoRoot: repoRoot,
                 relativePath: relativePath,
@@ -824,7 +783,7 @@ public enum DiffViewerLauncher {
                 baseRef: baseRef,
                 headRef: headRef,
                 isReferenceOnly: isReferenceOnly,
-                forceTextExtension: forceTextExt
+                forceTextExtension: false
             )
             createdSnapshotDir = snaps.snapshotDir
 
@@ -899,6 +858,9 @@ public enum DiffViewerLauncher {
               name.unicodeScalars.allSatisfy({ allowed.contains($0) })
         else { return nil }
 
+        if name == "p4merge", let bundlePath = resolveP4MergeApp() {
+            return bundlePath
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var candidates: [String] = [
             "\(home)/githubs/bin/\(name)",
@@ -907,10 +869,6 @@ public enum DiffViewerLauncher {
             "/usr/local/bin/\(name)",
             "/usr/bin/\(name)",
         ]
-        if name == "code" {
-            candidates.append("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
-            candidates.append("\(home)/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
-        }
         if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
             for dir in pathEnv.split(separator: ":").map(String.init) where dir.hasPrefix("/") {
                 let clean = dir.hasSuffix("/") ? String(dir.dropLast()) : dir

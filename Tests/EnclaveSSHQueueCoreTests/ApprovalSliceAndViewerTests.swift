@@ -305,10 +305,10 @@ struct ApprovalSliceAndViewerTests {
         #expect(!refPreview.diffText.contains("TAMPERED"))
     }
 
-    // MARK: 5. Viewer Security: Symlink Escape, Control Chars, SystemDefault TextEdit, Hardened Neovim & on run argv
+    // MARK: 5. Viewer Security: Symlink Escape, Control Chars, and P4Merge Non-Blocking Command Building
 
-    @Test("DiffViewerLauncher blocks symlink escapes/control chars, forces TextEdit -e for systemDefault, and hardens Neovim/osascript")
-    func viewerSecurityPathTraversalSymlinkControlCharsAndSystemDefault() throws {
+    @Test("DiffViewerLauncher blocks symlink escapes/control chars and builds hardened non-blocking P4Merge commands")
+    func viewerSecurityPathTraversalSymlinkControlCharsAndP4Merge() throws {
         let baseTmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("enclave-viewer-sec-\(UUID().uuidString)", isDirectory: true)
         let repo = baseTmp.appendingPathComponent("repo", isDirectory: true)
@@ -348,41 +348,52 @@ struct ApprovalSliceAndViewerTests {
         // Internal symlink stays strictly inside repo
         _ = try DiffViewerLauncher.validateRelativePath("src/internal_link.txt", inside: repo.path)
 
-        // Hardened Neovim + static `on run argv` AppleScript
+        // Non-blocking P4Merge launch via `/usr/bin/open -n -a <p4merge.app> --args <before> <after>`
         let beforeURL = URL(fileURLWithPath: "/tmp/before file's $name.swift")
         let afterURL = URL(fileURLWithPath: "/tmp/after file's $name.swift")
-        let nvimCmd = try DiffViewerLauncher.buildExternalCommand(
-            mode: .itermNvim,
+        let p4mergeCmd = try DiffViewerLauncher.buildExternalCommand(
+            mode: .p4merge,
             beforeURL: beforeURL,
             afterURL: afterURL,
-            toolResolver: { $0 == "nvim" ? "/opt/homebrew/bin/nvim" : nil }
+            toolResolver: { $0 == "p4merge" ? "/Applications/p4merge.app" : nil }
         )
-        #expect(nvimCmd.executablePath == "/usr/bin/osascript")
-        #expect(nvimCmd.arguments.count == 4)
-        #expect(nvimCmd.arguments[0] == "-e")
-        #expect(nvimCmd.arguments[1].contains("on run argv"))
-        #expect(!nvimCmd.arguments[1].contains("before file")) // Zero interpolation in script body!
-        #expect(nvimCmd.arguments[2] == "--")
-        let shellArg = nvimCmd.arguments[3]
-        #expect(shellArg.contains("--clean -n -M --cmd 'set nomodeline noexrc' -d -R -- "))
-        #expect(shellArg.contains("file'\\''s $name.swift'"))
+        #expect(p4mergeCmd.executablePath == "/usr/bin/open")
+        #expect(p4mergeCmd.arguments == [
+            "-n", "-a", "/Applications/p4merge.app", "--args",
+            beforeURL.path, afterURL.path,
+        ])
+        #expect(p4mergeCmd.summary.contains("P4Merge Diff"))
 
-        // `.systemDefault` MUST force `-e` (TextEdit plain text, never bare `/usr/bin/open <path>`)
-        let sysCmd = try DiffViewerLauncher.buildExternalCommand(
-            mode: .systemDefault,
+        // 1-depth reference file (`beforeURL == nil`) passes immutable `afterURL` twice so P4Merge opens cleanly
+        let refCmd = try DiffViewerLauncher.buildExternalCommand(
+            mode: .p4merge,
             beforeURL: nil,
-            afterURL: URL(fileURLWithPath: "/tmp/AFTER_evil.terminal.txt")
+            afterURL: URL(fileURLWithPath: "/tmp/AFTER_ref.swift"),
+            toolResolver: { $0 == "p4merge" ? "/Applications/p4merge.app" : nil }
         )
-        #expect(sysCmd.executablePath == "/usr/bin/open")
-        #expect(sysCmd.arguments == ["-e", "/tmp/AFTER_evil.terminal.txt"])
+        #expect(refCmd.executablePath == "/usr/bin/open")
+        #expect(refCmd.arguments == [
+            "-n", "-a", "/Applications/p4merge.app", "--args",
+            "/tmp/AFTER_ref.swift", "/tmp/AFTER_ref.swift",
+        ])
+
+        // Missing P4Merge installation throws DiffViewerError.toolNotFound
+        #expect(throws: DiffViewerError.self) {
+            _ = try DiffViewerLauncher.buildExternalCommand(
+                mode: .p4merge,
+                beforeURL: beforeURL,
+                afterURL: afterURL,
+                toolResolver: { _ in nil }
+            )
+        }
 
         // Control chars / non-absolute paths rejected in buildExternalCommand
         #expect(throws: DiffViewerError.self) {
             _ = try DiffViewerLauncher.buildExternalCommand(
-                mode: .itermNvim,
+                mode: .p4merge,
                 beforeURL: nil,
                 afterURL: URL(fileURLWithPath: "/tmp/bad\nfile.swift"),
-                toolResolver: { _ in "/opt/homebrew/bin/nvim" }
+                toolResolver: { _ in "/Applications/p4merge.app" }
             )
         }
 

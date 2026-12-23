@@ -433,33 +433,34 @@ struct CLIBinaryAndGateE2ETests {
         #expect((try Self.runBinary(binaryURL, args: ["blast", "--repo", repo.path, "--max-files", "-1"])).exitCode == 2)
         #expect((try Self.runBinary(binaryURL, args: ["blast", "--repo", repo.path, "--staged", "--head"])).exitCode == 2)
 
-        // 3. diff builtin TOCTOU safe, `--ref` mode, and `--` leading-dash filename!
-        let diffBuiltin = try Self.runBinary(
+        // 3. diff --stdout TOCTOU safe, `--ref` mode, and `--` leading-dash filename!
+        let diffStdout = try Self.runBinary(
             binaryURL,
-            args: ["diff", "ledger.py", "--repo", repo.path, "--unpushed", "--viewer=builtin"]
+            args: ["diff", "ledger.py", "--repo", repo.path, "--unpushed", "--stdout"]
         )
-        #expect(diffBuiltin.exitCode == 0)
-        #expect(diffBuiltin.stdout.contains("return x * 0.2"))
-        #expect(!diffBuiltin.stdout.contains("999999"))
+        #expect(diffStdout.exitCode == 0)
+        #expect(diffStdout.stdout.contains("return x * 0.2"))
+        #expect(!diffStdout.stdout.contains("999999"))
 
         let diffRef = try Self.runBinary(
             binaryURL,
-            args: ["diff", "caller.py", "--repo", repo.path, "--unpushed", "--ref", "--viewer", "builtin"]
+            args: ["diff", "caller.py", "--repo", repo.path, "--unpushed", "--ref", "--stdout"]
         )
         #expect(diffRef.exitCode == 0)
         #expect(diffRef.stdout.contains("compute_tax(100)"))
 
         let diffDash = try Self.runBinary(
             binaryURL,
-            args: ["diff", "--repo", repo.path, "--unpushed", "--viewer", "builtin", "--", "-dash-file.py"]
+            args: ["diff", "--repo", repo.path, "--unpushed", "--stdout", "--", "-dash-file.py"]
         )
         #expect(diffDash.exitCode == 0)
         #expect(diffDash.stdout.contains("DASH = 2"))
 
         // 4. Security & error exit codes on `diff`
-        #expect((try Self.runBinary(binaryURL, args: ["diff", "../etc/passwd", "--repo", repo.path])).exitCode == 1)
-        #expect((try Self.runBinary(binaryURL, args: ["diff", "does-not-exist.py", "--repo", repo.path, "--unpushed"])).exitCode == 1)
-        #expect((try Self.runBinary(binaryURL, args: ["diff", "ledger.py", "--repo", nonGit.path])).exitCode == 1)
+        #expect((try Self.runBinary(binaryURL, args: ["diff", "../etc/passwd", "--repo", repo.path, "--stdout"])).exitCode == 1)
+        #expect((try Self.runBinary(binaryURL, args: ["diff", "does-not-exist.py", "--repo", repo.path, "--unpushed", "--stdout"])).exitCode == 1)
+        #expect((try Self.runBinary(binaryURL, args: ["diff", "ledger.py", "--repo", nonGit.path, "--stdout"])).exitCode == 1)
+        #expect((try Self.runBinary(binaryURL, args: ["diff", "ledger.py", "--repo", repo.path, "--viewer", "builtin"])).exitCode == 2)
         #expect((try Self.runBinary(binaryURL, args: ["diff", "ledger.py", "--repo", repo.path, "--viewer", "invalid"])).exitCode == 2)
         #expect((try Self.runBinary(binaryURL, args: ["diff"])).exitCode == 2)
     }

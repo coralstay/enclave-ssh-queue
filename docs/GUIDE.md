@@ -108,7 +108,7 @@ enclave-ssh-queue keygen --name <이름> --policy toggle-click|auto-sign|biometr
 | `enclave-ssh-queue gate <install\|uninstall\|status>` | Git 연결 전 승인 대기 게이트(`core.sshCommand = enclave-ssh-queue ssh-gate`) 등록·해제·점검 |
 | `enclave-ssh-queue ssh-gate [ssh 인자...]` | `core.sshCommand` 내부 진입점 (연결 전 승인 대기 후 동일 `PID`로 `/usr/bin/ssh` 실행) |
 | `enclave-ssh-queue blast [--repo <경로>] [--staged\|--unpushed\|--head] [--max-files N] [--max-refs M] [--work <업무이름>] [--plan-split] [--fail-on-large] [--json]` | 수정 파일·수정 함수·1-depth 참조 파일 전수 점검 및 3~5파일 `[업무이름]` 분할 계획 출력(예산 초과 시 종료 코드 `3`) |
-| `enclave-ssh-queue diff <상대경로> [--repo <경로>] [--staged\|--unpushed\|--head] [--viewer builtin\|vscode\|iterm-nvim\|system] [--ref]` | 승인 대상 수정·참조 파일의 불변 Git Diff를 내장·외부 뷰어로 열기 |
+| `enclave-ssh-queue diff <상대경로> [--repo <경로>] [--staged\|--unpushed\|--head] [--viewer p4merge] [--ref] [--stdout]` | 승인 대상 수정·참조 파일의 불변 Git Diff를 P4Merge로 열기(`--stdout` 표준출력 지원) |
 | `enclave-ssh-queue identity <init\|apply\|verify\|status>` | 사람·기계(AI) GitHub 인증·서명 키 세트 선언적 생성·적용·검증 |
 | `enclave-ssh-queue keygen --name <이름> [--policy <정책>]` | Secure Enclave P-256 키 생성 (`toggle-click` \| `auto-sign` \| `biometry-timed`) |
 | `enclave-ssh-queue keys [--json]` | 관리 중인 키 목록·승인 정책·`SHA256:` 지문 조회 |

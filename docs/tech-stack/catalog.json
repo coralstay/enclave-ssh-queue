@@ -183,10 +183,10 @@
     {
       "id": "swiftui-menubar",
       "domain": "01-swift-security-and-os",
-      "name": "SwiftUI (MenuBarExtra · Popover · Diff Inspector)",
+      "name": "SwiftUI (MenuBarExtra · Popover)",
       "version": "macOS 14+ SDK",
       "category": "데스크톱 사용자 인터페이스",
-      "role": "대기열 카드, Touch ID 토글, 1-depth 폭발 반경 배지, 내장 Diff 시트를 macOS 메뉴바 팝오버로 제공",
+      "role": "대기열 카드, Touch ID 토글, 1-depth 폭발 반경 배지와 P4Merge 불변 Diff 실행을 macOS 메뉴바 팝오버로 제공",
       "official_doc_root": "https://developer.apple.com/documentation/swiftui/menubarextra",
       "source_kind": "apple_system_framework",
       "used_in": [
@@ -196,15 +196,11 @@
         },
         {
           "path": "Sources/EnclaveSSHQueueCLI/QueuePopoverView.swift",
-          "note": "승인·거절·리프레시·일괄 승인 카드 UI 및 토글 OFF 잠금 배너"
-        },
-        {
-          "path": "Sources/EnclaveSSHQueueCLI/DiffInspectorSheet.swift",
-          "note": "변경 파일·1-depth 참조 파일 사전 파싱 내장 Diff 뷰어 시트"
+          "note": "승인·거절·리프레시·일괄 승인 카드 UI, 토글 OFF 잠금 배너 및 P4Merge 실행 트리거"
         },
         {
           "path": "Sources/EnclaveSSHQueueCLI/QueueViewModel.swift",
-          "note": "메인 액터 상태 바인딩 및 비동기 아웃박스 폴링·갱신"
+          "note": "메인 액터 상태 바인딩, 비동기 아웃박스 갱신 및 P4Merge 불변 스냅샷 실행 브리지"
         }
       ],
       "official_doc_topics": [

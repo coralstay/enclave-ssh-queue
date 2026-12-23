@@ -147,12 +147,12 @@ def main() -> int:
     except json.JSONDecodeError as exc:
         record("blast-cli", False, f"JSON 파싱 실패: {exc}")
 
-    # 5b. diff CLI builtin + security guard checks
+    # 5b. diff CLI stdout + security guard checks
     sample_file = (bl.get("modified_files") or ["Package.swift"])[0] if isinstance(bl, dict) else "Package.swift"
-    rc_d, out_d, err_d = run([str(binary), "diff", sample_file, "--repo", str(repo_root), "--head", "--viewer", "builtin"])
-    record("diff-cli-builtin", rc_d == 0 and len(out_d) > 0, f"{sample_file} ({len(out_d)}B)" if rc_d == 0 else (err_d or f"exit={rc_d}"))
+    rc_d, out_d, err_d = run([str(binary), "diff", sample_file, "--repo", str(repo_root), "--head", "--stdout"])
+    record("diff-cli-stdout", rc_d == 0 and len(out_d) > 0, f"{sample_file} ({len(out_d)}B)" if rc_d == 0 else (err_d or f"exit={rc_d}"))
 
-    rc_trav, _, _ = run([str(binary), "diff", "../etc/passwd", "--repo", str(repo_root)])
+    rc_trav, _, _ = run([str(binary), "diff", "../etc/passwd", "--repo", str(repo_root), "--stdout"])
     rc_badv, _, _ = run([str(binary), "diff", "Package.swift", "--repo", str(repo_root), "--viewer", "invalid"])
     rc_help, out_help, _ = run([str(binary), "--help"])
     record(

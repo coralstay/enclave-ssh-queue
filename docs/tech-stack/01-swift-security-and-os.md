@@ -124,10 +124,10 @@ updated_date: '2026-12-19'
 
 ---
 
-## SwiftUI (MenuBarExtra · Popover · Diff Inspector) (`macOS 14+ SDK`)
+## SwiftUI (MenuBarExtra · Popover) (`macOS 14+ SDK`)
 
 - **분류**: 데스크톱 사용자 인터페이스
-- **역할**: 대기열 카드, Touch ID 토글, 1-depth 폭발 반경 배지, 내장 Diff 시트를 macOS 메뉴바 팝오버로 제공
+- **역할**: 대기열 카드, Touch ID 토글, 1-depth 폭발 반경 배지와 P4Merge 불변 Diff 실행을 macOS 메뉴바 팝오버로 제공
 - **공식 문서 루트**: [https://developer.apple.com/documentation/swiftui/menubarextra](https://developer.apple.com/documentation/swiftui/menubarextra)
 - **소스 공개 경계**: `apple_system_framework` (비공개 운영체제 시스템 프레임워크 — 공식 문서 및 규격 참조)
 
@@ -136,9 +136,8 @@ updated_date: '2026-12-19'
 | 경로 | 적용 내용 |
 | :--- | :--- |
 | [`Sources/EnclaveSSHQueueCLI/MenuBarAgentApp.swift`](../../Sources/EnclaveSSHQueueCLI/MenuBarAgentApp.swift) | MenuBarExtra 및 상태 배지 진입점 |
-| [`Sources/EnclaveSSHQueueCLI/QueuePopoverView.swift`](../../Sources/EnclaveSSHQueueCLI/QueuePopoverView.swift) | 승인·거절·리프레시·일괄 승인 카드 UI 및 토글 OFF 잠금 배너 |
-| [`Sources/EnclaveSSHQueueCLI/DiffInspectorSheet.swift`](../../Sources/EnclaveSSHQueueCLI/DiffInspectorSheet.swift) | 변경 파일·1-depth 참조 파일 사전 파싱 내장 Diff 뷰어 시트 |
-| [`Sources/EnclaveSSHQueueCLI/QueueViewModel.swift`](../../Sources/EnclaveSSHQueueCLI/QueueViewModel.swift) | 메인 액터 상태 바인딩 및 비동기 아웃박스 폴링·갱신 |
+| [`Sources/EnclaveSSHQueueCLI/QueuePopoverView.swift`](../../Sources/EnclaveSSHQueueCLI/QueuePopoverView.swift) | 승인·거절·리프레시·일괄 승인 카드 UI, 토글 OFF 잠금 배너 및 P4Merge 실행 트리거 |
+| [`Sources/EnclaveSSHQueueCLI/QueueViewModel.swift`](../../Sources/EnclaveSSHQueueCLI/QueueViewModel.swift) | 메인 액터 상태 바인딩, 비동기 아웃박스 갱신 및 P4Merge 불변 스냅샷 실행 브리지 |
 
 ### 2. 공식 문서 세부 절 · 동작 원리
 
