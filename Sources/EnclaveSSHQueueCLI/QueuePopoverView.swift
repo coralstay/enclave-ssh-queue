@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-18'
+// updated_date: '2026-12-23'
 // ---
 // [왜] 자동 Touch ID 팝업 없이 아웃박스 대기열에서 요청 개요·세션 ID·터미널 창 이름을 눈으로 확인하고,
 //   Touch ID 1회로 켠 ON/OFF 토글 상태에서 마우스 클릭만으로 승인·거절할 수 있어야 한다.
@@ -147,18 +147,9 @@ struct QueuePopoverView: View {
                     Spacer()
                 }
                 HStack(spacing: 6) {
-                    Text("파일 클릭 Diff 뷰어")
+                    Text("파일 클릭 Diff 뷰어: P4Merge (불변 0400 스냅샷)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Picker("파일 뷰어", selection: $viewModel.viewerMode) {
-                        ForEach(FileViewerMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .controlSize(.mini)
-                    .frame(width: 142)
                     Spacer()
                 }
             }
@@ -861,7 +852,7 @@ struct QueuePopoverView: View {
                 }
             }
             .buttonStyle(.link)
-            .help("클릭 시 '\(viewModel.viewerMode.displayName)' 뷰어로 불변 Diff/파일 열기: \(relativePath)")
+            .help("클릭 시 P4Merge로 불변 Diff/파일 열기: \(relativePath)")
             Spacer(minLength: 2)
         }
     }

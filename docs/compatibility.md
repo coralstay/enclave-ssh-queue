@@ -48,7 +48,7 @@ updated_date: '2026-12-19'
 - **터미널 및 세션 문맥 보강**:
   - `iTerm2`: 자동화 권한이 허용되면 시간 제한 `osascript`(서킷 브레이커 내장)로 실제 창·탭 제목을 비동기 보강하며, 권한이 거부되거나 타 터미널 사용 시에도 커널 `ITERM_SESSION_ID` 좌표(`wNtNpN`)·`tty`로 정상 동작합니다.
   - 코딩 에이전트 세션: `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_SESSION_ID`, `ENCLAVE_SSH_QUEUE_REASON`, `ENCLAVE_SSH_QUEUE_LINK` 환경 변수와 세션 로그 요약을 지원합니다.
-- **불변 Diff 뷰어 (`diff`)**: `--viewer builtin|vscode|iterm-nvim|system` 4종을 지원하며 경로 탈출·심볼릭 링크·제어 문자를 차단합니다.
+- **불변 Diff 뷰어 (`diff`)**: 외부 GUI 뷰어는 `P4Merge`(`/Applications/p4merge.app`, `brew install --cask p4v`) 단독 고정이며(`--stdout` 표준출력 지원), 경로 탈출·심볼릭 링크·제어 문자를 차단합니다.
 
 ---
 

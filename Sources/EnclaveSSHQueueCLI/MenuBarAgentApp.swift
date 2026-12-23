@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-18'
+// updated_date: '2026-12-23'
 // ---
 // [왜] Dock 아이콘 없이 상주하면서 대기열 요청 수와 Touch ID 토글 ON/OFF 상태를 메뉴바에 표시하고,
 //   Touch ID 창 종료 직후 팝오버 자동 복원과 macOS 화면 잠금·잠자기 시 토글 자동 OFF를 보장해야 한다.
@@ -32,7 +32,6 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
     private var viewModel: QueueViewModel?
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
-    private var diffWindowController: DiffInspectorWindowController?
     private var signalSources: [DispatchSourceSignal] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -115,34 +114,11 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
                     self?.ensurePopoverShown()
                 }
             },
-            onPresentDiffInspector: { [weak self] in
-                guard let self else { return }
-                let anchorWindow = self.popover?.contentViewController?.view.window
-                self.diffWindowController?.present(relativeTo: anchorWindow)
-            },
             onSurfaceError: { [weak self] in
                 self?.ensurePopoverShown()
-            },
-            isDiffInspectorVisibleProvider: { [weak self] in
-                self?.diffWindowController?.isPanelVisible == true
             }
         )
         self.viewModel = vm
-        self.diffWindowController = DiffInspectorWindowController(
-            state: vm.diffInspectorState,
-            onLaunchExternal: { [weak vm] mode in
-                vm?.launchExternalFromActivePreview(mode: mode)
-            },
-            onCopyPath: { [weak vm] in
-                vm?.copyActivePreviewPath()
-            },
-            onCopyDiff: { [weak vm] in
-                vm?.copyActivePreviewDiff()
-            },
-            onClose: { [weak vm] in
-                vm?.closeDiffInspector()
-            }
-        )
 
         let pop = NSPopover()
         pop.behavior = .transient
@@ -181,24 +157,12 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         }
         workspaceObservers.removeAll()
 
-        diffWindowController?.window?.orderOut(nil)
         viewModel?.shutdown()
         if let coordinator {
             Task { await coordinator.lockNow() }
         }
         gateServer?.stop()
         server?.stop()
-    }
-
-    func popoverShouldClose(_ popover: NSPopover) -> Bool {
-        // Keep the approval popover open when the user interacts with our own floating Diff Inspector panel.
-        if let panel = diffWindowController?.window,
-           panel.isVisible,
-           NSApp.currentEvent?.window === panel
-        {
-            return false
-        }
-        return true
     }
 
     func popoverDidClose(_ notification: Notification) {

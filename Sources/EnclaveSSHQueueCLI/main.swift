@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-18'
+// updated_date: '2026-12-23'
 // ---
 // [왜] GUI 메뉴바 데몬 실행(serve), Secure Enclave 키 정책별 생성(toggle-click/auto-sign), 영속 아웃박스 조회(outbox),
 //   상태 점검과 설정 출력을 표준 POSIX/GNU CLI 계약(--help, --version, --json)으로 단일 바이너리에서 제공해야 한다.
@@ -78,9 +78,9 @@ private func printHelp() {
       enclave-ssh-queue blast [--repo <경로>] [--staged | --unpushed | --head] [--max-files N] [--max-refs M] [--work <업무이름>] [--plan-split] [--fail-on-large] [--json]
       (기본 상한: --max-files 5, --max-refs 15 · --fail-on-large 초과 시 종료 코드 3 · 기본 범위: 미푸시→브랜치→최신 커밋)
 
-    diff 사용법 (승인 대상 파일의 불변 Git Diff 열기):
-      enclave-ssh-queue diff <상대경로> [--repo <경로>] [--staged | --unpushed | --head] [--viewer builtin|vscode|iterm-nvim|system] [--ref]
-      (기본 뷰어: --viewer builtin · --ref 지정 시 1-depth 참조 파일의 매칭 심볼 줄을 읽기 전용으로 열기)
+    diff 사용법 (승인 대상 파일의 불변 Git Diff를 P4Merge로 열기):
+      enclave-ssh-queue diff <상대경로> [--repo <경로>] [--staged | --unpushed | --head] [--viewer p4merge] [--ref] [--stdout]
+      (외부 Diff 뷰어: P4Merge 전용 · --stdout 지정 시 불변 unified Diff를 표준출력으로 인쇄)
 
     identity 사용법:
       enclave-ssh-queue identity init [--agents a,b] [--human-signing-policy toggle-click|biometry-timed] [--human-signers-file <경로>] [--force]
@@ -133,7 +133,7 @@ private func parseArgs(_ rawArgs: [String]) -> Result<CLIArgs, CLIParseError> {
         "--json", "--no-biometry", "--open-window", "--pending",
         "--dry-run", "--force", "--register-github", "-h", "--help",
         "--staged", "--unpushed", "--head", "--fail-on-large",
-        "--plan-split", "--ref",
+        "--plan-split", "--ref", "--stdout",
     ]
 
     var positional: [String] = []
@@ -875,11 +875,12 @@ private func handleDiff(args: CLIArgs) throws -> Int32 {
         fputs("오류: \(err.message)\n", stderr)
         return 2
     }
-    let modeStr = args.options["--viewer"] ?? FileViewerMode.builtinDiff.rawValue
+    let modeStr = args.options["--viewer"] ?? FileViewerMode.p4merge.rawValue
     guard let viewerMode = FileViewerMode(rawValue: modeStr) else {
-        fputs("오류: 지원하지 않는 --viewer 값입니다: \(modeStr) (builtin | vscode | iterm-nvim | system)\n", stderr)
+        fputs("오류: 지원하지 않는 --viewer 값입니다: \(modeStr) (p4merge)\n", stderr)
         return 2
     }
+    let printStdout = args.flags.contains("--stdout")
 
     let repoPath = args.options["--repo"] ?? FileManager.default.currentDirectoryPath
     let isRef = args.flags.contains("--ref")
@@ -922,7 +923,7 @@ private func handleDiff(args: CLIArgs) throws -> Int32 {
         knownChanged = resolved.changeKinds[relativePath] != nil
     }
 
-    if viewerMode == .builtinDiff {
+    if printStdout {
         let preview = DiffViewerLauncher.buildPreview(
             repoRoot: repoRoot,
             relativePath: relativePath,
@@ -947,15 +948,6 @@ private func handleDiff(args: CLIArgs) throws -> Int32 {
         return 0
     }
 
-    let matchedLine = isRef
-        ? DiffViewerLauncher.firstMatchedLine(
-            repoRoot: repoRoot,
-            relativePath: relativePath,
-            headRef: headRef,
-            matchedSymbols: matchedSymbols
-        )
-        : nil
-
     let result = DiffViewerLauncher.launchExternal(
         mode: viewerMode,
         repoRoot: repoRoot,
@@ -963,8 +955,7 @@ private func handleDiff(args: CLIArgs) throws -> Int32 {
         oldRelativePath: oldRelativePath,
         baseRef: baseRef,
         headRef: headRef,
-        isReferenceOnly: isRef,
-        matchedLine: matchedLine
+        isReferenceOnly: isRef
     )
     switch result {
     case let .success(summary):
