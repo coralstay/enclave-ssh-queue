@@ -25,6 +25,7 @@ public struct PythonASTCallGraphProvider: CallGraphProvider {
         let modifiedLinesByFile: [String: [Int]]
         let modifiedSymbolsByFile: [String: [String]]
         let renameOldPaths: [String: String]
+        let genericStopwords: [String]
         let files: [String: String]
         let maxDepth: Int
     }
@@ -67,6 +68,7 @@ public struct PythonASTCallGraphProvider: CallGraphProvider {
             modifiedLinesByFile: query.modifiedLineNumbersByFile,
             modifiedSymbolsByFile: query.modifiedSymbolsByFile,
             renameOldPaths: query.renameOldPaths,
+            genericStopwords: Array(BlastRadiusAnalyzer.genericSymbolStoplist).sorted(),
             files: pythonBlobs,
             maxDepth: query.maxDepth
         )
@@ -119,6 +121,7 @@ mod_files = req.get("modifiedFiles", [])
 mod_lines = req.get("modifiedLinesByFile", {})
 mod_syms_in = req.get("modifiedSymbolsByFile", {})
 renames = req.get("renameOldPaths", {})
+generic_stopwords = {s.lower() for s in req.get("genericStopwords", [])}
 files = req.get("files", {})
 max_depth = max(1, min(int(req.get("maxDepth", 1)), 2))
 
@@ -194,7 +197,8 @@ def parse_file(path, text):
                 visit_block(child, enclosing)
 
     visit_block(tree, "<module>")
-    return {"defs": defs, "imports": imports, "module_imports": module_imports, "calls": calls}
+    local_defs = {name for name, _, _ in defs}
+    return {"defs": defs, "local_defs": local_defs, "imports": imports, "module_imports": module_imports, "calls": calls}
 
 parsed = {}
 for path, content in files.items():
@@ -225,7 +229,7 @@ for mf in mod_files:
 def any_module_matches(imp_mod, target_infos):
     return any(module_matches_target(imp_mod, info) for info in target_infos)
 
-def matches_target(caller_info, recv, name, target_syms, target_infos):
+def matches_target(caller_info, recv, name, target_syms, target_infos, require_explicit_import=False):
     imports = caller_info["imports"]
     if recv is None:
         if name in imports:
@@ -234,12 +238,16 @@ def matches_target(caller_info, recv, name, target_syms, target_infos):
             if resolved_name in target_syms and any_module_matches(imp_mod, target_infos):
                 return resolved_name
             return None
+        if require_explicit_import or name in caller_info["local_defs"]:
+            return None
         return name if name in target_syms else None
     if recv in imports:
         imp_mod, orig_name = imports[recv]
         effective_mod = f"{imp_mod}.{orig_name}" if (imp_mod and orig_name) else (imp_mod or orig_name or recv)
         if name in target_syms and any_module_matches(effective_mod, target_infos):
             return name
+        return None
+    if require_explicit_import:
         return None
     return name if name in target_syms else None
 
@@ -281,11 +289,17 @@ if max_depth >= 2 and depth1_callers:
         by_caller_file.setdefault(cf, set()).add(csym)
     for d1_file, d1_syms in by_caller_file.items():
         d1_infos = [mod_info_for(d1_file)]
+        specific_syms = {s for s in d1_syms if s.lower() not in generic_stopwords}
+        generic_syms = d1_syms - specific_syms
         for cf, cinfo in parsed.items():
             if cf == d1_file or cf in mod_files:
                 continue
             for enclosing, recv, name, lineno in cinfo["calls"]:
-                matched = matches_target(cinfo, recv, name, d1_syms, d1_infos)
+                matched = None
+                if specific_syms:
+                    matched = matches_target(cinfo, recv, name, specific_syms, d1_infos, require_explicit_import=False)
+                if matched is None and generic_syms:
+                    matched = matches_target(cinfo, recv, name, generic_syms, d1_infos, require_explicit_import=True)
                 if matched:
                     emit(cf, enclosing, d1_file, matched, lineno, 2)
 

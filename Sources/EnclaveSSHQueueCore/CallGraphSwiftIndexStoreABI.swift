@@ -31,10 +31,12 @@ internal enum IndexStoreRoleMask {
     static let definition: UInt64 = 1 << 1
     static let reference: UInt64 = 1 << 2
     static let call: UInt64 = 1 << 5
+    static let implicit: UInt64 = 1 << 8
     static let relationOverrideOf: UInt64 = 1 << 11
     static let relationCalledBy: UInt64 = 1 << 13
     static let relationContainedBy: UInt64 = 1 << 16
     static let unitDependencyRecordKind: Int32 = 2
+    static let parameterSymbolKind: Int32 = 25
 }
 
 internal struct IndexStoreUnitRecordDependency {
@@ -51,6 +53,8 @@ internal struct IndexStoreOccurrenceRelation {
 internal struct IndexStoreOccurrenceInfo {
     let symbolName: String
     let symbolUSR: String
+    let symbolKind: Int32
+    let symbolSubkind: Int32
     let roles: UInt64
     let line: Int
     let relations: [IndexStoreOccurrenceRelation]
@@ -111,6 +115,7 @@ internal final class SwiftIndexStoreLibrary {
         @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Bool
     ) -> Bool
     typealias SymbolStrFn = @convention(c) (UnsafeMutableRawPointer?) -> IndexStoreStringRef
+    typealias SymbolKindFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
     typealias RelationRolesFn = @convention(c) (UnsafeMutableRawPointer?) -> UInt64
     typealias RelationSymbolFn = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
 
@@ -142,6 +147,8 @@ internal final class SwiftIndexStoreLibrary {
     let occurrenceRelationsApply: OccurrenceRelationsApplyFn
     let symbolName: SymbolStrFn
     let symbolUSR: SymbolStrFn
+    let symbolKind: SymbolKindFn
+    let symbolSubkind: SymbolKindFn
     let relationRoles: RelationRolesFn
     let relationSymbol: RelationSymbolFn
 
@@ -179,6 +186,8 @@ internal final class SwiftIndexStoreLibrary {
               let occurrenceRelationsApply: OccurrenceRelationsApplyFn = Self.loadSymbol(openedHandle, "indexstore_occurrence_relations_apply_f"),
               let symbolName: SymbolStrFn = Self.loadSymbol(openedHandle, "indexstore_symbol_get_name"),
               let symbolUSR: SymbolStrFn = Self.loadSymbol(openedHandle, "indexstore_symbol_get_usr"),
+              let symbolKind: SymbolKindFn = Self.loadSymbol(openedHandle, "indexstore_symbol_get_kind"),
+              let symbolSubkind: SymbolKindFn = Self.loadSymbol(openedHandle, "indexstore_symbol_get_subkind"),
               let relationRoles: RelationRolesFn = Self.loadSymbol(openedHandle, "indexstore_symbol_relation_get_roles"),
               let relationSymbol: RelationSymbolFn = Self.loadSymbol(openedHandle, "indexstore_symbol_relation_get_symbol")
         else {
@@ -209,6 +218,8 @@ internal final class SwiftIndexStoreLibrary {
         self.occurrenceRelationsApply = occurrenceRelationsApply
         self.symbolName = symbolName
         self.symbolUSR = symbolUSR
+        self.symbolKind = symbolKind
+        self.symbolSubkind = symbolSubkind
         self.relationRoles = relationRoles
         self.relationSymbol = relationSymbol
     }
@@ -322,6 +333,8 @@ internal final class SwiftIndexStoreLibrary {
                 IndexStoreOccurrenceInfo(
                     symbolName: api.symbolName(symPtr).indexStoreStringValue,
                     symbolUSR: api.symbolUSR(symPtr).indexStoreStringValue,
+                    symbolKind: api.symbolKind(symPtr),
+                    symbolSubkind: api.symbolSubkind(symPtr),
                     roles: roles,
                     line: Int(line),
                     relations: relations

@@ -27,6 +27,7 @@ public struct TypeScriptASTCallGraphProvider: CallGraphProvider {
         let modifiedLinesByFile: [String: [Int]]
         let modifiedSymbolsByFile: [String: [String]]
         let renameOldPaths: [String: String]
+        let genericStopwords: [String]
         let files: [String: String]
         let maxDepth: Int
     }
@@ -69,6 +70,7 @@ public struct TypeScriptASTCallGraphProvider: CallGraphProvider {
             modifiedLinesByFile: query.modifiedLineNumbersByFile,
             modifiedSymbolsByFile: query.modifiedSymbolsByFile,
             renameOldPaths: query.renameOldPaths,
+            genericStopwords: Array(BlastRadiusAnalyzer.genericSymbolStoplist).sorted(),
             files: tsBlobs,
             maxDepth: query.maxDepth
         )
@@ -147,6 +149,7 @@ const modFiles = req.modifiedFiles || [];
 const modLines = req.modifiedLinesByFile || {};
 const modSymsIn = req.modifiedSymbolsByFile || {};
 const renames = req.renameOldPaths || {};
+const genericStopwords = new Set((req.genericStopwords || []).map(s => s.toLowerCase()));
 const files = req.files || {};
 const maxDepth = Math.max(1, Math.min(Number(req.maxDepth || 1), 2));
 
@@ -217,7 +220,8 @@ function parseSource(filePath, text) {
   }
 
   visit(sf, '<module>');
-  return { defs, imports, calls };
+  const localDefs = new Set(defs.map(d => d.name));
+  return { defs, localDefs, imports, calls };
 }
 
 const parsed = {};
@@ -259,13 +263,14 @@ function makeTargetPaths(filePath, renameOld) {
   return { full, base };
 }
 
-function matchCall(cinfo, call, targetSyms, targetPaths) {
+function matchCall(cinfo, call, targetSyms, targetPaths, requireExplicitImport) {
   if (!call.recv) {
     if (cinfo.imports.has(call.name)) {
       const imp = cinfo.imports.get(call.name);
       if (targetSyms.has(imp.orig) && modMatches(imp.mod, targetPaths)) return imp.orig;
       return null;
     }
+    if (requireExplicitImport || cinfo.localDefs.has(call.name)) return null;
     return targetSyms.has(call.name) ? call.name : null;
   }
   if (cinfo.imports.has(call.recv)) {
@@ -273,6 +278,7 @@ function matchCall(cinfo, call, targetSyms, targetPaths) {
     if (targetSyms.has(call.name) && modMatches(imp.mod, targetPaths)) return call.name;
     return null;
   }
+  if (requireExplicitImport) return null;
   return targetSyms.has(call.name) ? call.name : null;
 }
 
@@ -285,9 +291,10 @@ function emit(cf, cs, tf, tsName, ln, depth) {
   edges.push({ callerFile: cf, callerSymbol: cs, calleeFile: tf, calleeSymbol: tsName, callLine: ln, depth });
 }
 
-function scanCallerFile(cf, cinfo, targetFile, targetSyms, targetPaths, depth, callerCollector) {
+function scanCallerFile(cf, cinfo, targetFile, specificSyms, genericSyms, targetPaths, depth, callerCollector) {
   for (const call of cinfo.calls) {
-    const matched = matchCall(cinfo, call, targetSyms, targetPaths);
+    let matched = specificSyms.size > 0 ? matchCall(cinfo, call, specificSyms, targetPaths, false) : null;
+    if (!matched && genericSyms.size > 0) matched = matchCall(cinfo, call, genericSyms, targetPaths, true);
     if (!matched) continue;
     emit(cf, call.enclosing, targetFile, matched, call.callLine, depth);
     if (callerCollector && call.enclosing !== '<module>') {
@@ -302,15 +309,17 @@ for (const mf of modFiles) {
   const tsSet = targetSymsByFile[mf] || new Set();
   const tpSet = targetModPaths[mf] || makeTargetPaths(mf, renames[mf]);
   for (const [cf, cinfo] of Object.entries(parsed)) {
-    if (cf !== mf) scanCallerFile(cf, cinfo, mf, tsSet, tpSet, 1, depth1Callers);
+    if (cf !== mf) scanCallerFile(cf, cinfo, mf, tsSet, new Set(), tpSet, 1, depth1Callers);
   }
 }
 
 if (maxDepth >= 2 && depth1Callers.size > 0) {
   for (const [d1File, d1Syms] of depth1Callers.entries()) {
     const d1Paths = makeTargetPaths(d1File, null);
+    const specificSyms = new Set(Array.from(d1Syms).filter(s => !genericStopwords.has(s.toLowerCase())));
+    const genericSyms = new Set(Array.from(d1Syms).filter(s => genericStopwords.has(s.toLowerCase())));
     for (const [cf, cinfo] of Object.entries(parsed)) {
-      if (cf !== d1File && !modFiles.includes(cf)) scanCallerFile(cf, cinfo, d1File, d1Syms, d1Paths, 2, null);
+      if (cf !== d1File && !modFiles.includes(cf)) scanCallerFile(cf, cinfo, d1File, specificSyms, genericSyms, d1Paths, 2, null);
     }
   }
 }
