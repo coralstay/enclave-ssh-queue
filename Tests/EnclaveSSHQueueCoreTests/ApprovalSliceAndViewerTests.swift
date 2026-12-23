@@ -784,14 +784,16 @@ struct ApprovalSliceAndViewerTests {
         let dirs: [URL] = try await withThrowingTaskGroup(of: URL.self) { group in
             for _ in 0..<20 {
                 group.addTask {
-                    let snaps = try DiffViewerLauncher.prepareImmutableSnapshots(
-                        repoRoot: report.repoRoot,
-                        relativePath: "f1.swift",
-                        baseRef: report.baseRef,
-                        headRef: report.headRef
-                    )
-                    #expect(try String(contentsOf: snaps.afterURL, encoding: .utf8).contains("let v = 2"))
-                    return snaps.snapshotDir
+                    try await runOffCooperativePool {
+                        let snaps = try DiffViewerLauncher.prepareImmutableSnapshots(
+                            repoRoot: report.repoRoot,
+                            relativePath: "f1.swift",
+                            baseRef: report.baseRef,
+                            headRef: report.headRef
+                        )
+                        #expect(try String(contentsOf: snaps.afterURL, encoding: .utf8).contains("let v = 2"))
+                        return snaps.snapshotDir
+                    }
                 }
             }
             var out: [URL] = []

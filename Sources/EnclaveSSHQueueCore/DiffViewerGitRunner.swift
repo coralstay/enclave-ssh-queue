@@ -11,11 +11,13 @@
 //   이 확장은 DiffTargetDescriptor 기반 Unified Diff 및 불변 블롭 조회에만 집중한다.
 // [동작] HardenedProcessRunner.runGit으로 Unified Diff, cat-file -e, git show 블롭 읽기를 수행한다.
 // [확인] Tests/EnclaveSSHQueueCoreTests/ApprovalSliceAndViewerTests.swift의 Diff 및 스냅샷 테스트로 검증한다.
-// [한계] 단일 git 호출 타임아웃은 기본 3초이며 최대 Diff 4MB·블롭 8MB까지 읽는다.
+// [한계] 단일 git 호출 타임아웃은 기본 10초이며 최대 Diff 4MB·블롭 8MB까지 읽는다.
 
 import Foundation
 
 extension DiffViewerLauncher {
+    internal static let defaultGitCommandTimeoutSeconds: TimeInterval = 10.0
+
     internal static func fetchUnifiedDiff(for target: DiffTargetDescriptor) -> Result<Data, DiffViewerError> {
         let pathArguments = target.oldRelativePath.map { [$0, target.relativePath] } ?? [target.relativePath]
         let gitArguments: [String]
@@ -39,12 +41,13 @@ extension DiffViewerLauncher {
         switch HardenedProcessRunner.runGit(
             repoRoot: target.repoRoot,
             arguments: gitArguments,
-            maxStdoutBytes: maxGitDiffBytes
+            maxStdoutBytes: maxGitDiffBytes,
+            timeoutSeconds: defaultGitCommandTimeoutSeconds
         ) {
         case let .success(data):
             return .success(data)
         case .timedOut:
-            return .failure(.snapshotFailed("Git diff 실행 시간이 3초를 초과했습니다."))
+            return .failure(.snapshotFailed("Git diff 실행 시간이 \(Int(defaultGitCommandTimeoutSeconds))초를 초과했습니다."))
         case let .nonZeroExit(code, errorText):
             return .failure(.snapshotFailed("Git diff 실패 (exit \(code)): \(errorText)"))
         case let .launchFailed(message):
@@ -69,14 +72,15 @@ extension DiffViewerLauncher {
         switch HardenedProcessRunner.runGit(
             repoRoot: repoRoot,
             arguments: ["cat-file", "-e", objectSpec],
-            maxStdoutBytes: 1024
+            maxStdoutBytes: 1024,
+            timeoutSeconds: defaultGitCommandTimeoutSeconds
         ) {
         case .success:
             break
         case .nonZeroExit:
             return (nil, nil)
         case .timedOut:
-            return (nil, "Git 객체 조회 시간이 3초를 초과했습니다.")
+            return (nil, "Git 객체 조회 시간이 \(Int(defaultGitCommandTimeoutSeconds))초를 초과했습니다.")
         case let .launchFailed(message):
             return (nil, "Git 실행 실패: \(message)")
         }
@@ -84,12 +88,13 @@ extension DiffViewerLauncher {
         switch HardenedProcessRunner.runGit(
             repoRoot: repoRoot,
             arguments: ["show", "--no-textconv", objectSpec],
-            maxStdoutBytes: maxGitBlobBytes
+            maxStdoutBytes: maxGitBlobBytes,
+            timeoutSeconds: defaultGitCommandTimeoutSeconds
         ) {
         case let .success(data):
             return (data, nil)
         case .timedOut:
-            return (nil, "Git 파일 스냅샷 조회 시간이 3초를 초과했습니다.")
+            return (nil, "Git 파일 스냅샷 조회 시간이 \(Int(defaultGitCommandTimeoutSeconds))초를 초과했습니다.")
         case let .nonZeroExit(code, errorText):
             return (nil, "Git 파일 스냅샷 실패 (exit \(code)): \(errorText)")
         case let .launchFailed(message):
@@ -105,7 +110,8 @@ extension DiffViewerLauncher {
         switch HardenedProcessRunner.runGit(
             repoRoot: repoRoot,
             arguments: ["cat-file", "-e", objectSpec],
-            maxStdoutBytes: 1024
+            maxStdoutBytes: 1024,
+            timeoutSeconds: defaultGitCommandTimeoutSeconds
         ) {
         case .success:
             break
@@ -120,7 +126,8 @@ extension DiffViewerLauncher {
         switch HardenedProcessRunner.runGit(
             repoRoot: repoRoot,
             arguments: ["show", "--no-textconv", objectSpec],
-            maxStdoutBytes: maxGitBlobBytes
+            maxStdoutBytes: maxGitBlobBytes,
+            timeoutSeconds: defaultGitCommandTimeoutSeconds
         ) {
         case let .success(data):
             return data
