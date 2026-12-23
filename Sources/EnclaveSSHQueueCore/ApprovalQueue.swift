@@ -168,7 +168,8 @@ public actor ApprovalQueueCoordinator {
         sweepExpiredGateGrants(at: now)
 
         let keys = signer.listKeys()
-        let selectedKey = keys.first(where: { $0.name == "github-auth" && $0.approvalPolicy.requiresUnlockedSession })
+        let preferredAuthKeyNames: Set<String> = ["human-auth-github", "github-auth"]
+        let selectedKey = keys.first(where: { preferredAuthKeyNames.contains($0.name) && $0.approvalPolicy.requiresUnlockedSession })
             ?? keys.first(where: { $0.approvalPolicy.requiresUnlockedSession })
         guard let key = selectedKey else {
             return GateServerReply(decision: .bypass, message: "수동 승인 키가 없어 일반 SSH 경로로 진행합니다.")

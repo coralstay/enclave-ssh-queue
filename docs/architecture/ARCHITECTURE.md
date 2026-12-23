@@ -5,7 +5,7 @@ authors: [coralstay]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-17'
-updated_date: '2026-12-17'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] Secure Enclave 하드웨어 제어·OpenSSH 프로토콜·SQLite3 아웃박스·macOS 메뉴바 화면을 분리해 결정론적 테스트와 무교착 동시성을 동시에 달성하는 구조를 설명한다.
@@ -29,10 +29,10 @@ updated_date: '2026-12-17'
 ```mermaid
 flowchart TB
     subgraph CLI["EnclaveSSHQueueCLI (명령형 셸 · AppKit / SwiftUI)"]
-        MAIN["main.swift<br/>명령줄 진입 · autostart · identity · keygen · outbox"]
+        MAIN["main.swift<br/>명령줄 진입 · autostart · identity · keygen · rename-key · outbox"]
         APP["MenuBarAgentApp.swift<br/>NSStatusItem · NSPopover · 5종 자리비움 감지"]
         VM["QueueViewModel.swift<br/>@MainActor 상태 바인딩 · 토글 OFF 잠금 가드"]
-        VIEW["QueuePopoverView.swift<br/>아웃박스 카드 · 1-depth 폭발 반경 · 키 관리 · 감사 기록"]
+        VIEW["QueuePopoverView.swift<br/>아웃박스 카드 · 영향 범위 · 사람/AI 키 관리 · 감사 기록"]
     end
 
     subgraph CORE["EnclaveSSHQueueCore (코어 라이브러리 · 하드웨어/UI 추상화)"]
@@ -69,7 +69,7 @@ flowchart TB
 | **`actor ApprovalQueueCoordinator`** | `ApprovalQueue.swift` | 대기 요청 상태, `OutboxStore` 전이 조율, 정책 분기(`auto-sign` 대 `toggle-click`/`biometry-timed`). 실제 하드웨어 서명은 액터 밖으로 위임. |
 | **전용 직렬 `DispatchQueue` (`hardwareSignQueue`)** | `ApprovalQueue.swift` 내부 | `Secure Enclave` 하드웨어 서명 호출을 직렬 실행해 액터 스레드 풀 고갈과 동시 하드웨어 경합을 차단. |
 | **연결별 백그라운드 `DispatchQueue` (상한 64)** | `SSHAgentSocketServer.swift` | 유닉스 도메인 소켓 `poll([clientFD, wakeReadFD], -1)` 이벤트 대기 및 프레임 송수신. 대기 중 중앙 처리 장치 점유율 `0%`. |
-| **비동기 메타데이터 보강 작업** | `PeerProcessInspector.swift` · `BlastRadiusAnalyzer.swift` | 커널 정보(동기·즉시)로 아웃박스 카드를 먼저 띄운 뒤, `iTerm2` 창·탭 제목 조회(`osascript`, 시간 제한 + 서킷 브레이커)와 `git diff -U0` 수정 함수·1-depth 참조 파일(폭발 반경) 역추적을 백그라운드로 비동기 갱신. |
+| **비동기 메타데이터 보강 작업** | `PeerProcessInspector.swift` · `BlastRadiusAnalyzer.swift` | 커널 정보(동기·즉시)로 아웃박스 카드를 먼저 띄운 뒤, `iTerm2` 창·탭 제목 조회(`osascript`, 시간 제한 + 서킷 브레이커)와 `git diff -U0` 수정 함수·1~2 depth 참조 파일(영향 범위) 역추적을 백그라운드로 비동기 갱신. |
 
 ---
 

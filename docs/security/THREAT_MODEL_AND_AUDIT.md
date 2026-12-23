@@ -5,7 +5,7 @@ authors: [coralstay]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-17'
-updated_date: '2026-12-17'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] 로컬 하드웨어 SSH 에이전트의 공격 표면을 STRIDE 6범주로 체계적으로 점검하고 방어된 위협과 잔여 위협의 경계를 투명하게 기록한다.
@@ -38,7 +38,7 @@ updated_date: '2026-12-17'
 | STRIDE 범주 | 위협 시나리오 | 방어 기제 및 코드 위치 | 판정 |
 | :--- | :--- | :--- | :--- |
 | **Spoofing (위장)** | 다른 로컬 사용자 프로세스가 `agent.sock`에 접속해 서명 요청 | 디렉터리 `0700` · 소켓 `0600` · `accept()` 직후 커널 `getpeereid`로 `euid == geteuid()` 불일치 즉시 차단 (`SSHAgentSocketServer.swift`) | **차단** |
-| **Spoofing (위장)** | AI 에이전트가 사람 승인 서명(`Plan-Approved` 등)을 위조 | 사람 키(`toggle-click`)와 AI 키(`auto-sign`)를 물리적으로 분리하고 `human-signers` 허용 목록에 사람 `git-signing` 지문만 등록 | **차단** |
+| **Spoofing (위장)** | AI 에이전트가 사람 승인 서명(`Plan-Approved` 등)을 위조 | 사람 키(`toggle-click`)와 AI 키(`auto-sign`)를 물리적으로 분리하고 `human-signers` 허용 목록에 사람 서명 키(`human-sign-git`) 지문만 등록 | **차단** |
 | **Tampering (변조)** | 동적 라이브러리(`DYLD_INSERT_LIBRARIES`) 주입 또는 디버거 부착으로 토글 게이트 우회 | `Makefile`에서 `codesign --force --options runtime --sign -` 강화 런타임 서명 적용 및 `codesign --verify --deep --strict` 검증 | **차단** |
 | **Tampering (변조)** | 동시 `[승인]` 더블클릭·일괄 승인 경합으로 동일 요청 이중 서명 | `OutboxStore.claimForSigning()`에서 `BEGIN IMMEDIATE` 트랜잭션의 `WHERE id = ? AND status = 'ENQUEUED'` 단일 점유(`sqlite3_changes() == 1`) | **차단** |
 | **Repudiation (부인)** | 어떤 세션·터미널이 언제 `auto-sign` 또는 사람 키로 서명했는지 추적 불가 | 모든 서명(`APPROVED`, `AUTO_APPROVED`, `REJECTED`, `DISCONNECTED`, `FAILED`)을 피어 프로세스·세션·`iTerm2` 창·명령 개요와 함께 `outbox.db`에 영구 기록 (`OutboxStore.swift`, `PeerProcessInspector.swift`) | **차단** |

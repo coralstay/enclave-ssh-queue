@@ -5,7 +5,7 @@ authors: [coralstay, ai-antigravity]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-19'
-updated_date: '2026-12-19'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] 로컬 Mac 전용 하드웨어 보안 도구에서도 가상 러너 CI와 물리 호스트 스모크, 무인 릴리스·공급망 검증 경계를 명확히 분리해 회귀를 막아야 한다.
@@ -30,9 +30,9 @@ updated_date: '2026-12-19'
 ## 2. 원격 지속적 통합 (`.github/workflows/ci.yml`)
 
 - **실행 조건**: `main` 푸시, 모든 `pull_request`
-- **러너**: `macos-15` (`timeout-minutes: 15`, 최소 권한 `contents: read`, 액션 40자 커밋 SHA 고정)
+- **러너**: `macos-15-intel` (`timeout-minutes: 30`, 최소 권한 `contents: read`, 액션 40자 커밋 SHA 고정; 배포용 `release.yml`은 `macos-15` ARM64 유지)
 - **단계**:
-  1. `swift build` 및 `swift test` (7개 테스트 스위트 전수 실행)
+  1. `swift build` 및 `swift test` (8개 테스트 스위트 전수 실행)
   2. `swift build -c release` 및 릴리스 바이너리 `--version`/`--help` 계약 검증
   3. `python3 scripts/generate_tech_stack_docs.py --check` 및 `python3 -m unittest scripts/test_tech_stack_docs.py -v`
   4. `coralstay/docsync/actions/check@72af3e40225236dafcda09ea668db8650ca8585f` 오프라인 문서·가독성 검증

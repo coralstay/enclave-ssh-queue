@@ -27,10 +27,14 @@ public enum KeyApprovalPolicy: String, Codable, Equatable, CaseIterable, Sendabl
 
     public var displayBadge: String {
         switch self {
-        case .toggleClick: return "Touch ID 토글+클릭"
-        case .autoSign: return "AI 자동 서명"
-        case .biometryTimed: return "Touch ID 5분 제한"
+        case .toggleClick: return "사람 · Touch ID 토글+클릭"
+        case .autoSign: return "AI · 자동 서명"
+        case .biometryTimed: return "사람 · Touch ID 5분 제한"
         }
+    }
+
+    public var isHumanPolicy: Bool {
+        self != .autoSign
     }
 
     public var requiresManualQueueApproval: Bool {

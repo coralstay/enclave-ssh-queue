@@ -34,13 +34,60 @@ struct QueueKeysTabView: View {
     }
 
     private var keysScrollList: some View {
-        ScrollView {
-            LazyVStack(spacing: 8) {
-                ForEach(viewModel.keys) { key in
+        let humanKeys = viewModel.keys.filter { $0.approvalPolicy.isHumanPolicy }.sorted { $0.name < $1.name }
+        let agentKeys = viewModel.keys.filter { !$0.approvalPolicy.isHumanPolicy }.sorted { $0.name < $1.name }
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                KeyCategorySectionView(
+                    viewModel: viewModel,
+                    title: "사람 키 · Touch ID 승인 필요 (\(humanKeys.count))",
+                    systemImage: "person.badge.shield.checkmark.fill",
+                    accentColor: .green,
+                    emptyText: "등록된 사람 키가 없습니다.",
+                    keys: humanKeys
+                )
+                KeyCategorySectionView(
+                    viewModel: viewModel,
+                    title: "AI 에이전트 키 · 자동 서명 (\(agentKeys.count))",
+                    systemImage: "cpu",
+                    accentColor: .blue,
+                    emptyText: "등록된 AI 에이전트 키가 없습니다.",
+                    keys: agentKeys
+                )
+            }
+            .padding(12)
+        }
+    }
+}
+
+private struct KeyCategorySectionView: View {
+    @ObservedObject var viewModel: QueueViewModel
+    let title: String
+    let systemImage: String
+    let accentColor: Color
+    let emptyText: String
+    let keys: [ManagedKeyMetadata]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accentColor)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            if keys.isEmpty {
+                Text(emptyText)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.leading, 4)
+            } else {
+                ForEach(keys) { key in
                     ManagedKeyCardView(viewModel: viewModel, key: key)
                 }
             }
-            .padding(12)
         }
     }
 }
@@ -57,7 +104,7 @@ private struct KeyCreationHeaderView: View {
 
     private var inputActionRow: some View {
         HStack(spacing: 6) {
-            TextField("새 키 이름 (예: git-signing, ai-antigravity)", text: $viewModel.newKeyName)
+            TextField("새 키 이름 (예: human-sign-git, ai-sign-antigravity)", text: $viewModel.newKeyName)
                 .textFieldStyle(.roundedBorder)
             Button("생성") {
                 let trimmed = viewModel.newKeyName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -103,49 +150,112 @@ private struct ManagedKeyCardView: View {
     @ObservedObject var viewModel: QueueViewModel
     let key: ManagedKeyMetadata
 
+    private var isEditingName: Bool {
+        viewModel.renamingKeyID == key.id
+    }
+
     var body: some View {
-        HStack {
-            keyMetadataColumn
-            Spacer()
-            Button("공개키 복사") {
-                viewModel.copyToClipboard(
-                    key.publicKeyOpenSSH,
-                    toast: "'\(key.name)' OpenSSH 공개키를 복사했습니다."
-                )
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                keyMetadataColumn
+                Spacer()
+                if !isEditingName {
+                    Button("이름 변경") {
+                        viewModel.beginRenamingKey(key)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Button("공개키 복사") {
+                    viewModel.copyToClipboard(
+                        key.publicKeyOpenSSH,
+                        toast: "'\(key.name)' OpenSSH 공개키를 복사했습니다."
+                    )
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            if isEditingName {
+                renameEditorRow
+            }
         }
         .padding(8)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.secondary.opacity(0.2), lineWidth: 1)
+                .strokeBorder(
+                    key.approvalPolicy.isHumanPolicy ? Color.green.opacity(0.32) : Color.blue.opacity(0.28),
+                    lineWidth: 1
+                )
         )
     }
 
     private var keyMetadataColumn: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text(key.name)
-                    .font(.subheadline.weight(.semibold))
-                Text(key.approvalPolicy.displayBadge)
-                    .font(.caption2)
+        let isHuman = key.approvalPolicy.isHumanPolicy
+        let purposeLabel = inferKeyPurposeLabel(keyName: key.name)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Text(isHuman ? "사람" : "AI")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(isHuman ? .green : .blue)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(
-                        Capsule().fill(
-                            key.approvalPolicy == .autoSign
-                                ? Color.blue.opacity(0.15)
-                                : Color.green.opacity(0.15)
-                        )
-                    )
+                    .background(Capsule().fill((isHuman ? Color.green : Color.blue).opacity(0.16)))
+                Text(key.name)
+                    .font(.subheadline.monospaced().weight(.semibold))
+                    .lineLimit(1)
+                if let purposeLabel {
+                    Text(purposeLabel)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                }
             }
-            Text(key.fingerprint)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            HStack(spacing: 6) {
+                Text(key.approvalPolicy.displayBadge)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(isHuman ? .green : .blue)
+                Text("·")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Text(key.fingerprint)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
         }
+    }
+
+    private var renameEditorRow: some View {
+        HStack(spacing: 6) {
+            TextField("새 키 이름 (예: human-auth-github)", text: $viewModel.renameKeyDraft)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+            Button("저장") {
+                viewModel.commitRenamingKey(keyID: key.id)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(viewModel.renameKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("취소") {
+                viewModel.cancelRenamingKey()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+    }
+
+    private func inferKeyPurposeLabel(keyName: String) -> String? {
+        let lower = keyName.lowercased()
+        if lower.contains("-auth") || lower.hasSuffix("auth") {
+            return "원격 인증"
+        }
+        if lower.contains("-sign") || lower.contains("signing") || lower.hasPrefix("ai-") {
+            return "커밋 서명"
+        }
+        return nil
     }
 }
 

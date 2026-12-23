@@ -8,3 +8,5 @@ dist/
 *.bak
 *.BAK
 .tmp/
+__pycache__/
+*.pyc

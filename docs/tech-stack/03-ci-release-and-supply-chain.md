@@ -5,7 +5,7 @@ authors: [coralstay, ai-antigravity]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-19'
-updated_date: '2026-12-19'
+updated_date: '2026-12-23'
 ---
 <!--
 [왜] 03. 지속적 통합(CI) · 릴리스 · 공급망 증명 · 문서 일관성 영역의 기술 채택 근거, 실제 사용 코드 경로, 공식 문서 세부 절 및 표준·오픈소스 참조를 고정한다.
@@ -25,7 +25,7 @@ GitHub Actions macos-15 워크플로, Apple codesign Hardened Runtime, SLSA v1.0
 ## GitHub Actions (macos-15 CI · 태그 기반 무인 릴리스) (`macos-15 · SHA 고정 액션`)
 
 - **분류**: 지속적 통합 · 배포 자동화
-- **역할**: 매 푸시/PR마다 macos-15 Swift 빌드·테스트·기술 스택·docsync 검증을 실행하고 v* 태그로 무인 릴리스 수행
+- **역할**: 매 푸시/PR마다 macos-15-intel(timeout-minutes: 30) Swift 빌드·테스트·기술 스택·docsync 검증을 실행하고 v* 태그로 macos-15 ARM64 무인 릴리스 수행
 - **공식 문서 루트**: [https://docs.github.com/en/actions](https://docs.github.com/en/actions)
 - **오픈소스 · 표준 저장소**: [https://github.com/actions/checkout](https://github.com/actions/checkout) (`3d3c42e5aac5ba805825da76410c181273ba90b1`)
 
@@ -33,7 +33,7 @@ GitHub Actions macos-15 워크플로, Apple codesign Hardened Runtime, SLSA v1.0
 
 | 경로 | 적용 내용 |
 | :--- | :--- |
-| [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | macos-15 Swift 빌드·테스트·릴리스 바이너리 CLI 계약·기술 스택·docsync 검사 |
+| [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | macos-15-intel(timeout-minutes: 30) Swift 빌드·테스트·릴리스 바이너리 CLI 계약·기술 스택·docsync 검사 |
 | [`.github/workflows/release.yml`](../../.github/workflows/release.yml) | v* 태그 검증·.app 빌드·SPDX SBOM·SLSA 증명·GitHub Release·Homebrew Tap 갱신 |
 
 ### 2. 공식 문서 세부 절 · 동작 원리
