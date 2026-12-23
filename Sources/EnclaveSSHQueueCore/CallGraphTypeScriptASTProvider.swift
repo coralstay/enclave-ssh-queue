@@ -80,7 +80,7 @@ public struct TypeScriptASTCallGraphProvider: CallGraphProvider {
             arguments: ["-e", Self.analyzerScript],
             stdinData: requestData,
             extraEnvironment: ["NODE_PATH": runtime.nodeModulesPath],
-            timeoutSeconds: 2.0
+            timeoutSeconds: 6.0
         ) else { return nil }
 
         guard let response = try? JSONDecoder().decode(ResponsePayload.self, from: outputData) else {

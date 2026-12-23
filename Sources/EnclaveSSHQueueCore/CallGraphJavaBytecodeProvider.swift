@@ -64,7 +64,7 @@ public struct JavaBytecodeCallGraphProvider: CallGraphProvider {
         guard let outputData = CallGraphSubprocessRunner.run(
             executablePath: javapPath,
             arguments: ["-v", "-p"] + selectedClassFiles,
-            timeoutSeconds: 4.0
+            timeoutSeconds: 12.0
         ) else { return nil }
 
         let callRecords = CallGraphJavapParser.parse(String(decoding: outputData, as: UTF8.self))
