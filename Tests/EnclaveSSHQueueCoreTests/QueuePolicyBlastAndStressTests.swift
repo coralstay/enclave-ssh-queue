@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-23'
 // ---
 // [왜] 토글 OFF 시 승인·거절 전면 차단 정책, 다국어 함수 선언 및 64KiB 초과 대용량 diff 파이프 비교착,
 //   다중 요청 동시 승인 경합(중복 서명 0건), 게이트 티켓 30초 만료 회수, 소켓 연결 상한을 자동 회귀 테스트로 고정한다.
@@ -32,8 +32,8 @@ struct QueuePolicyBlastAndStressTests {
             unlockedAt: Date(timeIntervalSince1970: 1_700_000_000)
         )
 
-        // 1) Toggle OFF -> ALL approve/reject actions blocked with exact guidance; refresh allowed!
-        for action in [OutboxUserAction.approve, .reject, .approveAll, .rejectAll] {
+        // 1) Toggle OFF -> ALL approve/reject/split actions blocked with exact guidance; refresh allowed!
+        for action in [OutboxUserAction.approve, .reject, .requestSplit, .approveAll, .rejectAll] {
             let verdict = QueueActionPolicy.evaluate(action: action, unlockState: lockedState)
             #expect(!verdict.isAllowed)
             #expect(verdict.blockedReason == QueueActionPolicy.toggleOffGuidance)
@@ -41,8 +41,8 @@ struct QueuePolicyBlastAndStressTests {
         #expect(QueueActionPolicy.evaluate(action: .refresh, unlockState: lockedState, isRefreshing: false).isAllowed)
         #expect(!QueueActionPolicy.evaluate(action: .refresh, unlockState: lockedState, isRefreshing: true).isAllowed)
 
-        // 2) Touch ID authenticating -> ALL approve/reject blocked with authenticatingGuidance
-        for action in [OutboxUserAction.approve, .reject, .approveAll, .rejectAll] {
+        // 2) Touch ID authenticating -> ALL approve/reject/split blocked with authenticatingGuidance
+        for action in [OutboxUserAction.approve, .reject, .requestSplit, .approveAll, .rejectAll] {
             let verdict = QueueActionPolicy.evaluate(action: action, unlockState: authInFlightState)
             #expect(!verdict.isAllowed)
             #expect(verdict.blockedReason == QueueActionPolicy.authenticatingGuidance)

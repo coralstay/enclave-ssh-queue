@@ -144,6 +144,10 @@ public final class OutboxStore: @unchecked Sendable {
         try transitionStatus(id: id, from: [.enqueued], to: .rejected, at: now, failureReason: nil)
     }
 
+    public func markSplitRequested(id: UUID, reason: String, at now: Date) throws -> Bool {
+        try transitionStatus(id: id, from: [.enqueued], to: .splitRequested, at: now, failureReason: reason)
+    }
+
     public func markDisconnected(id: UUID, at now: Date) throws -> Bool {
         try transitionStatus(id: id, from: [.enqueued], to: .disconnected, at: now, failureReason: nil)
     }

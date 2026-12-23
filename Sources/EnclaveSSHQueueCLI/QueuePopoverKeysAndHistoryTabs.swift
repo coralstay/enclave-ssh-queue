@@ -385,6 +385,7 @@ private struct HistoryEntryCardView: View {
         case .approved: return .green
         case .autoApproved: return .blue
         case .rejected: return .orange
+        case .splitRequested: return .indigo
         case .clientDisconnected, .abortedOnRestart: return .secondary
         case .signingFailed: return .red
         }

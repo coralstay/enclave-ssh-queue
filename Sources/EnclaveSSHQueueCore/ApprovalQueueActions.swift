@@ -82,6 +82,28 @@ extension ApprovalQueueCoordinator {
         await notifyObservers()
     }
 
+    public func requestSplit(requestID: UUID, operatorNote: String? = nil) async -> Result<String, ApprovalError> {
+        guard let index = queue.firstIndex(where: { $0.request.id == requestID }) else {
+            return .failure(.requestNotFound(requestID))
+        }
+        let now = clock()
+        let entry = queue.remove(at: index)
+        let formattedFeedback = SplitFeedbackFormatter.formatGateFeedback(
+            request: entry.request,
+            operatorNote: operatorNote
+        )
+        let auditSummary = SplitFeedbackFormatter.auditReasonSummary(
+            report: entry.request.blastRadius,
+            operatorNote: operatorNote
+        )
+        _ = try? outboxStore?.markSplitRequested(id: requestID, reason: auditSummary, at: now)
+        markResolved(requestID)
+        entry.delivery.resumeSplitRequested(message: formattedFeedback)
+        recordHistory(from: entry.request, outcome: .splitRequested, at: now)
+        await notifyObservers()
+        return .success(formattedFeedback)
+    }
+
     public func approveAll() async -> (approved: Int, failed: Int, locked: Bool) {
         let requestIDs = queue.map(\.request.id)
         var approvedCount = 0

@@ -13,7 +13,7 @@
       "observed_date": "2026-12-23",
       "parser": "junit_file",
       "raw_path": "docs/docsync/raw/swift-test.junit.xml",
-      "sha256": "da9d0271457c94f5847f930563a6a2435bac88b5b8689971d7db1bd60d712b37",
+      "sha256": "e03335c54352064911bfb88e99d067ea30b723a1f74531e3d1eca4eddedba9e1",
       "source": "collected"
     },
     {
@@ -25,7 +25,7 @@
       "source": "collected"
     }
   ],
-  "facts_sha256": "385839a46e60f201dceb0affc1b61c47aa90f6bd05a2b2dcc70dc55141f2a32f",
+  "facts_sha256": "dc5bd0dcd566d8877c7f43da132fc73ed40c4c934f0d92cf3aa3da30d406f84e",
   "repository": "coralstay/enclave-ssh-queue",
   "schema_version": 1
 }

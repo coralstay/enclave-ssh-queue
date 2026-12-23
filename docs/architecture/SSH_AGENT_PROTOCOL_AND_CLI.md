@@ -75,7 +75,7 @@ updated_date: '2026-12-23'
 | `enclave-ssh-queue serve` | `[--open-window]` `[--socket <경로>]` | 메뉴바 아웃박스 화면 및 유닉스 도메인 소켓 서버 기동 |
 | `enclave-ssh-queue autostart <install\|uninstall\|status>` | — | `~/Library/LaunchAgents/com.coralstay.enclave-ssh-queue.plist` 등록·해제·상태 확인 |
 | `enclave-ssh-queue gate <install\|uninstall\|status>` | `[--json]` | Git 연결 전 승인 대기 게이트(`core.sshCommand`) 등록·해제·점검 |
-| `enclave-ssh-queue ssh-gate [ssh 인자...]` | — | `core.sshCommand` 진입점(`gate.sock` 승인 대기 후 동일 `PID`로 `/usr/bin/ssh` `execv`) |
+| `enclave-ssh-queue ssh-gate [ssh 인자...]` | — | `core.sshCommand` 진입점(`gate.sock` 승인 대기 후 동일 `PID`로 `/usr/bin/ssh` `execv`, 일반 거절 종료 코드 `1`, 분할 요청 시 `ENCLAVE_ACTION=SPLIT_AND_REPUSH` 출력 후 종료 코드 `3`) |
 | `enclave-ssh-queue blast` | `[--repo]` `[--staged\|--unpushed\|--head]` `[--depth 1\|2]` `[--max-files N]` `[--max-refs M]` `[--work <이름>]` `[--plan-split]` `[--fail-on-large]` `[--json]` | 수정 파일·수정 함수·1~2 depth 영향 범위 및 3~5파일 분할 계획 출력(예산 초과 시 종료 코드 `3`) |
 | `enclave-ssh-queue diff <상대경로>` | `[--repo]` `[--staged\|--unpushed\|--head]` `[--viewer p4merge]` `[--ref]` `[--stdout]` | 불변 `0400` Git 스냅샷 Diff를 P4Merge 또는 표준출력으로 표시 |
 | `enclave-ssh-queue identity <init\|apply\|verify\|status>` | `[--config]` `[--agents]` `[--human-signing-policy]` `[--dry-run]` `[--register-github]` `[--json]` | 사람·기계(AI) GitHub 인증·서명 키 세트 선언적 관리 및 분리 불변식 검증 |
