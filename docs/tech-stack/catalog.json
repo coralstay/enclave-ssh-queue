@@ -546,7 +546,7 @@
       "name": "GitHub Actions (macos-15 CI · 태그 기반 무인 릴리스)",
       "version": "macos-15 · SHA 고정 액션",
       "category": "지속적 통합 · 배포 자동화",
-      "role": "매 푸시/PR마다 macos-15 Swift 빌드·테스트·기술 스택·docsync 검증을 실행하고 v* 태그로 무인 릴리스 수행",
+      "role": "매 푸시/PR마다 macos-15-intel(timeout-minutes: 30) Swift 빌드·테스트·기술 스택·docsync 검증을 실행하고 v* 태그로 macos-15 ARM64 무인 릴리스 수행",
       "official_doc_root": "https://docs.github.com/en/actions",
       "source_kind": "open_source",
       "oss_repo": "https://github.com/actions/checkout",
@@ -557,7 +557,7 @@
       "used_in": [
         {
           "path": ".github/workflows/ci.yml",
-          "note": "macos-15 Swift 빌드·테스트·릴리스 바이너리 CLI 계약·기술 스택·docsync 검사"
+          "note": "macos-15-intel(timeout-minutes: 30) Swift 빌드·테스트·릴리스 바이너리 CLI 계약·기술 스택·docsync 검사"
         },
         {
           "path": ".github/workflows/release.yml",
