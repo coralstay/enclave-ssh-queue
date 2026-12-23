@@ -425,12 +425,25 @@ struct CLIBinaryAndGateE2ETests {
         #expect((blastJSON["head_ref"] as? String)?.count == 40)
         #expect((blastJSON["commits"] as? [[String: Any]])?.count == 2)
         #expect((blastJSON["suggested_splits"] as? [[String: Any]])?.isEmpty == false)
+        #expect((blastJSON["analysis_tier"] as? String) == "AST")
+        #expect((blastJSON["max_depth"] as? Int) == 1)
+        #expect((blastJSON["call_graph_providers"] as? [String])?.contains("python-ast") == true)
+
+        let depth2Res = try Self.runBinary(
+            binaryURL,
+            args: ["blast", "--repo=\(repo.path)", "--unpushed", "--depth=2", "--json"]
+        )
+        #expect(depth2Res.exitCode == 0)
+        let depth2JSON = try #require(try JSONSerialization.jsonObject(with: Data(depth2Res.stdout.utf8)) as? [String: Any])
+        #expect((depth2JSON["max_depth"] as? Int) == 2)
 
         // 2. Non-Git directory exits 1; bad flags / conflicting scopes exit 2
         let nonGitBlast = try Self.runBinary(binaryURL, args: ["blast", "--repo", nonGit.path])
         #expect(nonGitBlast.exitCode == 1)
         #expect((try Self.runBinary(binaryURL, args: ["blast", "--repo", repo.path, "--max-files", "abc"])).exitCode == 2)
         #expect((try Self.runBinary(binaryURL, args: ["blast", "--repo", repo.path, "--max-files", "-1"])).exitCode == 2)
+        #expect((try Self.runBinary(binaryURL, args: ["blast", "--repo", repo.path, "--depth", "3"])).exitCode == 2)
+        #expect((try Self.runBinary(binaryURL, args: ["blast", "--repo", repo.path, "--depth", "0"])).exitCode == 2)
         #expect((try Self.runBinary(binaryURL, args: ["blast", "--repo", repo.path, "--staged", "--head"])).exitCode == 2)
 
         // 3. diff --stdout TOCTOU safe, `--ref` mode, and `--` leading-dash filename!

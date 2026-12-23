@@ -97,14 +97,16 @@ public enum BlastRadiusAnalyzer {
         )
     }
 
-    /// Analyzes modified files + modified functions/symbols and reverse-traces 1-depth referencing files.
+    /// Analyzes modified files + modified functions/symbols and reverse-traces 1~2 depth referencing files.
     public static func analyze(
         workingDirectory: String,
         commandSummary: String = "",
         isCommitSigning: Bool = false,
         scope: BlastScope = .auto,
         explicitWorkName: String? = nil,
-        maxModifiedFiles: Int = BlastRadiusReport.defaultLargeModifiedFileThreshold
+        maxModifiedFiles: Int = BlastRadiusReport.defaultLargeModifiedFileThreshold,
+        maxDepth: Int = 1,
+        callGraphEngine: CallGraphEngine = CallGraphEngine()
     ) -> BlastRadiusReport {
         guard !workingDirectory.isEmpty else { return BlastRadiusReport() }
         let expandedPath = (workingDirectory as NSString).expandingTildeInPath
@@ -123,12 +125,13 @@ public enum BlastRadiusAnalyzer {
                 repoRoot: repoRoot,
                 scopeLabel: collected.scopeLabel,
                 baseRef: collected.baseRef,
-                headRef: collected.headRef
+                headRef: collected.headRef,
+                maxDepth: maxDepth
             )
         }
 
         let candidateBlobs = loadImmutableCandidateBlobs(repoRoot: repoRoot, headRef: collected.headRef)
-        let symbolsByFile = extractModifiedSymbols(
+        let extractedDiff = extractModifiedSymbolsAndLines(
             diffText: collected.diffText,
             repoRoot: repoRoot,
             headRef: collected.headRef,
@@ -144,8 +147,10 @@ public enum BlastRadiusAnalyzer {
             repoRoot: repoRoot,
             collected: collected,
             modifiedFiles: allModifiedFiles,
-            symbolsByFile: symbolsByFile,
-            candidateBlobs: candidateBlobs
+            extractedDiff: extractedDiff,
+            candidateBlobs: candidateBlobs,
+            maxDepth: maxDepth,
+            callGraphEngine: callGraphEngine
         )
         let sliceSummary = ApprovalSlicePolicy.evaluate(
             modifiedFiles: allModifiedFiles,
@@ -164,7 +169,11 @@ public enum BlastRadiusAnalyzer {
             referencingFiles: baseReport.referencingFiles,
             impacts: baseReport.impacts,
             workSlice: sliceSummary,
-            truncated: baseReport.truncated
+            truncated: baseReport.truncated,
+            maxDepth: baseReport.maxDepth,
+            analysisTier: baseReport.analysisTier,
+            callGraphProviders: baseReport.callGraphProviders,
+            callEdges: baseReport.callEdges
         )
     }
 
@@ -195,20 +204,26 @@ public enum BlastRadiusAnalyzer {
         repoRoot: String,
         collected: CollectedDiffScope,
         modifiedFiles: [String],
-        symbolsByFile: [String: [String]],
-        candidateBlobs: CandidateBlobSet?
+        extractedDiff: ExtractedDiffSymbols,
+        candidateBlobs: CandidateBlobSet?,
+        maxDepth: Int,
+        callGraphEngine: CallGraphEngine
     ) -> BlastRadiusReport {
         if let blobs = candidateBlobs {
             return computeReferencesFromBlobs(
                 repoRoot: repoRoot,
                 scopeLabel: collected.scopeLabel,
+                headRef: collected.headRef,
                 modifiedFiles: modifiedFiles,
-                modifiedSymbolsByFile: symbolsByFile,
+                modifiedSymbolsByFile: extractedDiff.symbolsByFile,
+                modifiedLineNumbersByFile: extractedDiff.changedLineNumbersByFile,
                 changeKinds: collected.changeKinds,
                 renameOldPaths: collected.renameOldPaths,
                 candidateFiles: blobs.orderedPaths,
                 blobContentsByPath: blobs.contents,
-                scanWasTruncated: blobs.truncated
+                scanWasTruncated: blobs.truncated,
+                maxDepth: maxDepth,
+                callGraphEngine: callGraphEngine
             )
         }
         let trackedFiles = listTrackedFiles(repoRoot: repoRoot)
@@ -216,10 +231,14 @@ public enum BlastRadiusAnalyzer {
             repoRoot: repoRoot,
             scopeLabel: collected.scopeLabel,
             modifiedFiles: modifiedFiles,
-            modifiedSymbolsByFile: symbolsByFile,
+            modifiedSymbolsByFile: extractedDiff.symbolsByFile,
             candidateFiles: trackedFiles,
             changeKinds: collected.changeKinds,
-            renameOldPaths: collected.renameOldPaths
+            renameOldPaths: collected.renameOldPaths,
+            headRef: collected.headRef,
+            modifiedLineNumbersByFile: extractedDiff.changedLineNumbersByFile,
+            maxDepth: maxDepth,
+            callGraphEngine: callGraphEngine
         )
     }
 }

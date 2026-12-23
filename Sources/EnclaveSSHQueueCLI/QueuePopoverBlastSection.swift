@@ -117,6 +117,12 @@ private struct BlastDisclosureHeaderView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+            Text(report.analysisTierBadge)
+                .font(.caption2.monospaced().weight(.semibold))
+                .foregroundStyle(tierBadgeColor(for: report.analysisTier))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(tierBadgeColor(for: report.analysisTier).opacity(0.14)))
             if report.isLargeChange() {
                 Text("분할 권장")
                     .font(.caption2.weight(.semibold))
@@ -125,6 +131,14 @@ private struct BlastDisclosureHeaderView: View {
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.red.opacity(0.14)))
             }
+        }
+    }
+
+    private func tierBadgeColor(for tier: CallGraphAnalysisTier) -> Color {
+        switch tier {
+        case .semantic: return .green
+        case .ast: return .blue
+        case .lexical: return .secondary
         }
     }
 }
@@ -263,24 +277,34 @@ private struct BlastSingleRowView: View {
                 matchedSymbols: impact.modifiedSymbols
             )
         case let .reference(_, reference):
-            let matchedDetail = reference.matchedSymbols.isEmpty
-                ? ""
-                : "(\(reference.matchedSymbols.joined(separator: ", ")))"
+            let matchedDetail = formatPopoverReferenceDetail(reference)
             BlastFileLinkRowView(
                 viewModel: viewModel,
                 report: report,
                 relativePath: reference.file,
                 oldRelativePath: nil,
-                prefix: "  ↳",
+                prefix: reference.depth >= 2 ? "  ↳2" : "  ↳",
                 detail: matchedDetail,
                 isReferenceOnly: true,
                 matchedSymbols: reference.matchedSymbols
             )
         case .emptyReference:
-            Text("    ↳ 1-depth 참조 파일 없음")
+            Text("    ↳ \(report.maxDepth)-depth 참조 파일 없음")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
+    }
+
+    private func formatPopoverReferenceDetail(_ reference: BlastRadiusReference) -> String {
+        var parts: [String] = []
+        if !reference.callerSymbols.isEmpty {
+            parts.append(reference.callerSymbols.prefix(3).joined(separator: ", "))
+        }
+        if !reference.matchedSymbols.isEmpty {
+            parts.append("→ \(reference.matchedSymbols.joined(separator: ", "))")
+        }
+        guard !parts.isEmpty else { return "" }
+        return "(\(parts.joined(separator: " ")))"
     }
 }
 

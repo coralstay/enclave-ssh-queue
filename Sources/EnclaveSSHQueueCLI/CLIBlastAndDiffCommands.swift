@@ -1,17 +1,17 @@
 // ---
 // title: CLIBlastAndDiffCommands
-// description: CLI 폭발 반경 분석(blast) 및 불변 Git Diff 실행(diff) 서브커맨드 핸들러
+// description: CLI 3계층 폭발 반경 분석(blast) 서브커맨드 핸들러 및 범위 파서
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
 // updated_date: '2026-12-23'
 // ---
-// [왜] blast와 diff 서브커맨드의 인자 검증, JSON/텍스트 포매팅, P4Merge 실행 경로를
-//   main.swift에서 분리해 출력 스키마와 오류 코드를 독립적으로 관리한다.
-// [동작] BlastRadiusAnalyzer와 DiffViewerLauncher를 호출해 JSON/사람용 보고서, --stdout Diff, P4Merge 실행을 처리한다.
-// [확인] Tests/EnclaveSSHQueueCoreTests/CLIBinaryAndGateE2ETests.swift의 blast/diff 종단간 테스트로 검증한다.
-// [한계] --stdout 미지정 시 P4Merge 외부 실행은 호스트 macOS에 P4Merge 설치가 필요하다.
+// [왜] blast 서브커맨드의 인자 검증(--depth 1|2, --max-files, --max-refs), JSON/텍스트 포매팅,
+//   정밀도 티어·호출자 함수 표시 로직을 main.swift 및 diff 명령(CLIDiffCommand)과 분리해 관리한다.
+// [동작] BlastRadiusAnalyzer를 호출해 SEMANTIC/AST/LEXICAL 정밀도·호출 간선·분할 계획을 JSON 또는 사람용 텍스트로 출력한다.
+// [확인] Tests/EnclaveSSHQueueCoreTests/CLIBinaryAndGateE2ETests.swift의 blast 종단간 테스트로 검증한다.
+// [한계] --depth 옵션은 1 또는 2만 허용하며 대규모 변경 임계 초과 + --fail-on-large 시 종료 코드 3을 반환한다.
 
 import EnclaveSSHQueueCore
 import Foundation
@@ -21,6 +21,9 @@ private struct BlastDTO: Encodable {
     let scope: String
     let base_ref: String
     let head_ref: String
+    let max_depth: Int
+    let analysis_tier: String
+    let call_graph_providers: [String]
     let summary: String
     let button_badge: String
     let work_tag: String?
@@ -35,18 +38,10 @@ private struct BlastDTO: Encodable {
     let modified_symbols: [String]
     let referencing_files: [String]
     let impacts: [BlastRadiusFileImpact]
+    let call_edges: [CallGraphEdge]
     let commits: [SliceCommitInfo]
     let suggested_splits: [SplitSliceBucket]
     let truncated: Bool
-}
-
-private struct ResolvedDiffContext {
-    let repoRoot: String
-    let baseRef: String
-    let headRef: String
-    let oldRelativePath: String?
-    let matchedSymbols: [String]
-    let isKnownChanged: Bool
 }
 
 internal func parseBlastScope(flags: Set<String>) -> Result<BlastScope, CLIParseError> {
@@ -74,6 +69,8 @@ internal func handleBlast(args: CLIArgs) throws -> Int32 {
         return 2
     }
 
+    guard let maxDepth = parseDepthOption(args.options["--depth"]) else { return 2 }
+
     guard let maxFiles = parseNonNegativeIntOption(
         args.options["--max-files"],
         optionName: "--max-files",
@@ -92,7 +89,8 @@ internal func handleBlast(args: CLIArgs) throws -> Int32 {
         workingDirectory: repoPath,
         scope: scope,
         explicitWorkName: explicitWork,
-        maxModifiedFiles: maxFiles
+        maxModifiedFiles: maxFiles,
+        maxDepth: maxDepth
     )
     if report.repoRoot.isEmpty {
         fputs("오류: 유효한 Git 저장소가 아닙니다: \(repoPath)\n", stderr)
@@ -129,67 +127,13 @@ internal func handleBlast(args: CLIArgs) throws -> Int32 {
     return (args.flags.contains("--fail-on-large") && isLargeChange) ? 3 : 0
 }
 
-internal func handleDiff(args: CLIArgs) throws -> Int32 {
-    guard let relativePath = args.positional.first, !relativePath.isEmpty else {
-        fputs("오류: diff 대상 파일 상대 경로를 지정하세요. 예: enclave-ssh-queue diff Sources/Foo.swift\n", stderr)
-        return 2
+private func parseDepthOption(_ rawValue: String?) -> Int? {
+    guard let rawValue else { return 1 }
+    guard let parsed = Int(rawValue), parsed == 1 || parsed == 2 else {
+        fputs("오류: --depth 값은 1 또는 2만 허용됩니다: \(rawValue)\n", stderr)
+        return nil
     }
-    if args.positional.count > 1 {
-        fputs("오류: diff 대상 파일은 하나만 지정할 수 있습니다.\n", stderr)
-        return 2
-    }
-    let scope: BlastScope
-    switch parseBlastScope(flags: args.flags) {
-    case let .success(parsed):
-        scope = parsed
-    case let .failure(error):
-        fputs("오류: \(error.message)\n", stderr)
-        return 2
-    }
-
-    let viewerRawValue = args.options["--viewer"] ?? FileViewerMode.p4merge.rawValue
-    guard let viewerMode = FileViewerMode(rawValue: viewerRawValue) else {
-        fputs("오류: 지원하지 않는 --viewer 값입니다: \(viewerRawValue) (p4merge)\n", stderr)
-        return 2
-    }
-
-    let repoPath = args.options["--repo"] ?? FileManager.default.currentDirectoryPath
-    let isReferenceOnly = args.flags.contains("--ref")
-    guard let context = resolveDiffContext(
-        repoPath: repoPath,
-        relativePath: relativePath,
-        scope: scope,
-        isReferenceOnly: isReferenceOnly
-    ) else {
-        fputs("오류: 유효한 Git 저장소가 아닙니다: \(repoPath)\n", stderr)
-        return 1
-    }
-
-    if args.flags.contains("--stdout") {
-        return printStdoutDiffPreview(
-            context: context,
-            relativePath: relativePath,
-            isReferenceOnly: isReferenceOnly
-        )
-    }
-
-    let launchResult = DiffViewerLauncher.launchExternal(
-        mode: viewerMode,
-        repoRoot: context.repoRoot,
-        relativePath: relativePath,
-        oldRelativePath: context.oldRelativePath,
-        baseRef: context.baseRef,
-        headRef: context.headRef,
-        isReferenceOnly: isReferenceOnly
-    )
-    switch launchResult {
-    case let .success(summary):
-        print("뷰어 열기 완료: \(sanitizeTerminalText(summary))")
-        return 0
-    case let .failure(error):
-        fputs("오류: \(error.localizedDescription)\n", stderr)
-        return 1
-    }
+    return parsed
 }
 
 private func parseNonNegativeIntOption(_ rawValue: String?, optionName: String, defaultValue: Int) -> Int? {
@@ -229,6 +173,9 @@ private func printBlastJSON(
         scope: report.scopeLabel,
         base_ref: report.baseRef,
         head_ref: report.headRef,
+        max_depth: report.maxDepth,
+        analysis_tier: report.analysisTier.rawValue,
+        call_graph_providers: report.callGraphProviders,
         summary: report.summaryLine,
         button_badge: report.buttonBadge,
         work_tag: report.workTagBadge,
@@ -243,6 +190,7 @@ private func printBlastJSON(
         modified_symbols: report.modifiedSymbols,
         referencing_files: report.referencingFiles,
         impacts: report.impacts,
+        call_edges: report.callEdges,
         commits: report.workSlice.commits,
         suggested_splits: splitBuckets,
         truncated: report.truncated
@@ -266,19 +214,22 @@ private func printBlastHumanReadable(
         return
     }
     print(sanitizeTerminalText(report.summaryLine))
+    if !report.callGraphProviders.isEmpty {
+        print("분석 엔진: \(report.analysisTierBadge) (\(report.callGraphProviders.joined(separator: ", "))) · 탐색 깊이 \(report.maxDepth)-depth")
+    }
     if isLargeChange {
         print(
             "경고: 대규모 변경 임계치 초과 — 폭발 반경 3~5파일 압축 권장 "
                 + "(사람 수정 \(report.workSlice.humanModifiedFiles.count)/\(maxFiles), "
                 + "생성물 \(report.workSlice.generatedModifiedFiles.count)개, "
-                + "1-depth 참조 \(report.referencingFiles.count)/\(maxRefs))"
+                + "\(report.maxDepth)-depth 참조 \(report.referencingFiles.count)/\(maxRefs))"
         )
     }
     if let guidance = report.workSlice.budgetGuidance {
         print("안내: \(sanitizeTerminalText(guidance))")
     }
     printBlastCommits(report.workSlice.commits)
-    printBlastImpacts(report.impacts)
+    printBlastImpacts(report.impacts, maxDepth: report.maxDepth)
     printBlastSplitPlan(splitBuckets)
 }
 
@@ -295,7 +246,7 @@ private func printBlastCommits(_ commits: [SliceCommitInfo]) {
     }
 }
 
-private func printBlastImpacts(_ impacts: [BlastRadiusFileImpact]) {
+private func printBlastImpacts(_ impacts: [BlastRadiusFileImpact], maxDepth: Int) {
     for impact in impacts {
         let isGenerated = ApprovalSlicePolicy.isGeneratedPath(impact.modifiedFile)
         let marker = isGenerated ? "G" : impact.changeKind.rawValue
@@ -305,14 +256,29 @@ private func printBlastImpacts(_ impacts: [BlastRadiusFileImpact]) {
         let renameNote = impact.oldPath.map { " ← \($0)" } ?? ""
         print(sanitizeTerminalText("\(marker) \(impact.modifiedFile)\(symbolSummary)\(renameNote)"))
         if impact.references.isEmpty {
-            print("  ↳ 1-depth 참조 파일 없음")
+            print("  ↳ \(maxDepth)-depth 참조 파일 없음")
             continue
         }
         for reference in impact.references {
-            let matched = reference.matchedSymbols.isEmpty ? "" : " (\(reference.matchedSymbols.joined(separator: ", ")))"
-            print(sanitizeTerminalText("  ↳ \(reference.file)\(matched)"))
+            let formattedDetail = formatReferenceDetail(reference)
+            print(sanitizeTerminalText("  ↳ \(reference.file)\(formattedDetail)"))
         }
     }
+}
+
+private func formatReferenceDetail(_ reference: BlastRadiusReference) -> String {
+    var segments: [String] = []
+    if reference.depth >= 2 {
+        segments.append("\(reference.depth)-depth")
+    }
+    if !reference.callerSymbols.isEmpty {
+        segments.append("from \(reference.callerSymbols.joined(separator: ", "))")
+    }
+    if !reference.matchedSymbols.isEmpty {
+        segments.append("→ \(reference.matchedSymbols.joined(separator: ", "))")
+    }
+    guard !segments.isEmpty else { return "" }
+    return " (\(segments.joined(separator: " "))) \(reference.analysisTier.badgeLabel)"
 }
 
 private func printBlastSplitPlan(_ splitBuckets: [SplitSliceBucket]) {
@@ -325,71 +291,4 @@ private func printBlastSplitPlan(_ splitBuckets: [SplitSliceBucket]) {
             print("    - \(sanitizeTerminalText(file))")
         }
     }
-}
-
-private func resolveDiffContext(
-    repoPath: String,
-    relativePath: String,
-    scope: BlastScope,
-    isReferenceOnly: Bool
-) -> ResolvedDiffContext? {
-    if isReferenceOnly {
-        let report = BlastRadiusAnalyzer.analyze(workingDirectory: repoPath, scope: scope)
-        guard !report.repoRoot.isEmpty else { return nil }
-        var matchedSymbolSet: Set<String> = []
-        for impact in report.impacts {
-            for reference in impact.references where reference.file == relativePath {
-                matchedSymbolSet.formUnion(reference.matchedSymbols)
-            }
-        }
-        return ResolvedDiffContext(
-            repoRoot: report.repoRoot,
-            baseRef: report.baseRef,
-            headRef: report.headRef,
-            oldRelativePath: nil,
-            matchedSymbols: Array(matchedSymbolSet).sorted(),
-            isKnownChanged: true
-        )
-    }
-
-    guard let resolved = BlastRadiusAnalyzer.resolveScope(workingDirectory: repoPath, scope: scope) else {
-        return nil
-    }
-    return ResolvedDiffContext(
-        repoRoot: resolved.repoRoot,
-        baseRef: resolved.baseRef,
-        headRef: resolved.headRef,
-        oldRelativePath: resolved.renameOldPaths[relativePath],
-        matchedSymbols: [],
-        isKnownChanged: resolved.changeKinds[relativePath] != nil
-    )
-}
-
-private func printStdoutDiffPreview(
-    context: ResolvedDiffContext,
-    relativePath: String,
-    isReferenceOnly: Bool
-) -> Int32 {
-    let preview = DiffViewerLauncher.buildPreview(
-        repoRoot: context.repoRoot,
-        relativePath: relativePath,
-        oldRelativePath: context.oldRelativePath,
-        baseRef: context.baseRef,
-        headRef: context.headRef,
-        isReferenceOnly: isReferenceOnly,
-        matchedSymbols: context.matchedSymbols
-    )
-    if let errorMessage = preview.errorMessage {
-        fputs("오류: \(errorMessage)\n", stderr)
-        return 1
-    }
-    if !isReferenceOnly && preview.contentKind == .emptyNoChanges && !context.isKnownChanged {
-        let diskPath = URL(fileURLWithPath: context.repoRoot).appendingPathComponent(relativePath).path
-        if !FileManager.default.fileExists(atPath: diskPath) {
-            fputs("오류: 대상 파일을 찾을 수 없습니다: \(relativePath)\n", stderr)
-            return 1
-        }
-    }
-    print(preview.diffText)
-    return 0
 }

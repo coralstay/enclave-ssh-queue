@@ -1,17 +1,17 @@
 // ---
 // title: BlastRadiusModels
-// description: 1-depth 폭발 반경 보고서·파일 영향·민감 경로 분류·분석 범위 데이터 모델
+// description: 3계층 하이브리드 폭발 반경 보고서·파일 영향·호출자 메타데이터·분석 범위 데이터 모델
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
 // updated_date: '2026-12-23'
 // ---
-// [왜] BlastRadiusAnalyzer의 분석 결과 계약(변경 유형·참조 목록·보고서·민감 경로 태그·요약 문자열)을
-//   Git 실행 및 심볼 역추적 엔진과 분리해 데이터 스키마 가독성을 높인다.
-// [동작] Codable·Sendable 보고서 타입과 3~5파일 슬라이스 판정, 결정론적 민감 경로 분류 프로퍼티를 제공한다.
-// [확인] Tests/EnclaveSSHQueueCoreTests의 폭발 반경·민감 경로·슬라이스 정책 테스트로 검증한다.
-// [한계] 정적 경로 규칙으로 민감 범주를 분류하며 실제 분석 실행은 BlastRadiusAnalyzer가 담당한다.
+// [왜] BlastRadiusAnalyzer의 분석 결과 계약(변경 유형·참조·호출자·정밀도 티어·보고서·요약 문자열)을
+//   Git 실행 및 호출 그래프 엔진과 분리해 데이터 스키마 가독성을 높인다.
+// [동작] Codable·Sendable 보고서 타입과 3~5파일 슬라이스 판정, SEMANTIC/AST/LEXICAL 티어 배지를 제공한다.
+// [확인] Tests/EnclaveSSHQueueCoreTests의 폭발 반경·호출 그래프·슬라이스 정책 테스트로 검증한다.
+// [한계] 민감 경로 분류는 BlastRadiusRiskClassifier에, 실제 분석 실행은 BlastRadiusAnalyzer에 위임한다.
 
 import Foundation
 
@@ -26,10 +26,44 @@ public enum FileChangeKind: String, Codable, Equatable, Sendable {
 public struct BlastRadiusReference: Codable, Equatable, Sendable {
     public let file: String
     public let matchedSymbols: [String]
+    public let callerSymbols: [String]
+    public let callLines: [Int]
+    public let depth: Int
+    public let analysisTier: CallGraphAnalysisTier
 
-    public init(file: String, matchedSymbols: [String]) {
+    public init(
+        file: String,
+        matchedSymbols: [String],
+        callerSymbols: [String] = [],
+        callLines: [Int] = [],
+        depth: Int = 1,
+        analysisTier: CallGraphAnalysisTier = .lexical
+    ) {
         self.file = file
         self.matchedSymbols = matchedSymbols
+        self.callerSymbols = callerSymbols
+        self.callLines = callLines
+        self.depth = depth
+        self.analysisTier = analysisTier
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case file
+        case matchedSymbols
+        case callerSymbols
+        case callLines
+        case depth
+        case analysisTier
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.file = try container.decode(String.self, forKey: .file)
+        self.matchedSymbols = try container.decodeIfPresent([String].self, forKey: .matchedSymbols) ?? []
+        self.callerSymbols = try container.decodeIfPresent([String].self, forKey: .callerSymbols) ?? []
+        self.callLines = try container.decodeIfPresent([Int].self, forKey: .callLines) ?? []
+        self.depth = try container.decodeIfPresent(Int.self, forKey: .depth) ?? 1
+        self.analysisTier = try container.decodeIfPresent(CallGraphAnalysisTier.self, forKey: .analysisTier) ?? .lexical
     }
 }
 
@@ -88,6 +122,10 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
     public let impacts: [BlastRadiusFileImpact]
     public let workSlice: WorkSliceSummary
     public let truncated: Bool
+    public let maxDepth: Int
+    public let analysisTier: CallGraphAnalysisTier
+    public let callGraphProviders: [String]
+    public let callEdges: [CallGraphEdge]
 
     public init(
         repoRoot: String = "",
@@ -99,7 +137,11 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
         referencingFiles: [String] = [],
         impacts: [BlastRadiusFileImpact] = [],
         workSlice: WorkSliceSummary? = nil,
-        truncated: Bool = false
+        truncated: Bool = false,
+        maxDepth: Int = 1,
+        analysisTier: CallGraphAnalysisTier = .lexical,
+        callGraphProviders: [String] = [],
+        callEdges: [CallGraphEdge] = []
     ) {
         self.repoRoot = repoRoot
         self.scopeLabel = scopeLabel
@@ -115,6 +157,10 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
             maxModifiedFiles: BlastRadiusReport.defaultLargeModifiedFileThreshold
         )
         self.truncated = truncated
+        self.maxDepth = max(1, min(maxDepth, 2))
+        self.analysisTier = analysisTier
+        self.callGraphProviders = callGraphProviders
+        self.callEdges = callEdges
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -128,6 +174,10 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
         case impacts
         case workSlice
         case truncated
+        case maxDepth
+        case analysisTier
+        case callGraphProviders
+        case callEdges
     }
 
     public init(from decoder: Decoder) throws {
@@ -149,6 +199,10 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
                 maxModifiedFiles: BlastRadiusReport.defaultLargeModifiedFileThreshold
             )
         self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        self.maxDepth = try container.decodeIfPresent(Int.self, forKey: .maxDepth) ?? 1
+        self.analysisTier = try container.decodeIfPresent(CallGraphAnalysisTier.self, forKey: .analysisTier) ?? .lexical
+        self.callGraphProviders = try container.decodeIfPresent([String].self, forKey: .callGraphProviders) ?? []
+        self.callEdges = try container.decodeIfPresent([CallGraphEdge].self, forKey: .callEdges) ?? []
     }
 
     public static let defaultLargeModifiedFileThreshold = ApprovalSlicePolicy.defaultMaxModifiedFiles
@@ -164,6 +218,10 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
 
     public var workTagBadge: String? {
         workSlice.aggregatedBadgeLabel ?? workSlice.primaryWorkTag?.badgeLabel
+    }
+
+    public var analysisTierBadge: String {
+        analysisTier.badgeLabel
     }
 
     /// 3~5 file compression budget check (counts human-edited files separately from non-executable lockfiles/raw reports).
@@ -195,7 +253,7 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
 
     public var warningLabel: String? {
         guard isLargeChange() else { return nil }
-        return "대규모 변경 주의 (수정 \(modifiedFiles.count) · 사람 \(workSlice.humanModifiedFiles.count)/\(BlastRadiusReport.defaultLargeModifiedFileThreshold) · 1-depth \(referencingFiles.count))"
+        return "대규모 변경 주의 (수정 \(modifiedFiles.count) · 사람 \(workSlice.humanModifiedFiles.count)/\(BlastRadiusReport.defaultLargeModifiedFileThreshold) · \(maxDepth)-depth \(referencingFiles.count))"
     }
 
     /// Compact label embedded directly inside the approval button (e.g., "[업무] 1~2/2 · 수정 4 · 함수 3 · 1-depth 2").
@@ -203,37 +261,9 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
         guard !modifiedFiles.isEmpty else { return "" }
         let tagPrefix = workTagBadge.map { "\($0) · " } ?? ""
         if !modifiedSymbols.isEmpty {
-            return "\(tagPrefix)수정 \(modifiedFiles.count) · 함수 \(modifiedSymbols.count) · 1-depth \(referencingFiles.count)"
+            return "\(tagPrefix)수정 \(modifiedFiles.count) · 함수 \(modifiedSymbols.count) · \(maxDepth)-depth \(referencingFiles.count)"
         }
-        return "\(tagPrefix)수정 \(modifiedFiles.count) · 1-depth \(referencingFiles.count)"
-    }
-
-    /// Deterministic risk categories derived strictly from immutable modified file paths (zero LLM).
-    public var sensitivePathCategories: [String] {
-        guard !modifiedFiles.isEmpty else { return [] }
-        var hasSecurity = false
-        var hasCI = false
-        var hasInfra = false
-        var hasDatabase = false
-        var hasBuildDependency = false
-
-        for rawPath in modifiedFiles {
-            let normalizedPath = rawPath.lowercased()
-            let fileName = URL(fileURLWithPath: normalizedPath).lastPathComponent
-            hasCI = hasCI || Self.isContinuousIntegrationPath(normalizedPath)
-            hasSecurity = hasSecurity || Self.isSecurityPath(normalizedPath, fileName: fileName)
-            hasInfra = hasInfra || Self.isInfrastructurePath(normalizedPath, fileName: fileName)
-            hasDatabase = hasDatabase || Self.isDatabasePath(normalizedPath, fileName: fileName)
-            hasBuildDependency = hasBuildDependency || Self.isBuildDependencyFile(fileName)
-        }
-
-        var categories: [String] = []
-        if hasSecurity { categories.append("보안·인증") }
-        if hasCI { categories.append("CI") }
-        if hasInfra { categories.append("인프라") }
-        if hasDatabase { categories.append("DB·SQL") }
-        if hasBuildDependency { categories.append("빌드·의존성") }
-        return categories
+        return "\(tagPrefix)수정 \(modifiedFiles.count) · \(maxDepth)-depth \(referencingFiles.count)"
     }
 
     /// Concise deterministic scope tag embedded inside the 1-line Git approval summary.
@@ -242,7 +272,7 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
         let truncationSuffix = truncated ? "+" : ""
         var summaryParts: [String] = ["수정 \(modifiedFiles.count)개"]
         if !referencingFiles.isEmpty {
-            summaryParts.append("1-depth \(referencingFiles.count)\(truncationSuffix)개")
+            summaryParts.append("\(maxDepth)-depth \(referencingFiles.count)\(truncationSuffix)개")
         }
         let sensitiveCategories = sensitivePathCategories
         if !sensitiveCategories.isEmpty {
@@ -258,7 +288,7 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
         let tagPart = workTagBadge.map { "\($0) " } ?? ""
         let scopePart = scopeLabel.isEmpty ? "" : "[\(scopeLabel)] "
         let symbolPart = modifiedSymbols.isEmpty ? "" : "(함수 \(modifiedSymbols.count)개)"
-        return "\(tagPart)\(scopePart)수정 \(modifiedFiles.count)개\(symbolPart) → 1-depth 참조 \(referencingFiles.count)\(truncationSuffix)개 (총 \(totalAffectedCount)\(truncationSuffix)개)"
+        return "\(tagPart)\(scopePart)수정 \(modifiedFiles.count)개\(symbolPart) → \(maxDepth)-depth 참조 \(referencingFiles.count)\(truncationSuffix)개 (총 \(totalAffectedCount)\(truncationSuffix)개) \(analysisTierBadge)"
     }
 
     private func containsDuplicateStepTags(_ commits: [SliceCommitInfo]) -> Bool {
@@ -272,55 +302,6 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
             }
         }
         return false
-    }
-
-    private static func isContinuousIntegrationPath(_ normalizedPath: String) -> Bool {
-        normalizedPath.hasPrefix(".github/workflows/")
-            || normalizedPath.contains("/.github/workflows/")
-            || normalizedPath.hasPrefix("rulesets/")
-            || normalizedPath.contains("/rulesets/")
-    }
-
-    private static func isSecurityPath(_ normalizedPath: String, fileName: String) -> Bool {
-        normalizedPath.contains("security")
-            || normalizedPath.contains("auth")
-            || normalizedPath.contains("rls")
-            || normalizedPath.contains("secret")
-            || fileName == ".env"
-            || fileName.hasPrefix(".env.")
-            || fileName.hasSuffix(".entitlements")
-            || fileName.hasSuffix(".pem")
-            || fileName.hasSuffix(".key")
-    }
-
-    private static func isInfrastructurePath(_ normalizedPath: String, fileName: String) -> Bool {
-        normalizedPath.hasPrefix("infra/")
-            || normalizedPath.contains("/infra/")
-            || normalizedPath.contains("terraform")
-            || fileName.hasSuffix(".tf")
-            || fileName.hasSuffix(".tfvars")
-            || normalizedPath.hasPrefix("helm/")
-            || normalizedPath.contains("/helm/")
-            || normalizedPath.hasPrefix("k8s/")
-            || normalizedPath.contains("/k8s/")
-            || fileName == "dockerfile"
-            || fileName.hasPrefix("dockerfile.")
-            || fileName.hasPrefix("docker-compose")
-    }
-
-    private static func isDatabasePath(_ normalizedPath: String, fileName: String) -> Bool {
-        fileName.hasSuffix(".sql")
-            || normalizedPath.contains("migration")
-            || normalizedPath.contains("alembic")
-            || normalizedPath.contains("flyway")
-    }
-
-    private static func isBuildDependencyFile(_ fileName: String) -> Bool {
-        let buildFileNames: Set<String> = [
-            "package.swift", "package.json", "package-lock.json", "pyproject.toml",
-            "build.gradle", "build.gradle.kts", "pom.xml", "makefile", ".tool-versions",
-        ]
-        return buildFileNames.contains(fileName)
     }
 }
 
