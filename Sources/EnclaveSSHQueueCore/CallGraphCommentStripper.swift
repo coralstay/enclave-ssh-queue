@@ -100,4 +100,25 @@ internal enum CallGraphCommentStripper {
         }
         return index + 1
     }
+
+    /// Extracts ES named import aliases (`import { orig as local }`) from comment/string-stripped source.
+    internal static func extractESImportAliases(from strippedSource: String) -> [String: String] {
+        var aliasToOriginal: [String: String] = [:]
+        for rawLine in strippedSource.split(separator: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("import "),
+                  let openBrace = trimmed.firstIndex(of: "{"),
+                  let closeBrace = trimmed.firstIndex(of: "}"),
+                  openBrace < closeBrace
+            else { continue }
+            let inner = trimmed[trimmed.index(after: openBrace)..<closeBrace]
+            for rawItem in inner.split(separator: ",") {
+                let parts = rawItem.split(separator: " ", omittingEmptySubsequences: true)
+                if parts.count == 3 && parts[1] == "as" {
+                    aliasToOriginal[String(parts[2])] = String(parts[0])
+                }
+            }
+        }
+        return aliasToOriginal
+    }
 }

@@ -22,6 +22,7 @@ public struct BraceSyntaxASTCallGraphProvider: CallGraphProvider {
 
     private static let supportedExtensions: Set<String> = [
         "swift", "java", "go", "kt", "kts", "rs", "c", "cc", "cpp", "cxx", "h", "hpp",
+        "ts", "tsx", "js", "jsx", "mjs", "cjs",
     ]
 
     private static let callKeywordBlacklist: Set<String> = [
@@ -232,6 +233,7 @@ public struct BraceSyntaxASTCallGraphProvider: CallGraphProvider {
 
     private func parseBraceFile(content: String) -> ParsedSyntaxFile {
         let stripped = CallGraphCommentStripper.stripPreservingLines(content)
+        let importAliases = CallGraphCommentStripper.extractESImportAliases(from: stripped)
         let lines = stripped.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
 
         var functions: [FunctionSpan] = []
@@ -245,12 +247,18 @@ public struct BraceSyntaxASTCallGraphProvider: CallGraphProvider {
             let declaredSymbol = BlastRadiusAnalyzer.extractDeclarationSymbol(from: line)
             let isDeclarationLine = declaredSymbol != nil && isFunctionDeclarationLine(line)
 
-            if isDeclarationLine, let symbol = declaredSymbol {
-                pendingFunction = (symbol, lineNumber)
-            }
-
             let openCount = line.filter { $0 == "{" }.count
             let closeCount = line.filter { $0 == "}" }.count
+
+            if isDeclarationLine, let symbol = declaredSymbol {
+                if openCount == 0, let arrowRange = line.range(of: "=>") {
+                    functions.append(FunctionSpan(name: symbol, startLine: lineNumber, endLine: lineNumber))
+                    let expressionBody = String(line[arrowRange.upperBound...])
+                    appendCallSites(from: expressionBody, caller: symbol, lineNumber: lineNumber, aliases: importAliases, into: &callSites)
+                } else {
+                    pendingFunction = (symbol, lineNumber)
+                }
+            }
 
             if let pending = pendingFunction, openCount > 0 {
                 activeFunctions.append((pending.name, pending.startLine, braceDepth + 1))
@@ -259,7 +267,7 @@ public struct BraceSyntaxASTCallGraphProvider: CallGraphProvider {
 
             let enclosingCaller = activeFunctions.last?.name ?? "<module>"
             if !isDeclarationLine {
-                appendCallSites(from: line, caller: enclosingCaller, lineNumber: lineNumber, into: &callSites)
+                appendCallSites(from: line, caller: enclosingCaller, lineNumber: lineNumber, aliases: importAliases, into: &callSites)
             }
 
             braceDepth = max(0, braceDepth + openCount - closeCount)
@@ -276,10 +284,12 @@ public struct BraceSyntaxASTCallGraphProvider: CallGraphProvider {
         from line: String,
         caller: String,
         lineNumber: Int,
+        aliases: [String: String],
         into callSites: inout [SyntaxCallSite]
     ) {
-        for callee in extractCallIdentifiers(from: line) {
-            callSites.append(SyntaxCallSite(callerSymbol: caller, calleeSymbol: callee, callLine: lineNumber))
+        for rawCallee in extractCallIdentifiers(from: line) {
+            let resolvedCallee = aliases[rawCallee] ?? rawCallee
+            callSites.append(SyntaxCallSite(callerSymbol: caller, calleeSymbol: resolvedCallee, callLine: lineNumber))
         }
     }
 
@@ -297,7 +307,12 @@ public struct BraceSyntaxASTCallGraphProvider: CallGraphProvider {
 
     private func isFunctionDeclarationLine(_ line: String) -> Bool {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.contains("func ") || trimmed.contains("fn ") || trimmed.contains("fun ") {
+        if trimmed.contains("func ")
+            || trimmed.contains("function ")
+            || trimmed.contains("fn ")
+            || trimmed.contains("fun ")
+            || trimmed.contains("=>")
+        {
             return true
         }
         let typeKeywords = ["class ", "struct ", "enum ", "actor ", "protocol ", "interface ", "trait "]

@@ -192,6 +192,27 @@ struct CallGraphHybridEngineTests {
             maxDepth: 2
         )
         #expect(report2.referencingFiles == ["src/controller.ts", "src/quote.ts"])
+
+        // Also verify zero-dependency pure-Swift BraceSyntaxAST fallback handles TS identically (e.g. bare CI runners without global typescript)
+        let braceOnlyEngine = CallGraphEngine(providers: [BraceSyntaxASTCallGraphProvider()])
+        let fallbackReport = BlastRadiusAnalyzer.computeReferences(
+            repoRoot: tempDir.path,
+            scopeLabel: "테스트",
+            modifiedFiles: ["src/pricing.ts"],
+            modifiedSymbolsByFile: ["src/pricing.ts": ["computePrice"]],
+            candidateFiles: candidates,
+            modifiedLineNumbersByFile: ["src/pricing.ts": [2]],
+            maxDepth: 2,
+            callGraphEngine: braceOnlyEngine
+        )
+        #expect(fallbackReport.analysisTier == .ast)
+        #expect(fallbackReport.callGraphProviders == ["brace-syntax-ast"])
+        #expect(fallbackReport.referencingFiles == ["src/controller.ts", "src/quote.ts"])
+        #expect(!fallbackReport.referencingFiles.contains("src/noise.ts"))
+        let fallbackQuoteRef = try #require(
+            fallbackReport.impacts.first?.references.first(where: { $0.file == "src/quote.ts" })
+        )
+        #expect(fallbackQuoteRef.callerSymbols == ["runQuote()@L3"])
     }
 
     @Test("Brace syntax AST ignores nested comments/strings and extracts Swift/Go caller spans with line numbers")

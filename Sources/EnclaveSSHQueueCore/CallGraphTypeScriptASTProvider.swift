@@ -50,11 +50,11 @@ public struct TypeScriptASTCallGraphProvider: CallGraphProvider {
 
     public func canAnalyze(query: CallGraphQuery, remainingModifiedFiles: Set<String>) -> Bool {
         let hasTSTarget = remainingModifiedFiles.contains { isSupportedFile($0) }
-        return hasTSTarget && resolveNodeAndTypeScript() != nil
+        return hasTSTarget && resolveNodeAndTypeScript(repoRoot: query.repoRoot) != nil
     }
 
     public func analyze(query: CallGraphQuery, targetModifiedFiles: Set<String>) -> CallGraphProviderResult? {
-        guard let runtime = resolveNodeAndTypeScript() else { return nil }
+        guard let runtime = resolveNodeAndTypeScript(repoRoot: query.repoRoot) else { return nil }
         let tsTargets = targetModifiedFiles.filter { isSupportedFile($0) }.sorted()
         guard !tsTargets.isEmpty else { return nil }
 
@@ -109,7 +109,7 @@ public struct TypeScriptASTCallGraphProvider: CallGraphProvider {
         Self.supportedExtensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased())
     }
 
-    private func resolveNodeAndTypeScript() -> (nodePath: String, nodeModulesPath: String)? {
+    private func resolveNodeAndTypeScript(repoRoot: String) -> (nodePath: String, nodeModulesPath: String)? {
         var nodeCandidates = [
             "/opt/homebrew/bin/node",
             "/usr/local/bin/node",
@@ -122,6 +122,8 @@ public struct TypeScriptASTCallGraphProvider: CallGraphProvider {
             return nil
         }
         let moduleRoots = [
+            "\(repoRoot)/node_modules",
+            "\(repoRoot)/frontend/node_modules",
             "/opt/homebrew/lib/node_modules",
             "/usr/local/lib/node_modules",
         ]
