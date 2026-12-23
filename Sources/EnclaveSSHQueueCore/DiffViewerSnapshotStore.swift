@@ -28,12 +28,15 @@ extension DiffViewerLauncher {
         isReferenceOnly: Bool = false,
         forceTextExtension: Bool = false
     ) throws -> (snapshotDir: URL, beforeURL: URL, afterURL: URL) {
-        _ = try validateRelativePath(relativePath, inside: repoRoot)
-        if let oldPath = oldRelativePath {
-            _ = try validateRelativePath(oldPath, inside: repoRoot)
-        }
-        try validateGitRef(baseRef)
-        try validateGitRef(headRef)
+        let target = DiffTargetDescriptor(
+            repoRoot: repoRoot,
+            relativePath: relativePath,
+            oldRelativePath: oldRelativePath,
+            baseRef: baseRef,
+            headRef: headRef,
+            isReferenceOnly: isReferenceOnly
+        )
+        try validateTargetDescriptor(target)
 
         cleanupStaleSnapshots()
 
@@ -41,16 +44,9 @@ extension DiffViewerLauncher {
         let snapshotDirectory = try createAtomicPrivateSubdirectory(inside: baseRoot)
 
         do {
-            let rawBaseName = URL(fileURLWithPath: relativePath).lastPathComponent
+            let rawBaseName = URL(fileURLWithPath: target.relativePath).lastPathComponent
             let safeBasename = sanitizeSnapshotBasename(rawBaseName, forceTextExtension: forceTextExtension)
-            let contents = try resolveSnapshotContents(
-                repoRoot: repoRoot,
-                relativePath: relativePath,
-                oldRelativePath: oldRelativePath,
-                baseRef: baseRef,
-                headRef: headRef,
-                isReferenceOnly: isReferenceOnly
-            )
+            let contents = try resolveSnapshotContents(for: target)
 
             let beforeURL = snapshotDirectory.appendingPathComponent("BEFORE_\(safeBasename)")
             let afterURL = snapshotDirectory.appendingPathComponent("AFTER_\(safeBasename)")
@@ -111,47 +107,46 @@ extension DiffViewerLauncher {
     }
 
     private static func resolveSnapshotContents(
-        repoRoot: String,
-        relativePath: String,
-        oldRelativePath: String?,
-        baseRef: String,
-        headRef: String,
-        isReferenceOnly: Bool
+        for target: DiffTargetDescriptor
     ) throws -> (beforeData: Data, afterData: Data) {
-        if isReferenceOnly {
-            let outcome = readImmutableBlob(repoRoot: repoRoot, ref: headRef, relativePath: relativePath)
+        if target.isReferenceOnly {
+            let outcome = readImmutableBlob(
+                repoRoot: target.repoRoot,
+                ref: target.headRef,
+                relativePath: target.relativePath
+            )
             if let errorMessage = outcome.errorMessage {
                 throw DiffViewerError.snapshotFailed(errorMessage)
             }
             guard let content = outcome.data else {
-                throw DiffViewerError.snapshotFailed("참조 파일의 불변 Git 스냅샷을 찾을 수 없습니다: \(relativePath)")
+                throw DiffViewerError.snapshotFailed("참조 파일의 불변 Git 스냅샷을 찾을 수 없습니다: \(target.relativePath)")
             }
             return (Data(), content)
         }
 
-        let beforePath = oldRelativePath ?? relativePath
+        let beforePath = target.oldRelativePath ?? target.relativePath
         let beforeData: Data
-        if baseRef.isEmpty {
+        if target.baseRef.isEmpty {
             beforeData = Data()
         } else {
             beforeData = try readBlobOrEmptyIfAbsent(
-                repoRoot: repoRoot,
-                objectSpec: "\(baseRef):\(beforePath)",
+                repoRoot: target.repoRoot,
+                objectSpec: "\(target.baseRef):\(beforePath)",
                 label: "Git 스냅샷"
             )
         }
 
         let afterData: Data
-        if headRef == stagedHeadSentinel {
+        if target.headRef == stagedHeadSentinel {
             afterData = try readBlobOrEmptyIfAbsent(
-                repoRoot: repoRoot,
-                objectSpec: ":\(relativePath)",
+                repoRoot: target.repoRoot,
+                objectSpec: ":\(target.relativePath)",
                 label: "Git 인덱스 스냅샷"
             )
-        } else if !headRef.isEmpty {
+        } else if !target.headRef.isEmpty {
             afterData = try readBlobOrEmptyIfAbsent(
-                repoRoot: repoRoot,
-                objectSpec: "\(headRef):\(relativePath)",
+                repoRoot: target.repoRoot,
+                objectSpec: "\(target.headRef):\(target.relativePath)",
                 label: "Git 스냅샷"
             )
         } else {

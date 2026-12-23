@@ -63,6 +63,31 @@ public struct DiffDisplayLine: Equatable, Identifiable, Sendable {
     }
 }
 
+public struct DiffTargetDescriptor: Equatable, Sendable {
+    public let repoRoot: String
+    public let relativePath: String
+    public let oldRelativePath: String?
+    public let baseRef: String
+    public let headRef: String
+    public let isReferenceOnly: Bool
+
+    public init(
+        repoRoot: String,
+        relativePath: String,
+        oldRelativePath: String? = nil,
+        baseRef: String,
+        headRef: String,
+        isReferenceOnly: Bool = false
+    ) {
+        self.repoRoot = repoRoot
+        self.relativePath = relativePath
+        self.oldRelativePath = oldRelativePath
+        self.baseRef = baseRef
+        self.headRef = headRef
+        self.isReferenceOnly = isReferenceOnly
+    }
+}
+
 public struct DiffPreviewPayload: Equatable, Identifiable, Sendable {
     public let requestID: UUID
     public let repoRoot: String

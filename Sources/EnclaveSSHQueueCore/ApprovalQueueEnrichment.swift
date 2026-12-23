@@ -165,22 +165,7 @@ extension ApprovalQueueCoordinator {
             return
         }
         updateHistoryEntry(requestID: requestID) { previous in
-            AuditLogEntry(
-                id: previous.id,
-                timestamp: previous.timestamp,
-                outcome: previous.outcome,
-                keyName: previous.keyName,
-                payloadBadge: previous.payloadBadge,
-                overviewText: previous.overviewText,
-                callerKind: previous.callerKind,
-                sessionID: previous.sessionID,
-                terminalWindow: terminalWindow,
-                peerLabel: previous.peerLabel,
-                reasonSummary: previous.reasonSummary,
-                contextLinkURL: previous.contextLinkURL,
-                sessionLinkURL: previous.sessionLinkURL,
-                blastRadiusSummary: previous.blastRadiusSummary
-            )
+            previous.with(terminalWindow: terminalWindow)
         }
         await notifyObservers()
     }
@@ -216,22 +201,7 @@ extension ApprovalQueueCoordinator {
             return
         }
         updateHistoryEntry(requestID: requestID) { previous in
-            AuditLogEntry(
-                id: previous.id,
-                timestamp: previous.timestamp,
-                outcome: previous.outcome,
-                keyName: previous.keyName,
-                payloadBadge: previous.payloadBadge,
-                overviewText: previous.overviewText,
-                callerKind: previous.callerKind,
-                sessionID: previous.sessionID,
-                terminalWindow: previous.terminalWindow,
-                peerLabel: previous.peerLabel,
-                reasonSummary: previous.reasonSummary,
-                contextLinkURL: previous.contextLinkURL,
-                sessionLinkURL: previous.sessionLinkURL,
-                blastRadiusSummary: summary
-            )
+            previous.with(blastRadiusSummary: summary)
         }
         await notifyObservers()
     }
@@ -239,5 +209,29 @@ extension ApprovalQueueCoordinator {
     private func updateHistoryEntry(requestID: UUID, transform: (AuditLogEntry) -> AuditLogEntry) {
         guard let historyIndex = history.firstIndex(where: { $0.id == requestID }) else { return }
         history[historyIndex] = transform(history[historyIndex])
+    }
+}
+
+extension AuditLogEntry {
+    public func with(
+        terminalWindow: String? = nil,
+        blastRadiusSummary: String? = nil
+    ) -> AuditLogEntry {
+        AuditLogEntry(
+            id: id,
+            timestamp: timestamp,
+            outcome: outcome,
+            keyName: keyName,
+            payloadBadge: payloadBadge,
+            overviewText: overviewText,
+            callerKind: callerKind,
+            sessionID: sessionID,
+            terminalWindow: terminalWindow ?? self.terminalWindow,
+            peerLabel: peerLabel,
+            reasonSummary: reasonSummary,
+            contextLinkURL: contextLinkURL,
+            sessionLinkURL: sessionLinkURL,
+            blastRadiusSummary: blastRadiusSummary ?? self.blastRadiusSummary
+        )
     }
 }

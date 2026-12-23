@@ -73,8 +73,8 @@ internal func printHelp() {
       enclave-ssh-queue gate status          gate.sock 실행 여부 및 core.sshCommand 설정 상태 확인
 
     blast 사용법 (3~5파일 압축 폭발 반경 사전 점검 및 [업무이름] 분할 계획):
-      enclave-ssh-queue blast [--repo <경로>] [--staged | --unpushed | --head] [--max-files N] [--max-refs M] [--work <업무이름>] [--plan-split] [--fail-on-large] [--json]
-      (기본 상한: --max-files 5, --max-refs 15 · --fail-on-large 초과 시 종료 코드 3 · 기본 범위: 미푸시→브랜치→최신 커밋)
+      enclave-ssh-queue blast [--repo <경로>] [--staged | --unpushed | --head] [--depth 1|2] [--max-files N] [--max-refs M] [--work <업무이름>] [--plan-split] [--fail-on-large] [--json]
+      (기본 상한: --depth 1, --max-files 5, --max-refs 15 · --fail-on-large 초과 시 종료 코드 3 · 기본 범위: 미푸시→브랜치→최신 커밋)
 
     diff 사용법 (승인 대상 파일의 불변 Git Diff를 P4Merge로 열기):
       enclave-ssh-queue diff <상대경로> [--repo <경로>] [--staged | --unpushed | --head] [--viewer p4merge] [--ref] [--stdout]
@@ -125,7 +125,7 @@ private func parseSubcommandOptions(command: String, tokens: [String]) -> Result
     let valueOptions: Set<String> = [
         "--data-dir", "--socket", "--name", "--policy", "--limit",
         "--config", "--agents", "--human-signing-policy", "--human-signers-file",
-        "--repo", "--max-files", "--max-refs", "--work", "--viewer",
+        "--repo", "--max-files", "--max-refs", "--depth", "--work", "--viewer",
     ]
     let boolFlags: Set<String> = [
         "--json", "--no-biometry", "--open-window", "--pending",

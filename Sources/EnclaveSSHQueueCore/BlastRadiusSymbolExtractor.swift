@@ -149,6 +149,11 @@ private struct DiffSymbolParserState {
     }
 }
 
+internal struct ExtractedDiffSymbols {
+    let symbolsByFile: [String: [String]]
+    let changedLineNumbersByFile: [String: [Int]]
+}
+
 extension BlastRadiusAnalyzer {
     /// Parses unified `git diff -U0` output safely with hunk-state tracking (immune to `++ /dev/null` or
     /// `++ b/../../etc/passwd` body spoofing) and extracts symbols for modified AND deleted files.
@@ -158,7 +163,23 @@ extension BlastRadiusAnalyzer {
         headRef: String = "",
         preloadedBlobs: [String: String]? = nil
     ) -> [String: [String]] {
-        guard !diffText.isEmpty else { return [:] }
+        extractModifiedSymbolsAndLines(
+            diffText: diffText,
+            repoRoot: repoRoot,
+            headRef: headRef,
+            preloadedBlobs: preloadedBlobs
+        ).symbolsByFile
+    }
+
+    internal static func extractModifiedSymbolsAndLines(
+        diffText: String,
+        repoRoot: String,
+        headRef: String = "",
+        preloadedBlobs: [String: String]? = nil
+    ) -> ExtractedDiffSymbols {
+        guard !diffText.isEmpty else {
+            return ExtractedDiffSymbols(symbolsByFile: [:], changedLineNumbersByFile: [:])
+        }
         var parserState = DiffSymbolParserState()
         for rawLine in diffText.split(separator: "\n", omittingEmptySubsequences: false) {
             parserState.processLine(String(rawLine))
@@ -182,7 +203,10 @@ extension BlastRadiusAnalyzer {
                 symbolsByFile[file] = Array(cleanedSymbols)
             }
         }
-        return symbolsByFile
+        return ExtractedDiffSymbols(
+            symbolsByFile: symbolsByFile,
+            changedLineNumbersByFile: parserState.changedLineNumbersByFile
+        )
     }
 
     /// Extracts a function/method/type declaration symbol from a single line across 12 languages.

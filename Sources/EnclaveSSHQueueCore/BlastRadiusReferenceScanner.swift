@@ -1,17 +1,17 @@
 // ---
 // title: BlastRadiusReferenceScanner
-// description: 불변 블롭 기반 1-depth 참조 후보 스캔 및 폭발 반경 보고서 조립 확장
+// description: 3계층 하이브리드 호출 그래프(SEMANTIC/AST)와 불변 블롭 어휘 참조(LEXICAL) 통합 스캐너
 // authors: [coralstay]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
 // updated_date: '2026-12-23'
 // ---
-// [왜] 수정 파일·심볼별 대상 명세 구성, 후보 파일 1-depth 참조 매칭, 보고서 조립을
-//   저수준 UTF-8 토큰·O_NOFOLLOW 파일 읽기 헬퍼와 분리해 400줄 이하로 유지한다.
-// [동작] 후보 파일 본문에서 수정 심볼과 파일 토큰 일치 항목을 모아 BlastRadiusFileImpact 목록을 조립한다.
-// [확인] Tests/EnclaveSSHQueueCoreTests의 1-depth 참조 역추적·심볼릭 링크 차단·성능 테스트로 검증한다.
-// [한계] 최대 1,500개 추적 파일과 2.5초 스캔 시간 한도 내에서 1-depth 정적 참조만 수집한다.
+// [왜] 수정 파일·심볼의 영향 범위를 계산할 때 컴파일러 인덱스(Tier 2)와 추상 구문 트리(Tier 1)로
+//   동일 언어 오탐을 제거하고, 미지원 언어·교차 언어 설정 참조는 어휘 스캔(Tier 3)으로 보완한다.
+// [동작] CallGraphEngine 분석 결과와 불변 블롭 어휘 일치를 병합해 정밀도 티어·호출자·줄 번호가 포함된 보고서를 조립한다.
+// [확인] Tests/EnclaveSSHQueueCoreTests의 1/2-depth 호출 그래프·심볼릭 링크 차단·성능 테스트로 검증한다.
+// [한계] 최대 1,500개 추적 파일과 2.5초 어휘 스캔 시간 한도 내에서 1~2 depth 정적 참조만 수집한다.
 
 import Foundation
 
@@ -23,10 +23,11 @@ private struct BlastTargetSpec {
     let asciiWordTokens: [String]
     let unicodeWordTokens: [String]
     let modifiedSymbols: [String]
+    let isResolvedByCallGraph: Bool
 }
 
 extension BlastRadiusAnalyzer {
-    /// Pure 1-depth reference tracer over local files (strictly O_NOFOLLOW regular-file reads; never follows symlinks).
+    /// Pure 1/2-depth reference tracer over local files (strictly O_NOFOLLOW regular-file reads; never follows symlinks).
     public static func computeReferences(
         repoRoot: String,
         scopeLabel: String,
@@ -34,7 +35,11 @@ extension BlastRadiusAnalyzer {
         modifiedSymbolsByFile: [String: [String]] = [:],
         candidateFiles: [String],
         changeKinds: [String: FileChangeKind] = [:],
-        renameOldPaths: [String: String] = [:]
+        renameOldPaths: [String: String] = [:],
+        headRef: String = "",
+        modifiedLineNumbersByFile: [String: [Int]] = [:],
+        maxDepth: Int = 1,
+        callGraphEngine: CallGraphEngine = CallGraphEngine()
     ) -> BlastRadiusReport {
         let scannable = candidateFiles.filter { relativePath in
             !relativePath.isEmpty && !isCandidateExcludedFromScan(relativePath) && !isLikelyBinary(relativePath)
@@ -62,69 +67,120 @@ extension BlastRadiusAnalyzer {
         return computeReferencesFromBlobs(
             repoRoot: repoRoot,
             scopeLabel: scopeLabel,
+            headRef: headRef,
             modifiedFiles: modifiedFiles,
             modifiedSymbolsByFile: modifiedSymbolsByFile,
+            modifiedLineNumbersByFile: modifiedLineNumbersByFile,
             changeKinds: changeKinds,
             renameOldPaths: renameOldPaths,
             candidateFiles: scanList,
             blobContentsByPath: contentsByPath,
-            scanWasTruncated: truncatedScan || didTimeOut
+            scanWasTruncated: truncatedScan || didTimeOut,
+            maxDepth: maxDepth,
+            callGraphEngine: callGraphEngine
         )
     }
 
     internal static func computeReferencesFromBlobs(
         repoRoot: String,
         scopeLabel: String,
+        headRef: String = "",
         modifiedFiles: [String],
         modifiedSymbolsByFile: [String: [String]],
+        modifiedLineNumbersByFile: [String: [Int]] = [:],
         changeKinds: [String: FileChangeKind],
         renameOldPaths: [String: String],
         candidateFiles: [String],
         blobContentsByPath: [String: String],
-        scanWasTruncated: Bool
+        scanWasTruncated: Bool,
+        maxDepth: Int = 1,
+        callGraphEngine: CallGraphEngine = CallGraphEngine()
     ) -> BlastRadiusReport {
+        let clampedDepth = max(1, min(maxDepth, 2))
         let truncatedModified = modifiedFiles.count > maxModifiedFilesToTrace
         let targetPaths = Array(modifiedFiles.prefix(maxModifiedFilesToTrace))
+
+        let callGraphQuery = CallGraphQuery(
+            repoRoot: repoRoot,
+            headRef: headRef,
+            modifiedFiles: targetPaths,
+            modifiedLineNumbersByFile: modifiedLineNumbersByFile,
+            modifiedSymbolsByFile: modifiedSymbolsByFile,
+            renameOldPaths: renameOldPaths,
+            candidateFiles: candidateFiles,
+            blobContentsByPath: blobContentsByPath,
+            maxDepth: clampedDepth
+        )
+        let callGraphSummary = callGraphEngine.analyze(query: callGraphQuery)
+        let mergedSymbolsByFile = mergeModifiedSymbols(
+            extracted: modifiedSymbolsByFile,
+            refined: callGraphSummary.refinedSymbolsByFile
+        )
+
         let targetSpecs = buildTargetSpecs(
             targets: targetPaths,
-            modifiedSymbolsByFile: modifiedSymbolsByFile,
+            modifiedSymbolsByFile: mergedSymbolsByFile,
             changeKinds: changeKinds,
-            renameOldPaths: renameOldPaths
+            renameOldPaths: renameOldPaths,
+            resolvedFiles: callGraphSummary.resolvedModifiedFiles
         )
         let interestingASCIIWords = collectInterestingASCIIWords(from: targetSpecs)
 
-        var refMatchesByTarget: [String: [String: Set<String>]] = [:]
+        var matchesByTarget: [String: [String: AccumulatedReferenceMatch]] = [:]
         for targetPath in targetPaths {
-            refMatchesByTarget[targetPath] = [:]
+            matchesByTarget[targetPath] = [:]
         }
+
+        CallGraphReferenceMerger.mergeCallGraphEdges(
+            summary: callGraphSummary,
+            renameOldPaths: renameOldPaths,
+            into: &matchesByTarget
+        )
 
         let didTimeOut = scanCandidateFiles(
             candidateFiles: candidateFiles,
             blobContentsByPath: blobContentsByPath,
             targetSpecs: targetSpecs,
             interestingASCIIWords: interestingASCIIWords,
-            into: &refMatchesByTarget
+            into: &matchesByTarget
         )
 
         return assembleBlastRadiusReport(
             repoRoot: repoRoot,
             scopeLabel: scopeLabel,
             modifiedFiles: modifiedFiles,
-            modifiedSymbolsByFile: modifiedSymbolsByFile,
+            modifiedSymbolsByFile: mergedSymbolsByFile,
             changeKinds: changeKinds,
             renameOldPaths: renameOldPaths,
             targetSpecs: targetSpecs,
-            refMatchesByTarget: refMatchesByTarget,
+            matchesByTarget: matchesByTarget,
+            callGraphSummary: callGraphSummary,
+            maxDepth: clampedDepth,
             truncatedModified: truncatedModified,
             isTruncated: truncatedModified || scanWasTruncated || didTimeOut
         )
+    }
+
+    private static func mergeModifiedSymbols(
+        extracted: [String: [String]],
+        refined: [String: [String]]
+    ) -> [String: [String]] {
+        var merged = extracted
+        for (file, symbols) in refined {
+            var symbolSet = Set(merged[file] ?? [])
+            symbolSet.formUnion(symbols)
+            let cleaned = symbolSet.filter { isUsefulSymbol($0) }.sorted().prefix(maxSymbolsPerFile)
+            merged[file] = Array(cleaned)
+        }
+        return merged
     }
 
     private static func buildTargetSpecs(
         targets: [String],
         modifiedSymbolsByFile: [String: [String]],
         changeKinds: [String: FileChangeKind],
-        renameOldPaths: [String: String]
+        renameOldPaths: [String: String],
+        resolvedFiles: Set<String>
     ) -> [BlastTargetSpec] {
         targets.map { path in
             let oldPath = renameOldPaths[path]
@@ -146,14 +202,15 @@ extension BlastRadiusAnalyzer {
                 fileExactUTF8: exactUTF8,
                 asciiWordTokens: asciiWords,
                 unicodeWordTokens: unicodeWords,
-                modifiedSymbols: symbols
+                modifiedSymbols: symbols,
+                isResolvedByCallGraph: resolvedFiles.contains(path)
             )
         }
     }
 
     private static func collectInterestingASCIIWords(from targetSpecs: [BlastTargetSpec]) -> Set<String> {
         var words: Set<String> = []
-        for spec in targetSpecs {
+        for spec in targetSpecs where !spec.isResolvedByCallGraph {
             words.formUnion(spec.modifiedSymbols)
             words.formUnion(spec.asciiWordTokens)
         }
@@ -165,7 +222,7 @@ extension BlastRadiusAnalyzer {
         blobContentsByPath: [String: String],
         targetSpecs: [BlastTargetSpec],
         interestingASCIIWords: Set<String>,
-        into refMatchesByTarget: inout [String: [String: Set<String>]]
+        into matchesByTarget: inout [String: [String: AccumulatedReferenceMatch]]
     ) -> Bool {
         let deadline = Date().addingTimeInterval(2.5)
         for relativePath in candidateFiles {
@@ -177,14 +234,16 @@ extension BlastRadiusAnalyzer {
             else { continue }
 
             let contentBytes = Array(content.utf8)
-            let matchedASCIIWords = extractPresentASCIIIdentifiers(in: contentBytes, filter: interestingASCIIWords)
+            let matchedASCIIWords = interestingASCIIWords.isEmpty
+                ? Set<String>()
+                : extractPresentASCIIIdentifiers(in: contentBytes, filter: interestingASCIIWords)
             recordMatchesForCandidate(
                 candidatePath: relativePath,
                 content: content,
                 contentBytes: contentBytes,
                 matchedASCIIWords: matchedASCIIWords,
                 targetSpecs: targetSpecs,
-                into: &refMatchesByTarget
+                into: &matchesByTarget
             )
         }
         return false
@@ -196,9 +255,22 @@ extension BlastRadiusAnalyzer {
         contentBytes: [UInt8],
         matchedASCIIWords: Set<String>,
         targetSpecs: [BlastTargetSpec],
-        into refMatchesByTarget: inout [String: [String: Set<String>]]
+        into matchesByTarget: inout [String: [String: AccumulatedReferenceMatch]]
     ) {
         for spec in targetSpecs where spec.file != candidatePath {
+            if spec.isResolvedByCallGraph {
+                if CallGraphReferenceMerger.isSameCodeLanguageFamily(spec.file, candidatePath) {
+                    continue
+                }
+                let crossLangTokens = matchExactFileTokensOnly(spec: spec, contentBytes: contentBytes)
+                if !crossLangTokens.isEmpty {
+                    var current = matchesByTarget[spec.file]?[candidatePath] ?? AccumulatedReferenceMatch()
+                    current.mergeLexical(tokens: crossLangTokens)
+                    matchesByTarget[spec.file]?[candidatePath] = current
+                }
+                continue
+            }
+
             let matchedTokens = matchSpecTokens(
                 spec: spec,
                 content: content,
@@ -206,9 +278,20 @@ extension BlastRadiusAnalyzer {
                 matchedASCIIWords: matchedASCIIWords
             )
             if !matchedTokens.isEmpty {
-                refMatchesByTarget[spec.file, default: [:]][candidatePath, default: []].formUnion(matchedTokens)
+                var current = matchesByTarget[spec.file]?[candidatePath] ?? AccumulatedReferenceMatch()
+                current.mergeLexical(tokens: matchedTokens)
+                matchesByTarget[spec.file]?[candidatePath] = current
             }
         }
+    }
+
+    private static func matchExactFileTokensOnly(spec: BlastTargetSpec, contentBytes: [UInt8]) -> Set<String> {
+        var matched: Set<String> = []
+        for exactToken in spec.fileExactUTF8 where containsUTF8Bytes(contentBytes, needle: exactToken.bytes) {
+            matched.insert(exactToken.label)
+            break
+        }
+        return matched
     }
 
     private static func matchSpecTokens(
@@ -242,7 +325,9 @@ extension BlastRadiusAnalyzer {
         changeKinds: [String: FileChangeKind],
         renameOldPaths: [String: String],
         targetSpecs: [BlastTargetSpec],
-        refMatchesByTarget: [String: [String: Set<String>]],
+        matchesByTarget: [String: [String: AccumulatedReferenceMatch]],
+        callGraphSummary: CallGraphSummary,
+        maxDepth: Int,
         truncatedModified: Bool,
         isTruncated: Bool
     ) -> BlastRadiusReport {
@@ -252,9 +337,10 @@ extension BlastRadiusAnalyzer {
 
         for spec in targetSpecs {
             allModifiedSymbols.formUnion(spec.modifiedSymbols)
-            let matchesByFile = refMatchesByTarget[spec.file] ?? [:]
-            let references = matchesByFile.keys.sorted().map { referenceFile in
-                BlastRadiusReference(file: referenceFile, matchedSymbols: Array(matchesByFile[referenceFile] ?? []).sorted())
+            let matchesByFile = matchesByTarget[spec.file] ?? [:]
+            let references = matchesByFile.keys.sorted().compactMap { referenceFile -> BlastRadiusReference? in
+                guard let match = matchesByFile[referenceFile] else { return nil }
+                return match.toReference(file: referenceFile)
             }
             let referenceFileList = references.map(\.file)
             allReferencers.formUnion(referenceFileList)
@@ -294,7 +380,11 @@ extension BlastRadiusAnalyzer {
             modifiedSymbols: Array(allModifiedSymbols).sorted(),
             referencingFiles: Array(allReferencers).sorted(),
             impacts: impacts,
-            truncated: isTruncated
+            truncated: isTruncated,
+            maxDepth: maxDepth,
+            analysisTier: callGraphSummary.highestTier,
+            callGraphProviders: callGraphSummary.providersUsed,
+            callEdges: callGraphSummary.edges
         )
     }
 }
