@@ -138,7 +138,8 @@ public enum PeerProcessInspector {
             gitRepo: gitContext.repoLabel,
             gitBranch: gitContext.branch,
             gitCommit: gitContext.latestCommitSubject,
-            commandSummary: ancestorSnapshot.bestCommand
+            commandSummary: ancestorSnapshot.bestCommand,
+            workingDirectory: effectiveRepoCWD
         )
         let contextLinkURL = !explicitLink.isEmpty
             ? explicitLink

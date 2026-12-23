@@ -38,6 +38,7 @@ final class QueueViewModel: ObservableObject {
     @Published var toastMessage: String?
     @Published var isRefreshing: Bool = false
     @Published var loadingBlastFileKey: String?
+    @Published var expandedImpactRequestIDs: Set<UUID> = []
 
     let socketPath: String
     let outboxPath: String
@@ -230,7 +231,7 @@ final class QueueViewModel: ObservableObject {
                 if result.prunedCount > 0 {
                     showToast("아웃박스 \(result.refreshedCount)건 새로고침 · 종료된 요청 \(result.prunedCount)건 정리")
                 } else if result.refreshedCount > 0 {
-                    showToast("아웃박스 \(result.refreshedCount)건의 폭발 반경·요청 사유를 새로고침했습니다.")
+                    showToast("아웃박스 \(result.refreshedCount)건의 영향 범위·요청 사유를 새로고침했습니다.")
                 }
             }
         }
@@ -245,7 +246,7 @@ final class QueueViewModel: ObservableObject {
             if result.prunedCount > 0 {
                 showToast("이미 종료된 요청을 정리했습니다.")
             } else if result.refreshedCount > 0 {
-                showToast("최신 1-depth 폭발 반경·요청 사유를 새로고침했습니다.")
+                showToast("최신 영향 범위·요청 사유를 새로고침했습니다.")
             }
         }
     }
@@ -322,6 +323,18 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
+    func isImpactExpanded(for requestID: UUID) -> Bool {
+        expandedImpactRequestIDs.contains(requestID)
+    }
+
+    func setImpactExpanded(_ isExpanded: Bool, for requestID: UUID) {
+        if isExpanded {
+            expandedImpactRequestIDs.insert(requestID)
+        } else {
+            expandedImpactRequestIDs.remove(requestID)
+        }
+    }
+
     func copyToClipboard(_ text: String, toast: String) {
         let board = NSPasteboard.general
         board.clearContents()
@@ -341,6 +354,8 @@ final class QueueViewModel: ObservableObject {
         let changedMenuBar = (self.pending.count != snapshot.pending.count) || (self.unlockState != snapshot.unlockState)
         if self.pending != snapshot.pending {
             self.pending = snapshot.pending
+            let activeIDs = Set(snapshot.pending.map(\.id))
+            self.expandedImpactRequestIDs.formIntersection(activeIDs)
         }
         if self.recentHistory != snapshot.recentHistory {
             self.recentHistory = snapshot.recentHistory

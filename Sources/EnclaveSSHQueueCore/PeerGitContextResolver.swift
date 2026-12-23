@@ -134,6 +134,39 @@ extension PeerProcessInspector {
         return ("", "")
     }
 
+    /// Returns true when the command is a read-only remote Git sync (`fetch`, `pull`, `ls-remote`, `clone`).
+    public static func isReadOnlyRemoteGitCommand(_ commandSummary: String) -> Bool {
+        let tokens = commandSummary.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard tokens.first == "git", let subcommand = extractGitSubcommand(from: tokens) else {
+            return false
+        }
+        if ["fetch", "pull", "ls-remote", "clone"].contains(subcommand) {
+            return true
+        }
+        if subcommand == "remote" {
+            return tokens.contains("update") || tokens.contains("show")
+        }
+        return false
+    }
+
+    /// Extracts the commit subject currently being signed from `git commit -m "..."` or recent `.git/COMMIT_EDITMSG`.
+    public static func extractPendingCommitSubject(
+        commandSummary: String,
+        workingDirectory: String = ""
+    ) -> String {
+        let tokens = commandSummary.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard tokens.first == "git", extractGitSubcommand(from: tokens) == "commit" else {
+            return ""
+        }
+        if let inlineMessage = extractInlineCommitMessage(from: commandSummary), !inlineMessage.isEmpty {
+            return clipOneLine(inlineMessage, maxLength: 72)
+        }
+        guard !workingDirectory.isEmpty,
+              let (_, gitDir) = locateGitDirectory(startingAt: URL(fileURLWithPath: workingDirectory))
+        else { return "" }
+        return readRecentCommitEditMessage(at: gitDir.appendingPathComponent("COMMIT_EDITMSG"))
+    }
+
     /// Composes a strictly deterministic 1-line Git approval summary (zero LLM, ignores plaintext chat prompts
     /// and untrusted caller-supplied reasons).
     public static func buildReasonSummary(
@@ -143,16 +176,33 @@ extension PeerProcessInspector {
         gitBranch: String,
         gitCommit: String,
         commandSummary: String,
-        blastRadius: BlastRadiusReport? = nil
+        blastRadius: BlastRadiusReport? = nil,
+        workingDirectory: String = ""
     ) -> String {
         let repoPart = (!gitRepo.isEmpty && !gitBranch.isEmpty) ? "\(gitRepo) (\(gitBranch))" : gitRepo
         var summaryParts: [String] = []
         if !repoPart.isEmpty { summaryParts.append(repoPart) }
-        if !gitCommit.isEmpty {
+
+        let isReadOnlySync = isReadOnlyRemoteGitCommand(commandSummary)
+        if isReadOnlySync {
+            summaryParts.append("원격 동기화 · \(commandSummary)")
+            return clipOneLine(summaryParts.joined(separator: " · "), maxLength: 160)
+        }
+
+        let pendingSubject = extractPendingCommitSubject(
+            commandSummary: commandSummary,
+            workingDirectory: workingDirectory
+        )
+        if !pendingSubject.isEmpty {
+            summaryParts.append(pendingSubject)
+        } else if let unpushedSummary = summarizeUnpushedCommitSubject(from: blastRadius) {
+            summaryParts.append(unpushedSummary)
+        } else if !gitCommit.isEmpty {
             summaryParts.append(gitCommit)
         } else if !commandSummary.isEmpty {
             summaryParts.append(commandSummary)
         }
+
         if let report = blastRadius, !report.compactScopeSummary.isEmpty {
             summaryParts.append(report.compactScopeSummary)
         }
@@ -178,7 +228,8 @@ extension PeerProcessInspector {
             gitBranch: gitContext.branch,
             gitCommit: gitContext.latestCommitSubject,
             commandSummary: commandSummary,
-            blastRadius: blastRadius
+            blastRadius: blastRadius,
+            workingDirectory: expandedPath
         )
         let link = !gitContext.remoteWebURL.isEmpty ? gitContext.remoteWebURL : existingContextLink
         return (reason.isEmpty ? existingReason : reason, link)
@@ -237,7 +288,7 @@ extension PeerProcessInspector {
             }
             if token == "-m" && index + 1 < argv.count {
                 let message = argv[index + 1].replacingOccurrences(of: "\n", with: " ")
-                let clipped = message.count > 44 ? String(message.prefix(44)) + "…" : message
+                let clipped = message.count > 72 ? String(message.prefix(72)) + "…" : message
                 cleaned.append("-m \"\(clipped)\"")
                 index += 2
                 continue
@@ -354,6 +405,58 @@ extension PeerProcessInspector {
             && token.count <= 128
             && token.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil
             && !token.contains("..")
+    }
+
+    private static func extractGitSubcommand(from tokens: [String]) -> String? {
+        var index = 1
+        while index < tokens.count {
+            let token = tokens[index]
+            if token == "-C" || token == "-c" || token == "--git-dir" || token == "--work-tree" {
+                index += 2
+                continue
+            }
+            if token.hasPrefix("-") {
+                index += 1
+                continue
+            }
+            return token.lowercased()
+        }
+        return nil
+    }
+
+    private static func extractInlineCommitMessage(from commandSummary: String) -> String? {
+        guard let markerRange = commandSummary.range(of: #"-m ""#) else { return nil }
+        let remainder = commandSummary[markerRange.upperBound...]
+        guard let closingQuote = remainder.firstIndex(of: "\"") else { return nil }
+        let extracted = String(remainder[..<closingQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return extracted.isEmpty ? nil : extracted
+    }
+
+    private static func readRecentCommitEditMessage(at editMessageURL: URL) -> String {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: editMessageURL.path),
+              let modifiedAt = attributes[.modificationDate] as? Date,
+              abs(Date().timeIntervalSince(modifiedAt)) <= 300,
+              let text = try? String(contentsOf: editMessageURL, encoding: .utf8)
+        else { return "" }
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !trimmed.hasPrefix("#") {
+                return clipOneLine(trimmed, maxLength: 72)
+            }
+        }
+        return ""
+    }
+
+    private static func summarizeUnpushedCommitSubject(from blastRadius: BlastRadiusReport?) -> String? {
+        guard let commits = blastRadius?.workSlice.commits, let latestCommit = commits.last else {
+            return nil
+        }
+        let subject = latestCommit.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !subject.isEmpty else { return nil }
+        if commits.count > 1 {
+            return "\(subject) 외 \(commits.count - 1)건"
+        }
+        return subject
     }
 
     private static func clipOneLine(_ text: String, maxLength: Int) -> String {

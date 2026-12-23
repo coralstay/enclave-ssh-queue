@@ -219,7 +219,7 @@ private func printBlastHumanReadable(
     }
     if isLargeChange {
         print(
-            "경고: 대규모 변경 임계치 초과 — 폭발 반경 3~5파일 압축 권장 "
+            "경고: 대규모 변경 임계치 초과 — 영향 범위 3~5파일 압축 권장 "
                 + "(사람 수정 \(report.workSlice.humanModifiedFiles.count)/\(maxFiles), "
                 + "생성물 \(report.workSlice.generatedModifiedFiles.count)개, "
                 + "\(report.maxDepth)-depth 참조 \(report.referencingFiles.count)/\(maxRefs))"
@@ -250,11 +250,12 @@ private func printBlastImpacts(_ impacts: [BlastRadiusFileImpact], maxDepth: Int
     for impact in impacts {
         let isGenerated = ApprovalSlicePolicy.isGeneratedPath(impact.modifiedFile)
         let marker = isGenerated ? "G" : impact.changeKind.rawValue
+        let deltaSummary = impact.lineDeltaBadge.isEmpty ? "" : " (\(impact.lineDeltaBadge))"
         let symbolSummary = impact.modifiedSymbols.isEmpty
             ? (isGenerated ? " [generated]" : "")
             : " [\(impact.modifiedSymbols.joined(separator: ", "))]"
         let renameNote = impact.oldPath.map { " ← \($0)" } ?? ""
-        print(sanitizeTerminalText("\(marker) \(impact.modifiedFile)\(symbolSummary)\(renameNote)"))
+        print(sanitizeTerminalText("\(marker) \(impact.modifiedFile)\(deltaSummary)\(symbolSummary)\(renameNote)"))
         if impact.references.isEmpty {
             print("  ↳ \(maxDepth)-depth 참조 파일 없음")
             continue

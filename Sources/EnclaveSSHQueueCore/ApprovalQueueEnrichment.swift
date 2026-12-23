@@ -96,6 +96,9 @@ extension ApprovalQueueCoordinator {
         let workingDirectory = pendingRequest.workingDirectory
         let commandSummary = pendingRequest.commandSummary
         let isCommitSigning = pendingRequest.payloadSummary.badgeTitle.contains("SSHSIG")
+        guard isCommitSigning || !PeerProcessInspector.isReadOnlyRemoteGitCommand(commandSummary) else {
+            return
+        }
         metadataIOQueue.async {
             let report = BlastRadiusAnalyzer.analyze(
                 workingDirectory: workingDirectory,
@@ -120,13 +123,20 @@ extension ApprovalQueueCoordinator {
         return await withCheckedContinuation { continuation in
             ioQueue.async {
                 let isCommitSigning = target.payloadSummary.badgeTitle.contains("SSHSIG")
-                let blastReport = target.workingDirectory.isEmpty
-                    ? target.blastRadius
-                    : BlastRadiusAnalyzer.analyze(
+                let skipReadOnlySync = !isCommitSigning
+                    && PeerProcessInspector.isReadOnlyRemoteGitCommand(target.commandSummary)
+                let blastReport: BlastRadiusReport
+                if skipReadOnlySync {
+                    blastReport = BlastRadiusReport()
+                } else if target.workingDirectory.isEmpty {
+                    blastReport = target.blastRadius
+                } else {
+                    blastReport = BlastRadiusAnalyzer.analyze(
                         workingDirectory: target.workingDirectory,
                         commandSummary: target.commandSummary,
                         isCommitSigning: isCommitSigning
                     )
+                }
                 let (newReason, newLink) = PeerProcessInspector.refreshReasonAndLink(
                     workingDirectory: target.workingDirectory,
                     commandSummary: target.commandSummary,

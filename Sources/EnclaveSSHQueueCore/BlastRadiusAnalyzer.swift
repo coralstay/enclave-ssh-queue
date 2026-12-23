@@ -202,6 +202,8 @@ public enum BlastRadiusAnalyzer {
                 modifiedFiles: modifiedFiles,
                 modifiedSymbolsByFile: extractedDiff.symbolsByFile,
                 modifiedLineNumbersByFile: extractedDiff.changedLineNumbersByFile,
+                addedLinesByFile: extractedDiff.addedLinesByFile,
+                deletedLinesByFile: extractedDiff.deletedLinesByFile,
                 changeKinds: collected.changeKinds,
                 renameOldPaths: collected.renameOldPaths,
                 candidateFiles: blobs.orderedPaths,
@@ -222,6 +224,8 @@ public enum BlastRadiusAnalyzer {
             renameOldPaths: collected.renameOldPaths,
             headRef: collected.headRef,
             modifiedLineNumbersByFile: extractedDiff.changedLineNumbersByFile,
+            addedLinesByFile: extractedDiff.addedLinesByFile,
+            deletedLinesByFile: extractedDiff.deletedLinesByFile,
             maxDepth: maxDepth,
             callGraphEngine: callGraphEngine
         )

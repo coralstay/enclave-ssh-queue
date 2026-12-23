@@ -71,6 +71,8 @@ public struct BlastRadiusFileImpact: Codable, Equatable, Sendable {
     public let modifiedFile: String
     public let changeKind: FileChangeKind
     public let oldPath: String?
+    public let addedLines: Int
+    public let deletedLines: Int
     public let modifiedSymbols: [String]
     public let referencedBy: [String]
     public let references: [BlastRadiusReference]
@@ -79,6 +81,8 @@ public struct BlastRadiusFileImpact: Codable, Equatable, Sendable {
         modifiedFile: String,
         changeKind: FileChangeKind = .modified,
         oldPath: String? = nil,
+        addedLines: Int = 0,
+        deletedLines: Int = 0,
         modifiedSymbols: [String] = [],
         referencedBy: [String] = [],
         references: [BlastRadiusReference] = []
@@ -86,15 +90,26 @@ public struct BlastRadiusFileImpact: Codable, Equatable, Sendable {
         self.modifiedFile = modifiedFile
         self.changeKind = changeKind
         self.oldPath = oldPath
+        self.addedLines = max(0, addedLines)
+        self.deletedLines = max(0, deletedLines)
         self.modifiedSymbols = modifiedSymbols
         self.referencedBy = referencedBy
         self.references = references
+    }
+
+    public var lineDeltaBadge: String {
+        if addedLines == 0 && deletedLines == 0 { return "" }
+        if deletedLines == 0 { return "+\(addedLines)" }
+        if addedLines == 0 { return "-\(deletedLines)" }
+        return "+\(addedLines)/-\(deletedLines)"
     }
 
     private enum CodingKeys: String, CodingKey {
         case modifiedFile
         case changeKind
         case oldPath
+        case addedLines
+        case deletedLines
         case modifiedSymbols
         case referencedBy
         case references
@@ -105,6 +120,8 @@ public struct BlastRadiusFileImpact: Codable, Equatable, Sendable {
         self.modifiedFile = try container.decode(String.self, forKey: .modifiedFile)
         self.changeKind = try container.decodeIfPresent(FileChangeKind.self, forKey: .changeKind) ?? .modified
         self.oldPath = try container.decodeIfPresent(String.self, forKey: .oldPath)
+        self.addedLines = max(0, try container.decodeIfPresent(Int.self, forKey: .addedLines) ?? 0)
+        self.deletedLines = max(0, try container.decodeIfPresent(Int.self, forKey: .deletedLines) ?? 0)
         self.modifiedSymbols = try container.decodeIfPresent([String].self, forKey: .modifiedSymbols) ?? []
         self.referencedBy = try container.decodeIfPresent([String].self, forKey: .referencedBy) ?? []
         self.references = try container.decodeIfPresent([BlastRadiusReference].self, forKey: .references) ?? []
@@ -279,6 +296,32 @@ public struct BlastRadiusReport: Codable, Equatable, Sendable {
             summaryParts.append("[민감: \(sensitiveCategories.joined(separator: "·"))]")
         }
         return summaryParts.joined(separator: " · ")
+    }
+
+    public var totalAddedLines: Int {
+        impacts.reduce(0) { $0 + $1.addedLines }
+    }
+
+    public var totalDeletedLines: Int {
+        impacts.reduce(0) { $0 + $1.deletedLines }
+    }
+
+    public var lineChangeSummary: String {
+        let added = totalAddedLines
+        let deleted = totalDeletedLines
+        if added == 0 && deleted == 0 { return "" }
+        if deleted == 0 { return "+\(added)" }
+        if added == 0 { return "-\(deleted)" }
+        return "+\(added)/-\(deleted)"
+    }
+
+    /// Concise non-redundant header for popover disclosure (without repeating the tier badge shown beside it).
+    public var disclosureHeaderLine: String {
+        guard !modifiedFiles.isEmpty else { return "" }
+        let truncationSuffix = truncated ? "+" : ""
+        let scopePart = scopeLabel.isEmpty ? "" : "[\(scopeLabel)] "
+        let deltaPart = lineChangeSummary.isEmpty ? "" : " (\(lineChangeSummary))"
+        return "영향 범위 · \(scopePart)수정 \(modifiedFiles.count)\(deltaPart) · 연관 \(referencingFiles.count)\(truncationSuffix)"
     }
 
     /// Concise 1-line summary for outbox cards, pending-summary.md, and CLI output.
