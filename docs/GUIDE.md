@@ -104,7 +104,7 @@ enclave-ssh-queue rename-key --from <기존이름|UUID> --to <새이름>
 
 | 명령 | 설명 |
 | :--- | :--- |
-| `enclave-ssh-queue serve [--open-window]` | macOS 메뉴바 아웃박스 화면과 유닉스 도메인 소켓 SSH 에이전트·사전 승인 게이트 기동 |
+| `enclave-ssh-queue serve [--open-window] [--audit-retention-days <일수>]` | macOS 메뉴바 아웃박스 화면과 유닉스 도메인 소켓 SSH 에이전트·사전 승인 게이트·24시간 주기 감사 로그 보존 정리(기본 `90`일, `0` 비활성화) 기동 |
 | `enclave-ssh-queue autostart <install\|uninstall\|status>` | macOS 로그인 시 자동 실행(`LaunchAgent` · `KeepAlive`) 등록·해제·상태 확인 |
 | `enclave-ssh-queue gate <install\|uninstall\|status>` | Git 연결 전 승인 대기 게이트(`core.sshCommand = enclave-ssh-queue ssh-gate`) 등록·해제·점검 |
 | `enclave-ssh-queue ssh-gate [ssh 인자...]` | `core.sshCommand` 내부 진입점 (연결 전 승인 대기 후 동일 `PID`로 `/usr/bin/ssh` 실행) |
@@ -114,7 +114,8 @@ enclave-ssh-queue rename-key --from <기존이름|UUID> --to <새이름>
 | `enclave-ssh-queue keygen --name <이름> [--policy <정책>]` | Secure Enclave P-256 키 생성 (`toggle-click` \| `auto-sign` \| `biometry-timed`) |
 | `enclave-ssh-queue keys [--json]` | 관리 중인 키 목록·승인 정책·`SHA256:` 지문 조회 |
 | `enclave-ssh-queue rename-key --from <기존이름\|UUID> --to <새이름>` | 하드웨어 개인키와 `SHA256:` 지문을 유지한 채 기존 키의 표시 이름과 공개키 주석만 제자리 변경 |
-| `enclave-ssh-queue outbox [--pending] [--limit N] [--json]` | 영속 트랜잭션 아웃박스(`outbox.db`) 대기 요청·한줄 사유·링크·감사 이력 조회 |
+| `enclave-ssh-queue outbox [--pending] [--limit N \| --all \| --date YYYY-MM-DD] [--json]` | 영속 트랜잭션 아웃박스(`outbox.db`) 대기 요청 및 하루 단위·전체 누적 감사 이력(100건 상한 없음) 조회 |
+| `enclave-ssh-queue outbox prune (--older-than-days N \| --all-completed) [--json]` | 만료(`N`일 이전) 또는 전체 완료 감사 기록 삭제(진행 중 대기 요청 보호) |
 | `enclave-ssh-queue export-pub <이름>` | 지정한 키의 OpenSSH `.pub` 한 줄 출력 |
 | `enclave-ssh-queue delete-key <이름\|UUID>` | 로컬 저장소에서 키 삭제 |
 | `enclave-ssh-queue status [--json]` | 소켓 실행 여부 및 노출 중인 공개키 수 점검 |

@@ -2,7 +2,6 @@
   "entries": [
     {
       "id": "gitleaks",
-      "observed_date": "2026-12-24",
       "parser": "gitleaks_json",
       "raw_path": "docs/docsync/raw/gitleaks.json",
       "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
@@ -10,22 +9,20 @@
     },
     {
       "id": "swift_test_suite",
-      "observed_date": "2026-12-24",
       "parser": "junit_file",
       "raw_path": "docs/docsync/raw/swift-test.junit.xml",
-      "sha256": "8bec955b3a849a3cb210561e181b80a91400d78f2add617efaee9dee3448f546",
+      "sha256": "bfe26f213f307cf2c84b843820cb8b3ec1340b228073eff117f9bc349763c611",
       "source": "collected"
     },
     {
       "id": "tech_stack_tests",
-      "observed_date": "2026-12-24",
       "parser": "junit_file",
       "raw_path": "docs/docsync/raw/tech-stack-unittest.junit.xml",
       "sha256": "1e9a996c36efc09919c0fd99dd3a2c0d15766ba4bb0ff4c212970ef1a9914c39",
       "source": "collected"
     }
   ],
-  "facts_sha256": "dc5bd0dcd566d8877c7f43da132fc73ed40c4c934f0d92cf3aa3da30d406f84e",
+  "facts_sha256": "65a0acf2cafbb9afb288aec636bff6b79ccf4c9fa67e429622792d0e575ebd5d",
   "repository": "coralstay/enclave-ssh-queue",
   "schema_version": 1
 }

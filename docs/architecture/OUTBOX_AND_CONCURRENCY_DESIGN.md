@@ -5,12 +5,12 @@ authors: [coralstay]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-17'
-updated_date: '2026-12-17'
+updated_date: '2026-12-24'
 ---
 <!--
 [왜] 다중 터미널 동시 서명 요청에서 중복 서명·고아 요청·폴링 CPU 낭비·액터 재진입 레이스를 원천 차단하는 데이터 모델과 동시성 불변식을 명문화한다.
-[동작] outbox.db 테이블·상태 전이 머신·BEGIN IMMEDIATE CAS·self-pipe 소켓 수명주기·generation 방어·iTerm2 서킷 브레이커를 기술한다.
-[확인] Tests/EnclaveSSHQueueCoreTests/ 아래 6개 스위트 26개 단위·정책·동시성·실제 바이너리 종단간 테스트 및 scripts/smoke_host.py로 불변식을 실측 검증한다.
+[동작] outbox.db 테이블·상태 전이 머신·BEGIN IMMEDIATE CAS·일별/전체 감사 이력 조회·주기/수동 보존 정리·self-pipe 소켓 수명주기·generation 방어를 기술한다.
+[확인] Tests/EnclaveSSHQueueCoreTests/ 단위·정책·동시성·실제 바이너리 종단간 테스트 및 scripts/smoke_host.py로 불변식을 실측 검증한다.
 [한계] 단일 호스트 단일 데몬 프로세스(SQLite3 WAL, busy_timeout=5000ms)를 전제로 하며 다중 데몬 동시 쓰기는 지원하지 않는다.
 -->
 
@@ -21,7 +21,8 @@ updated_date: '2026-12-17'
 ### 저장 위치 및 권한
 - 경로: `~/Library/Application Support/enclave-ssh-queue/outbox.db` (파일 권한 `0600`, 디렉터리 `0700`)
 - 저널 모드: `PRAGMA journal_mode = WAL;` (`SQLite3` Write-Ahead Logging, 선행 쓰기 로그), `PRAGMA synchronous = FULL;`, `PRAGMA busy_timeout = 5000;`
-- 명령줄 조회: `enclave-ssh-queue outbox [--pending] [--limit N] [--json]`
+- 명령줄 조회·정리: `enclave-ssh-queue outbox [--pending] [--limit N | --all | --date YYYY-MM-DD] [--json]`, `enclave-ssh-queue outbox prune (--older-than-days N | --all-completed) [--json]`
+- 감사 이력 누적 및 보존 정책: 완료 이력은 100건 상한 없이 `outbox.db`에 누적되며, 팝오버 `감사 기록` 탭은 하루 단위(`◀`/`▶`/`오늘`)로 전수 표시하고 `모든 기록 보기` 창에서 누적 전체 이력을 검색·필터링합니다. 데몬 기동 시 및 24시간 주기 타이머로 보존 기간(`--audit-retention-days`, 기본 `90`일, `0` 비활성화) 초과 완료 행을 자동 정리하고, 팝오버·창의 `30일 이전 삭제`·`모든 기록 삭제` 버튼(Touch ID 토글 ON + 2단계 확인)으로 수동 정리할 수 있습니다. 진행 중(`ENQUEUED`·`SIGNING`) 행은 모든 정리 경로에서 절대 삭제되지 않습니다.
 - 대기 스냅샷 파일: 대기 요청 변동마다 `pending-summary.md` · `pending-summary.json`(권한 `0600`)을 원자 교체해 세션 LLM이나 훅에서도 한 줄 사유와 링크를 즉시 읽을 수 있습니다.
 
 ### 스키마 (`outbox_requests`, v0.2 → v0.3 무손실 자동 마이그레이션)
