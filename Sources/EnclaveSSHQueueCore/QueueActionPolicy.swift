@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-18'
+// updated_date: '2026-12-23'
 // ---
 // [왜] Touch ID 승인 토글이 OFF일 때 승인·거절을 모두 차단하고 읽기 전용 리프레시만 허용하며,
 //   Touch ID 인증 시트 도중 창이 닫혀도 토글이 잠기지 않고 화면 잠금 시 즉시 잠기는 불변식을 AppKit 없이 단위 테스트해야 한다.
@@ -18,6 +18,7 @@ import Foundation
 public enum OutboxUserAction: Equatable, Sendable, CaseIterable {
     case approve
     case reject
+    case requestSplit
     case approveAll
     case rejectAll
     case refresh
@@ -65,7 +66,7 @@ public enum QueueActionPolicy {
         case .refresh:
             return isRefreshing ? .blocked(reason: refreshingGuidance) : .allowed
 
-        case .approve, .reject, .approveAll, .rejectAll:
+        case .approve, .reject, .requestSplit, .approveAll, .rejectAll:
             if unlockState.isAuthenticating {
                 return .blocked(reason: authenticatingGuidance)
             }

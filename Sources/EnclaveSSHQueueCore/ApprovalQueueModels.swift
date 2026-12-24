@@ -252,6 +252,7 @@ public enum DecisionOutcome: Equatable, Sendable {
     case approved
     case autoApproved
     case rejected
+    case splitRequested
     case clientDisconnected
     case abortedOnRestart
     case signingFailed(String)
@@ -264,6 +265,8 @@ public enum DecisionOutcome: Equatable, Sendable {
             return "자동 승인(AI)"
         case .rejected:
             return "거절됨"
+        case .splitRequested:
+            return "분할 요청됨"
         case .clientDisconnected:
             return "클라이언트 종료"
         case .abortedOnRestart:
@@ -278,6 +281,7 @@ public enum DecisionOutcome: Equatable, Sendable {
         case .approved: return .approved
         case .autoApproved: return .autoApproved
         case .rejected: return .rejected
+        case .splitRequested: return .splitRequested
         case .disconnected: return .clientDisconnected
         case .abortedOnRestart: return .abortedOnRestart
         case .failed: return .signingFailed(failureReason ?? "알 수 없는 오류")

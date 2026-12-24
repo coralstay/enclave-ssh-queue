@@ -1,18 +1,19 @@
 // ---
 // title: HardenedProcessRunner
-// description: 단일 정본 하드닝 서브프로세스·Git 실행기(위험 환경 제거·F_SETNOSIGPIPE·제한 파이프 드레인·타임아웃 감시)
-// authors: [coralstay]
+// description: 단일 정본 하드닝 서브프로세스·Git 실행기(위험 환경 제거·단일 스레드 poll(2) 파이프 드레인·타임아웃 감시)
+// authors: [coralstay, ai-antigravity]
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] BlastRadiusGitRunner, DiffViewerGitRunner, CallGraphSubprocessRunner에 중복돼 있던
-//   위험 Git 환경 변수 목록, 14개 하드닝 Git 인자, 비동기 stdin 쓰기, 제한 바이트 stdout/stderr 드레인,
-//   타임아웃 SIGTERM/SIGKILL 가드를 단일 보안 방화벽(Barricade)으로 통합한다.
-// [동작] shell=false 직접 실행, 환경 변수 정화, 비동기 파이프 드레인 및 타임아웃 강제 종료를 공용 API로 제공한다.
-// [확인] Tests/EnclaveSSHQueueCoreTests 전체 8개 스위트(대형 Diff 파이프, 옵션 주입, 다언어 AST/바이트코드)로 검증한다.
-// [한계] 로컬 POSIX macOS Process 실행 전용이며 타임아웃 폴링 주기는 5~10ms 단위로 동작한다.
+//   위험 Git 환경 변수 목록과 14개 하드닝 Git 인자를 통합하고, 다수 병렬 서브프로세스 실행 시
+//   DispatchQueue.global() 64-스레드 고갈 교착 없이 파이프 드레인과 타임아웃 강제 종료를 보장해야 한다.
+// [동작] shell=false 직접 실행, 환경 변수 정화, 호출 스레드 단일 O_NONBLOCK poll(2) 기반
+//   stdin 쓰기·stdout/stderr 제한 바이트 드레인 및 SIGTERM/SIGKILL 타임아웃 가드를 제공한다.
+// [확인] Tests/EnclaveSSHQueueCoreTests 전체 8개 스위트(대형 Diff 파이프, 20-way 동시 스냅샷, 다언어 AST/바이트코드)로 검증한다.
+// [한계] 로컬 POSIX macOS Process 실행 전용이며 타임아웃 후 종료 확인 폴링 간격은 5ms 단위로 동작한다.
 
 import Darwin
 import Foundation
@@ -25,6 +26,8 @@ internal enum HardenedProcessExecutionResult {
 }
 
 internal enum HardenedProcessRunner {
+    private static let readChunkSizeBytes = 65_536
+
     internal static let dangerousGitEnvironmentKeys: Set<String> = [
         "GIT_EXTERNAL_DIFF",
         "GIT_TEXTCONV",
@@ -110,43 +113,34 @@ internal enum HardenedProcessRunner {
             return .launchFailed(error.localizedDescription)
         }
 
-        if let stdinData, let stdinPipe {
-            writeStdinAsync(stdinData, to: stdinPipe)
-        }
+        // Keep Pipe handles alive until after waitUntilExit; close only write end of stdin when drained.
+        let deadline = Date().addingTimeInterval(max(0.05, timeoutSeconds))
+        let ioResult = pumpPipesUntilEOFOrDeadline(
+            stdinData: stdinData,
+            stdinPipe: stdinPipe,
+            stdoutPipe: stdoutPipe,
+            stderrPipe: stderrPipe,
+            maxStdoutBytes: max(0, maxStdoutBytes),
+            maxStderrBytes: max(0, maxStderrBytes),
+            deadline: deadline
+        )
 
-        let stdoutBox = LockedValueBox(Data())
-        let stdoutDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            stdoutBox.set(readBounded(handle: stdoutPipe.fileHandleForReading, maxBytes: maxStdoutBytes))
-            stdoutDone.signal()
-        }
-
-        let stderrBox = LockedValueBox(Data())
-        let stderrDone = DispatchSemaphore(value: 0)
-        if let stderrPipe {
-            DispatchQueue.global(qos: .utility).async {
-                stderrBox.set(readBounded(handle: stderrPipe.fileHandleForReading, maxBytes: maxStderrBytes))
-                stderrDone.signal()
-            }
-        } else {
-            stderrDone.signal()
-        }
-
-        if !waitForProcessCompletion(process, timeoutSeconds: timeoutSeconds, pollIntervalMicros: pollIntervalMicros) {
-            _ = stdoutDone.wait(timeout: .now() + 0.5)
-            _ = stderrDone.wait(timeout: .now() + 0.5)
+        if ioResult.timedOut {
+            terminateAndWait(process, pollIntervalMicros: pollIntervalMicros)
             return .timedOut
         }
-        guard stdoutDone.wait(timeout: .now() + 2.0) == .success else {
+
+        let remainingTimeout = max(0.0, deadline.timeIntervalSinceNow)
+        if !waitForProcessCompletion(process, timeoutSeconds: remainingTimeout, pollIntervalMicros: pollIntervalMicros) {
             return .timedOut
         }
-        _ = stderrDone.wait(timeout: .now() + 1.0)
+
         guard process.terminationStatus == 0 else {
-            let errorText = String(decoding: stderrBox.get(), as: UTF8.self)
+            let errorText = String(decoding: ioResult.stderrData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return .nonZeroExit(process.terminationStatus, errorText)
         }
-        return .success(stdoutBox.get())
+        return .success(ioResult.stdoutData)
     }
 
     internal static func waitForProcessCompletion(
@@ -159,6 +153,206 @@ internal enum HardenedProcessRunner {
             usleep(pollIntervalMicros)
         }
         if process.isRunning {
+            terminateAndWait(process, pollIntervalMicros: pollIntervalMicros)
+            return false
+        }
+        process.waitUntilExit()
+        return true
+    }
+
+    private struct PipePumpOutcome {
+        let stdoutData: Data
+        let stderrData: Data
+        let timedOut: Bool
+    }
+
+    private static func pumpPipesUntilEOFOrDeadline(
+        stdinData: Data?,
+        stdinPipe: Pipe?,
+        stdoutPipe: Pipe,
+        stderrPipe: Pipe?,
+        maxStdoutBytes: Int,
+        maxStderrBytes: Int,
+        deadline: Date
+    ) -> PipePumpOutcome {
+        let stdoutFD = stdoutPipe.fileHandleForReading.fileDescriptor
+        configureNonBlocking(fd: stdoutFD)
+
+        let stderrFD: Int32 = stderrPipe?.fileHandleForReading.fileDescriptor ?? -1
+        if stderrFD >= 0 {
+            configureNonBlocking(fd: stderrFD)
+        }
+
+        var stdinFD: Int32 = -1
+        var stdinBytes = Data()
+        var stdinOffset = 0
+        if let stdinData, let stdinPipe {
+            if stdinData.isEmpty {
+                try? stdinPipe.fileHandleForWriting.close()
+            } else {
+                stdinFD = stdinPipe.fileHandleForWriting.fileDescriptor
+                configureNonBlocking(fd: stdinFD)
+                if stdinFD >= 0 {
+                    _ = fcntl(stdinFD, F_SETNOSIGPIPE, 1)
+                }
+                stdinBytes = stdinData
+            }
+        }
+
+        var stdoutData = Data()
+        var stderrData = Data()
+        var isStdoutOpen = stdoutFD >= 0
+        var isStderrOpen = stderrFD >= 0
+        var isStdinOpen = stdinFD >= 0
+        var scratchBuffer = [UInt8](repeating: 0, count: readChunkSizeBytes)
+
+        while isStdoutOpen || isStderrOpen || isStdinOpen {
+            let remainingMillis = Int32(max(0, min(60_000, Int(deadline.timeIntervalSinceNow * 1000.0))))
+            if remainingMillis <= 0 && Date() >= deadline {
+                if isStdinOpen, let stdinPipe {
+                    try? stdinPipe.fileHandleForWriting.close()
+                }
+                return PipePumpOutcome(stdoutData: stdoutData, stderrData: stderrData, timedOut: true)
+            }
+
+            var descriptors: [pollfd] = []
+            descriptors.reserveCapacity(3)
+            var stdoutSlot = -1
+            var stderrSlot = -1
+            var stdinSlot = -1
+
+            if isStdoutOpen {
+                stdoutSlot = descriptors.count
+                descriptors.append(pollfd(fd: stdoutFD, events: Int16(POLLIN), revents: 0))
+            }
+            if isStderrOpen {
+                stderrSlot = descriptors.count
+                descriptors.append(pollfd(fd: stderrFD, events: Int16(POLLIN), revents: 0))
+            }
+            if isStdinOpen {
+                stdinSlot = descriptors.count
+                descriptors.append(pollfd(fd: stdinFD, events: Int16(POLLOUT), revents: 0))
+            }
+
+            let pollTimeout = max(Int32(1), min(remainingMillis, 50))
+            let pollCount = descriptors.withUnsafeMutableBufferPointer { pointer in
+                poll(pointer.baseAddress, nfds_t(pointer.count), pollTimeout)
+            }
+            if pollCount < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if pollCount == 0 {
+                continue
+            }
+
+            if stdinSlot >= 0 {
+                let revents = descriptors[stdinSlot].revents
+                if (revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                    isStdinOpen = false
+                    try? stdinPipe?.fileHandleForWriting.close()
+                } else if (revents & Int16(POLLOUT)) != 0 {
+                    let keepOpen = writeNonBlockingChunk(
+                        fd: stdinFD,
+                        data: stdinBytes,
+                        offset: &stdinOffset
+                    )
+                    if !keepOpen {
+                        isStdinOpen = false
+                        try? stdinPipe?.fileHandleForWriting.close()
+                    }
+                }
+            }
+
+            if stdoutSlot >= 0 {
+                let revents = descriptors[stdoutSlot].revents
+                if (revents & Int16(POLLNVAL)) != 0 {
+                    isStdoutOpen = false
+                } else if (revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                    isStdoutOpen = drainNonBlockingPipe(
+                        fd: stdoutFD,
+                        buffer: &scratchBuffer,
+                        into: &stdoutData,
+                        maxBytes: maxStdoutBytes
+                    )
+                }
+            }
+
+            if stderrSlot >= 0 {
+                let revents = descriptors[stderrSlot].revents
+                if (revents & Int16(POLLNVAL)) != 0 {
+                    isStderrOpen = false
+                } else if (revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                    isStderrOpen = drainNonBlockingPipe(
+                        fd: stderrFD,
+                        buffer: &scratchBuffer,
+                        into: &stderrData,
+                        maxBytes: maxStderrBytes
+                    )
+                }
+            }
+        }
+
+        return PipePumpOutcome(stdoutData: stdoutData, stderrData: stderrData, timedOut: false)
+    }
+
+    private static func configureNonBlocking(fd: Int32) {
+        guard fd >= 0 else { return }
+        let currentFlags = fcntl(fd, F_GETFL)
+        if currentFlags >= 0 {
+            _ = fcntl(fd, F_SETFL, currentFlags | O_NONBLOCK)
+        }
+    }
+
+    private static func writeNonBlockingChunk(fd: Int32, data: Data, offset: inout Int) -> Bool {
+        while offset < data.count {
+            let remaining = data.count - offset
+            let written: Int = data.withUnsafeBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return -1 }
+                return Darwin.write(fd, base.advanced(by: offset), remaining)
+            }
+            if written > 0 {
+                offset += written
+                continue
+            }
+            if written < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { return true }
+                return false
+            }
+            return false
+        }
+        return false
+    }
+
+    private static func drainNonBlockingPipe(
+        fd: Int32,
+        buffer: inout [UInt8],
+        into destination: inout Data,
+        maxBytes: Int
+    ) -> Bool {
+        while true {
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer in
+                Darwin.read(fd, rawBuffer.baseAddress, rawBuffer.count)
+            }
+            if bytesRead > 0 {
+                if destination.count < maxBytes {
+                    let allowedBytes = min(bytesRead, maxBytes - destination.count)
+                    destination.append(contentsOf: buffer[0..<allowedBytes])
+                }
+                continue
+            }
+            if bytesRead == 0 {
+                return false
+            }
+            if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK { return true }
+            return false
+        }
+    }
+
+    private static func terminateAndWait(_ process: Process, pollIntervalMicros: useconds_t) {
+        if process.isRunning {
             process.terminate()
             let killDeadline = Date().addingTimeInterval(0.2)
             while process.isRunning && Date() < killDeadline {
@@ -167,36 +361,7 @@ internal enum HardenedProcessRunner {
             if process.isRunning {
                 _ = kill(process.processIdentifier, SIGKILL)
             }
-            process.waitUntilExit()
-            return false
         }
         process.waitUntilExit()
-        return true
-    }
-
-    internal static func readBounded(handle: FileHandle, maxBytes: Int) -> Data {
-        var collectedData = Data()
-        let chunkSize = 65_536
-        while true {
-            guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else {
-                break
-            }
-            if collectedData.count < maxBytes {
-                let remainingBytes = maxBytes - collectedData.count
-                collectedData.append(chunk.count <= remainingBytes ? chunk : chunk.prefix(remainingBytes))
-            }
-        }
-        return collectedData
-    }
-
-    private static func writeStdinAsync(_ stdinData: Data, to stdinPipe: Pipe) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let fileDescriptor = stdinPipe.fileHandleForWriting.fileDescriptor
-            if fileDescriptor >= 0 {
-                _ = fcntl(fileDescriptor, F_SETNOSIGPIPE, 1)
-            }
-            try? stdinPipe.fileHandleForWriting.write(contentsOf: stdinData)
-            try? stdinPipe.fileHandleForWriting.close()
-        }
     }
 }

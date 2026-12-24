@@ -115,6 +115,10 @@ internal func handleSSHGate(sshArgs: [String], defaultGateURL: URL) -> Int32 {
     switch reply.decision {
     case .approved, .bypass:
         PreConnectGateClient.execSSH(sshArgs: sshArgs, sshBinary: sshBinary)
+    case .splitRequested:
+        let detail = reply.message.isEmpty ? SplitFeedbackFormatter.actionMarker : reply.message
+        fputs("\(detail)\n", stderr)
+        return SplitFeedbackFormatter.splitExitCode
     case .rejected:
         let detail = reply.message.isEmpty ? "사용자가 원격 연결 승인 요청을 거절했습니다." : reply.message
         fputs("enclave-ssh-queue: \(detail)\n", stderr)

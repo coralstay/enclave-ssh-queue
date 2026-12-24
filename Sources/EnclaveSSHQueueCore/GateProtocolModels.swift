@@ -18,6 +18,7 @@ import Foundation
 public enum GateDecision: String, Codable, Equatable, Sendable {
     case approved
     case rejected
+    case splitRequested = "split_requested"
     case bypass
     case error
 }

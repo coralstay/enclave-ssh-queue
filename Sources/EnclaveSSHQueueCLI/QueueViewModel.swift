@@ -186,6 +186,27 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
+    func requestSplit(requestID: UUID, operatorNote: String? = nil) {
+        errorBanner = nil
+        if let blocked = QueueActionPolicy.evaluate(action: .requestSplit, unlockState: unlockState).blockedReason {
+            errorBanner = blocked
+            return
+        }
+        Task {
+            let result = await coordinator.requestSplit(requestID: requestID, operatorNote: operatorNote)
+            switch result {
+            case .success:
+                showToast("분할 요청 피드백을 호출 세션으로 전송했습니다.")
+            case .failure(.requestNotFound):
+                errorBanner = "이미 처리되었거나 클라이언트가 종료한 요청입니다."
+            case .failure(.sessionLocked):
+                errorBanner = QueueActionPolicy.toggleOffGuidance
+            case let .failure(.signingFailed(detail)):
+                errorBanner = "분할 요청 처리 실패: \(detail)"
+            }
+        }
+    }
+
     func approveAll() {
         errorBanner = nil
         if let blocked = QueueActionPolicy.evaluate(action: .approveAll, unlockState: unlockState).blockedReason {

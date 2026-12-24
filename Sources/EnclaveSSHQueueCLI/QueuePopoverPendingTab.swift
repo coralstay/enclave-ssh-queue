@@ -279,6 +279,9 @@ private struct PendingCardActionRow: View {
                 }
                 Spacer()
                 refreshItemButton
+                if shouldShowSplitRequestButton {
+                    requestSplitItemButton
+                }
                 rejectItemButton
                 approveItemButton
             }
@@ -323,6 +326,26 @@ private struct PendingCardActionRow: View {
         .controlSize(.small)
         .disabled(viewModel.isRefreshing)
         .help("이 요청의 최신 수정 파일·영향 범위·요청 사유를 즉시 새로고침합니다.")
+    }
+
+    private var shouldShowSplitRequestButton: Bool {
+        item.requestKind == .preConnectGate && item.blastRadius.isLargeChange()
+    }
+
+    private var requestSplitItemButton: some View {
+        let isEnabled = viewModel.isActionEnabled
+        return Button("분할 요청") {
+            viewModel.requestSplit(requestID: item.id)
+        }
+        .buttonStyle(.bordered)
+        .tint(.orange)
+        .controlSize(.small)
+        .disabled(!isEnabled)
+        .help(
+            isEnabled
+                ? "3~5파일 분할 계획(ENCLAVE_ACTION=SPLIT_AND_REPUSH)을 호출 세션으로 반환해 커밋 분할 후 재푸시를 요청합니다."
+                : "Touch ID 승인 토글이 OFF 상태입니다. 먼저 위 'Touch ID로 켜기'로 토글을 켜 주세요."
+        )
     }
 
     private var rejectItemButton: some View {

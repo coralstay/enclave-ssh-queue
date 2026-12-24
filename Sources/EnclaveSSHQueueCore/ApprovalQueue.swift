@@ -32,6 +32,15 @@ public actor ApprovalQueueCoordinator {
                 continuation.resume(returning: GateServerReply(decision: .rejected, message: reason))
             }
         }
+
+        func resumeSplitRequested(message: String) {
+            switch self {
+            case let .sshSign(_, continuation):
+                continuation.resume(returning: .failure)
+            case let .preConnectGate(continuation):
+                continuation.resume(returning: GateServerReply(decision: .splitRequested, message: message))
+            }
+        }
     }
 
     internal struct QueuedEntry {

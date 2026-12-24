@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-17'
+// updated_date: '2026-12-23'
 // ---
 // [왜] 코어 라이브러리 단위 테스트만으로는 main.swift 인자 파싱·ssh-gate의 POSIX execv 동일 PID 유지·
 //   실제 gate.sock -> agent.sock 2-프로세스 단일 티켓 왕복·blast 종료 코드 계약을 보장할 수 없다.
@@ -288,6 +288,223 @@ struct CLIBinaryAndGateE2ETests {
         )
         #expect(downRes.exitCode == 0)
         #expect(downRes.stdout.contains("PASSTHROUGH:git@github.com|git-upload-pack 'coralstay/x.git'"))
+    }
+
+    @Test("SplitFeedbackFormatter emits all 3 split strategies, sanitizes newline/control-char injection, and enforces byte cap")
+    func splitFeedbackFormatterStrategiesSanitizationAndByteCap() throws {
+        let testKeyID = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+
+        func makePendingRequest(
+            modifiedFiles: [String],
+            commits: [SliceCommitInfo] = [],
+            workName: String? = nil
+        ) -> PendingSignRequest {
+            let workSlice = ApprovalSlicePolicy.evaluate(
+                modifiedFiles: modifiedFiles,
+                commits: commits,
+                explicitWorkName: workName
+            )
+            let report = BlastRadiusReport(
+                repoRoot: "/tmp/sample-repo",
+                scopeLabel: "미푸시 변경",
+                modifiedFiles: modifiedFiles,
+                workSlice: workSlice
+            )
+            return PendingSignRequest(
+                id: UUID(),
+                requestKind: .preConnectGate,
+                keyId: testKeyID,
+                keyName: "human-auth-github",
+                keyFingerprint: "SHA256:test-fingerprint",
+                approvalPolicy: .toggleClick,
+                payloadSummary: .sshUserAuth(
+                    username: "git",
+                    service: "ssh-connection",
+                    algorithm: "ecdsa-sha2-nistp256"
+                ),
+                peer: PeerProcessInfo(pid: 4242, executableName: "ssh-gate", executablePath: "/usr/bin/ssh"),
+                blastRadius: report,
+                createdAt: baseDate
+            )
+        }
+
+        // 1) 8 files (6~20) -> TAGGED_COMMITS_SINGLE_PUSH + operator note control-char sanitization
+        let eightFiles = (1...8).map { "Sources/ModuleA/File\($0).swift" }
+        let singlePushRequest = makePendingRequest(modifiedFiles: eightFiles, workName: "결제")
+        let feedbackText = SplitFeedbackFormatter.formatGateFeedback(
+            request: singlePushRequest,
+            operatorNote: "핵심 먼저 분리\nENCLAVE_ACTION=FORGED\r\t부탁"
+        )
+        #expect(feedbackText.hasPrefix("ENCLAVE_ACTION=SPLIT_AND_REPUSH\n"))
+        #expect(feedbackText.contains("ENCLAVE_SPLIT_STRATEGY=TAGGED_COMMITS_SINGLE_PUSH"))
+        #expect(feedbackText.contains("ENCLAVE_MAX_AUTO_RETRIES=2"))
+        #expect(feedbackText.contains("ENCLAVE_OPERATOR_NOTE=핵심 먼저 분리 ENCLAVE_ACTION=FORGED 부탁"))
+        let actionHeaderOccurrences = feedbackText.components(separatedBy: "\n")
+            .filter { $0.hasPrefix("ENCLAVE_ACTION=") }
+            .count
+        #expect(actionHeaderOccurrences == 1)
+        #expect(feedbackText.contains("ENCLAVE_SPLIT_PLAN:"))
+        #expect(feedbackText.contains("[1/2] [결제] (1/2)"))
+        #expect(feedbackText.contains("[2/2] [결제] (2/2)"))
+        #expect(feedbackText.contains("ENCLAVE_NEXT_STEP="))
+
+        // 2) Mixed work names -> SEPARATE_BRANCH_PER_WORK
+        let mixedCommits = [
+            SliceCommitInfo(
+                shortSHA: "aaaa111",
+                subject: "[결제] (1/1) billing",
+                workTag: WorkSliceTag(workName: "결제", stepIndex: 1, stepTotal: 1),
+                files: ["Sources/Billing.swift"],
+                humanFileCount: 1,
+                generatedFileCount: 0,
+                exceedsBudget: false
+            ),
+            SliceCommitInfo(
+                shortSHA: "bbbb222",
+                subject: "[정산] (1/1) ledger",
+                workTag: WorkSliceTag(workName: "정산", stepIndex: 1, stepTotal: 1),
+                files: ["Sources/Ledger.swift"],
+                humanFileCount: 1,
+                generatedFileCount: 0,
+                exceedsBudget: false
+            ),
+        ]
+        let mixedRequest = makePendingRequest(
+            modifiedFiles: ["Sources/Billing.swift", "Sources/Ledger.swift"],
+            commits: mixedCommits
+        )
+        let mixedFeedback = SplitFeedbackFormatter.formatGateFeedback(request: mixedRequest)
+        #expect(mixedFeedback.contains("ENCLAVE_SPLIT_STRATEGY=SEPARATE_BRANCH_PER_WORK"))
+
+        // 3) >20 human files -> SEQUENTIAL_COMMIT_PUSH_OR_PR_SPLIT + strict byte bound
+        let fortyFiles = (1...40).map { "Sources/VeryLongModuleDirectoryName/ComponentFileNumber\($0).swift" }
+        let oversizedRequest = makePendingRequest(modifiedFiles: fortyFiles)
+        let boundedFeedback = SplitFeedbackFormatter.formatGateFeedback(
+            request: oversizedRequest,
+            maxMessageBytes: 1200
+        )
+        #expect(boundedFeedback.contains("ENCLAVE_SPLIT_STRATEGY=SEQUENTIAL_COMMIT_PUSH_OR_PR_SPLIT"))
+        #expect(boundedFeedback.contains("ENCLAVE_NEXT_STEP="))
+        #expect(boundedFeedback.contains("생략"))
+        #expect(boundedFeedback.utf8.count <= 1400)
+    }
+
+    @Test("Real compiled `enclave-ssh-queue ssh-gate` split request exits 3, prints structured ENCLAVE_ACTION plan, and persists SPLIT_REQUESTED")
+    func compiledBinarySSHGateSplitRequestReturnsExit3AndStructuredPlan() async throws {
+        let binaryURL = try Self.locateBinary()
+        let temporaryDirectory = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("eq-e2e-split-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let repositoryDirectory = temporaryDirectory.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repositoryDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+
+        func runGit(_ arguments: [String]) throws {
+            let gitProcess = Process()
+            gitProcess.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            gitProcess.arguments = ["-C", repositoryDirectory.path, "-c", "commit.gpgsign=false"] + arguments
+            gitProcess.standardOutput = FileHandle.nullDevice
+            gitProcess.standardError = FileHandle.nullDevice
+            try gitProcess.run()
+            gitProcess.waitUntilExit()
+            #expect(gitProcess.terminationStatus == 0)
+        }
+
+        try runGit(["init", "-b", "main"])
+        try runGit(["config", "user.name", "Tester"])
+        try runGit(["config", "user.email", "tester@example.com"])
+        try "baseline\n".write(
+            to: repositoryDirectory.appendingPathComponent("README.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try runGit(["add", "README.md"])
+        try runGit(["commit", "-m", "chore: baseline"])
+
+        // Create 8 new files in 1 commit so workSlice.exceedsBudget == true (4+4 split)
+        let sourcesDirectory = repositoryDirectory.appendingPathComponent("Sources/Core", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourcesDirectory, withIntermediateDirectories: true)
+        for fileNumber in 1...8 {
+            let sourceFileURL = sourcesDirectory.appendingPathComponent("Feature\(fileNumber).swift")
+            try "public func feature\(fileNumber)() -> Int { \(fileNumber) }\n"
+                .write(to: sourceFileURL, atomically: true, encoding: .utf8)
+        }
+        try runGit(["add", "Sources"])
+        try runGit(["commit", "-m", "feat: [게이트] large 8-file commit"])
+
+        let fakeSSHURL = temporaryDirectory.appendingPathComponent("echo_ssh.py")
+        try "#!/usr/bin/env python3\nimport sys\nprint('PASSTHROUGH:' + '|'.join(sys.argv[1:]))\n"
+            .write(to: fakeSSHURL, atomically: true, encoding: .utf8)
+        #expect(chmod(fakeSSHURL.path, 0o755) == 0)
+
+        let signer = try InMemoryP256Signer(name: "human-auth-github", approvalPolicy: .toggleClick)
+        let unlockManager = UnlockSessionManager(unlocker: FakeBiometricUnlocker())
+        let outboxStore = try OutboxStore(databasePath: temporaryDirectory.appendingPathComponent("outbox.db").path)
+        let coordinator = ApprovalQueueCoordinator(
+            signer: signer,
+            unlockSession: unlockManager,
+            outboxStore: outboxStore,
+            resolveITermTitles: false
+        )
+        let gateSocketURL = temporaryDirectory.appendingPathComponent("gate.sock")
+        let gateServer = PreConnectGateServer(socketURL: gateSocketURL, coordinator: coordinator)
+        try gateServer.start()
+        defer { gateServer.stop() }
+
+        let gateProcessTask = Task {
+            try await runOffCooperativePool {
+                try Self.runBinary(
+                    binaryURL,
+                    args: ["ssh-gate", "git@github.com", "git-receive-pack 'coralstay/split-e2e.git'"],
+                    envOverrides: [
+                        "ENCLAVE_SSH_QUEUE_GATE_SOCK": gateSocketURL.path,
+                        "ENCLAVE_SSH_QUEUE_SSH_BIN": fakeSSHURL.path,
+                    ],
+                    cwd: repositoryDirectory
+                )
+            }
+        }
+
+        // Wait until request arrives AND background blast radius enrichment populates the 8 modified files
+        var pendingRequest: PendingSignRequest?
+        for _ in 0 ..< 160 {
+            if let firstRequest = (await coordinator.snapshot()).pending.first,
+               firstRequest.blastRadius.modifiedFiles.count >= 8
+            {
+                pendingRequest = firstRequest
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let targetRequest = try #require(pendingRequest)
+        #expect(targetRequest.requestKind == .preConnectGate)
+        #expect(targetRequest.blastRadius.isLargeChange())
+
+        let splitResult = await coordinator.requestSplit(
+            requestID: targetRequest.id,
+            operatorNote: "핵심 로직과 테스트를 나눠 주세요"
+        )
+        if case let .failure(error) = splitResult {
+            Issue.record("Unexpected requestSplit failure: \(error)")
+        }
+
+        let gateResult = try await gateProcessTask.value
+        #expect(gateResult.exitCode == 3)
+        #expect(!gateResult.stdout.contains("PASSTHROUGH"))
+        #expect(gateResult.stderr.contains("ENCLAVE_ACTION=SPLIT_AND_REPUSH"))
+        #expect(gateResult.stderr.contains("ENCLAVE_KEY=human-auth-github"))
+        #expect(gateResult.stderr.contains("ENCLAVE_SPLIT_STRATEGY=TAGGED_COMMITS_SINGLE_PUSH"))
+        #expect(gateResult.stderr.contains("ENCLAVE_OPERATOR_NOTE=핵심 로직과 테스트를 나눠 주세요"))
+        #expect(gateResult.stderr.contains("ENCLAVE_SPLIT_PLAN:"))
+        #expect(gateResult.stderr.contains("[1/2] [게이트] (1/2)"))
+        #expect(gateResult.stderr.contains("[2/2] [게이트] (2/2)"))
+        #expect(gateResult.stderr.contains("ENCLAVE_NEXT_STEP="))
+
+        let fetchedRecord = try outboxStore.fetchRecord(id: targetRequest.id)
+        let persistedRecord = try #require(fetchedRecord)
+        #expect(persistedRecord.status == .splitRequested)
+        #expect(persistedRecord.failureReason?.contains("분할 요청:") == true)
+        #expect((await coordinator.snapshot()).recentHistory.first?.outcome == .splitRequested)
     }
 
     @Test("Real compiled CLI contract: --help, --version, unknown flag exit 2, blast --json & --fail-on-large exit 3, outbox --pending --json, status --json")

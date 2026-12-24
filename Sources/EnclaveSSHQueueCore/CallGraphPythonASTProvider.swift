@@ -77,7 +77,7 @@ public struct PythonASTCallGraphProvider: CallGraphProvider {
             executablePath: pythonPath,
             arguments: ["-c", Self.analyzerScript],
             stdinData: requestData,
-            timeoutSeconds: 2.0
+            timeoutSeconds: 6.0
         ) else { return nil }
 
         guard let response = try? JSONDecoder().decode(ResponsePayload.self, from: outputData) else {

@@ -121,10 +121,12 @@ public enum PreConnectGateClient {
         return true
     }
 
+    private static let maxReplyLineBytes = 64 * 1024
+
     private static func readGateReplyLine(from clientFD: Int32) -> GateServerReply {
         var responseData = Data()
         var byte: UInt8 = 0
-        while responseData.count < 16 * 1024 {
+        while responseData.count < maxReplyLineBytes {
             let bytesRead = read(clientFD, &byte, 1)
             if bytesRead < 0 {
                 if errno == EINTR { continue }
