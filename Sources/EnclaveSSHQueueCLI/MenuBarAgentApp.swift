@@ -34,6 +34,7 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
     private var gateServer: PreConnectGateServer?
     private var viewModel: QueueViewModel?
     private var allHistoryWindowController: AllHistoryWindowController?
+    private var arrivalNotificationCenter: ArrivalNotificationCenter?
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var retentionSweepTimer: DispatchSourceTimer?
@@ -115,6 +116,18 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         let historyWindowController = AllHistoryWindowController()
         self.allHistoryWindowController = historyWindowController
 
+        let notificationCenter = ArrivalNotificationCenter(
+            isPopoverVisible: { [weak self] in
+                self?.popover?.isShown ?? false
+            },
+            onNotificationTapped: { [weak self] in
+                self?.viewModel?.selectedTab = .queue
+                self?.ensurePopoverShown()
+            }
+        )
+        notificationCenter.start()
+        self.arrivalNotificationCenter = notificationCenter
+
         let vm = QueueViewModel(
             coordinator: coordinator,
             keyStore: keyStore,
@@ -132,6 +145,12 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
             },
             onSurfaceError: { [weak self] in
                 self?.ensurePopoverShown()
+            },
+            isPopoverVisibleProvider: { [weak self] in
+                self?.popover?.isShown ?? false
+            },
+            onArrivalAlert: { [weak self] alert in
+                self?.arrivalNotificationCenter?.deliver(alert)
             }
         )
         let openAllHistoryHandler: () -> Void = { [weak self, weak vm] in

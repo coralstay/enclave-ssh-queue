@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] 승인 대기열 툴바, 잠금 안내 배너, 개별 요청 카드의 SwiftUI 중첩 깊이를 5 이하로 평탄화하고
 //   대기열 UI를 키 관리·감사 기록 탭과 독립적으로 관리한다.
@@ -179,6 +179,9 @@ private struct PendingRequestCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             PendingCardHeaderRow(item: item)
+            if let highRiskWarning = item.remoteOperationAssessment.warningSummary {
+                HighRiskPushWarningBanner(message: highRiskWarning)
+            }
             metadataLines
             if !item.blastRadius.isEmpty {
                 BlastRadiusDisclosureView(viewModel: viewModel, requestID: item.id, report: item.blastRadius)
@@ -188,7 +191,12 @@ private struct PendingRequestCardView: View {
         .padding(10)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.secondary.opacity(0.28), lineWidth: 1)
+                .strokeBorder(
+                    item.remoteOperationAssessment.isHighRisk
+                        ? Color.red.opacity(0.55)
+                        : Color.secondary.opacity(0.28),
+                    lineWidth: item.remoteOperationAssessment.isHighRisk ? 1.5 : 1
+                )
         )
     }
 
@@ -242,6 +250,15 @@ private struct PendingCardHeaderRow: View {
 
     @ViewBuilder
     private var optionalBadges: some View {
+        let assessment = item.remoteOperationAssessment
+        if let directionTitle = assessment.directionBadgeTitle {
+            Text(directionTitle)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(directionBadgeColor(for: assessment))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(directionBadgeColor(for: assessment).opacity(0.16)))
+        }
         if let workTag = item.blastRadius.workTagBadge {
             Text(workTag)
                 .font(.caption2.monospaced().weight(.semibold))
@@ -258,6 +275,42 @@ private struct PendingCardHeaderRow: View {
                 .padding(.vertical, 1)
                 .background(Capsule().fill(Color.teal.opacity(0.14)))
         }
+    }
+
+    private func directionBadgeColor(for assessment: RemoteGitOperationAssessment) -> Color {
+        switch assessment.kind {
+        case .highRiskPush:
+            return .red
+        case .writePush:
+            return .orange
+        case .readOnlySync:
+            return .blue
+        case .other:
+            return .secondary
+        }
+    }
+}
+
+private struct HighRiskPushWarningBanner: View {
+    let message: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.caption)
+                .foregroundStyle(.red)
+            Text(message)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.red.opacity(0.12))
+        )
     }
 }
 

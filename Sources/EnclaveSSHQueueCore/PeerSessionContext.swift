@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] 피어 프로세스 검사 결과 구조체와 iTerm2 AppleScript 실패 시 재시도를 억제하는 회로 차단기를
 //   커널 검사기에서 분리하고 수동 NSLock 잠금을 OSAllocatedUnfairLock 기반으로 대체한다.
@@ -20,6 +20,7 @@ public struct PeerSessionContext: Equatable, Sendable {
     public let sessionID: String
     public let terminalWindow: String
     public let workingDirectory: String
+    public let gitBranch: String
     public let commandSummary: String
     public let itermSessionUUID: String?
     public let ttyName: String
@@ -32,6 +33,7 @@ public struct PeerSessionContext: Equatable, Sendable {
         sessionID: String = "",
         terminalWindow: String = "",
         workingDirectory: String = "",
+        gitBranch: String = "",
         commandSummary: String = "",
         itermSessionUUID: String? = nil,
         ttyName: String = "",
@@ -43,6 +45,7 @@ public struct PeerSessionContext: Equatable, Sendable {
         self.sessionID = sessionID
         self.terminalWindow = terminalWindow
         self.workingDirectory = workingDirectory
+        self.gitBranch = gitBranch
         self.commandSummary = commandSummary
         self.itermSessionUUID = itermSessionUUID
         self.ttyName = ttyName
