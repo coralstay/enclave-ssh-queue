@@ -5,7 +5,7 @@ authors: [coralstay, ai-antigravity]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-14'
-updated_date: '2026-12-23'
+updated_date: '2026-12-24'
 ---
 <!--
 [왜] AI 코딩 에이전트와 협업할 때 변경 범위가 한꺼번에 커져 수정 지점을 파악하기 어렵고, 원격 푸시·서명 시점에 실제 변경 파일과 영향 범위를 확인하지 못한 채 승인하게 되는 문제를 해결하기 위해,
@@ -15,9 +15,9 @@ updated_date: '2026-12-23'
 [한계] macOS 14 이상 Apple Silicon(또는 T2) 환경의 NIST P-256 키만 지원하며, 상세 튜토리얼·명령 사전은 docs/GUIDE.md에 분리한다.
 -->
 
-# enclave-ssh-queue
+# enclave-ssh-queue (바이브코딩)
 
-- **소개**: AI 코딩 에이전트와 협업하는 과정에서 변경 지점이 한꺼번에 커지거나 원격 푸시·서명 직전에 수정 범위와 호출 영향을 놓치기 쉬운 문제를 풀기 위해 시작한 파일럿 프로젝트입니다. Apple Secure Enclave 하드웨어 키를 직접 제어하면서, 불변 Git 스냅샷 기반 **3계층 호출 그래프 영향 범위·3~5파일 슬라이스·P4Merge 불변 Diff 뷰어**로 변경 지점을 먼저 검토하고, 영속 아웃박스(`SQLite3` Write-Ahead Logging)에서 Touch ID 1회 ON/OFF 토글과 마우스 클릭으로 개별·일괄 승인하는 macOS 메뉴바 SSH 에이전트입니다.
+- **소개**: Swift 언어를 직접 다루지 않는 상태에서 AI 코딩 에이전트와의 협업(바이브코딩)으로 제작 중인 파일럿 프로젝트입니다. AI 코딩 에이전트와 협업하는 과정에서 변경 지점이 한꺼번에 커지거나 원격 푸시·서명 직전에 수정 범위와 호출 영향을 놓치기 쉬운 문제를 풀기 위해 시작했습니다. Apple Secure Enclave 하드웨어 키를 직접 제어하면서, 불변 Git 스냅샷 기반 **3계층 호출 그래프 영향 범위·3~5파일 슬라이스·P4Merge 불변 Diff 뷰어**로 변경 지점을 먼저 검토하고, 영속 아웃박스(`SQLite3` Write-Ahead Logging)에서 Touch ID 1회 ON/OFF 토글과 마우스 클릭으로 개별·일괄 승인하는 macOS 메뉴바 SSH 에이전트입니다.
 - **실측 · 특징**: 제3자 Swift 패키지 의존성 `0`개(macOS 시스템 프레임워크 전용), `self-pipe` 이벤트 소켓 대기 CPU `0%` · 동시 연결 상한 `64`, `BEGIN IMMEDIATE` 원자 단일 점유 및 연결 전 게이트(`gate.sock` · `ssh-gate`) 유휴 만료 `0`건, 불변 스냅샷 TOCTOU·심볼릭 링크·옵션 주입 차단, 기술 스택 `20`종 자동 추적(`--check`), `SLSA v1.0`/`SPDX 2.3` 릴리스.
 - **설치 · 쇼케이스**: `brew tap coralstay/tap && brew install --cask coralstay/tap/enclave-ssh-queue` · [상세 사용 가이드 (`docs/GUIDE.md`)](docs/GUIDE.md) · [릴리스 및 Homebrew 가이드](docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md)
 - **설계 · 운영 문서**: [아키텍처](docs/architecture/ARCHITECTURE.md) · [아웃박스·동시성](docs/architecture/OUTBOX_AND_CONCURRENCY_DESIGN.md) · [프로토콜·CLI](docs/architecture/SSH_AGENT_PROTOCOL_AND_CLI.md) · [CI/CD·검증 가이드](docs/operations/CICD_AND_VERIFICATION_GUIDE.md) · [배포·릴리스](docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md) · [이전·장애 런북](docs/operations/MIGRATION_AND_RUNBOOK.md) · [보안 감사·위협 모델](docs/security/THREAT_MODEL_AND_AUDIT.md) · [지원 환경·한계](docs/compatibility.md) · [기술 스택 추적 (20종)](docs/tech-stack/README.md) · [전체 문서](docs/README.md)
