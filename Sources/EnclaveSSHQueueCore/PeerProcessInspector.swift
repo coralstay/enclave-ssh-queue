@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] 여러 터미널 창과 AI 세션이 동시에 서명을 요청할 때 아웃박스 카드에 호출 프로세스·명령·작업 폴더·
 //   세션 ID·터미널 창 정보를 표시해 사용자가 승인 대상을 즉시 식별할 수 있게 해야 한다.
@@ -150,6 +150,7 @@ public enum PeerProcessInspector {
             sessionID: sessionID,
             terminalWindow: terminalWindow,
             workingDirectory: shortCWD,
+            gitBranch: gitContext.branch,
             commandSummary: ancestorSnapshot.bestCommand,
             itermSessionUUID: itermUUID,
             ttyName: ancestorSnapshot.bestTTY,

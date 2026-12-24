@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] ApprovalQueueCoordinator의 상태 모델(요청·결과·감사 항목·스냅샷·오류·서명자 프로토콜)을
 //   액터 상태 머신 구현과 분리해 데이터 계약 가독성과 유지보수성을 높인다.
@@ -143,6 +143,14 @@ public struct PendingSignRequest: Identifiable, Equatable, Sendable {
     public var workingDirectory: String { peer.sessionContext.workingDirectory }
     public var commandSummary: String { peer.sessionContext.commandSummary }
     public var sessionLinkURL: String { peer.sessionContext.sessionLinkURL }
+
+    public var remoteOperationAssessment: RemoteGitOperationAssessment {
+        RemoteGitOperationClassifier.classify(
+            payloadSummary: payloadSummary,
+            commandSummary: commandSummary,
+            gitBranch: peer.sessionContext.gitBranch
+        )
+    }
 
     public var overviewLine: String {
         var parts: [String] = []
