@@ -5,7 +5,7 @@ authors: [coralstay, ai-antigravity]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-19'
-updated_date: '2026-12-23'
+updated_date: '2026-12-24'
 ---
 <!--
 [왜] 클라우드 웹 서비스의 주간 운영 리포트에 대응해, macOS 로컬 데몬형 토이 프로젝트의 운영 경계·공급망·비용·미적용 한계를 투명하게 기록한다.
@@ -16,13 +16,13 @@ updated_date: '2026-12-23'
 
 # enclave-ssh-queue 운영 · 릴리스 · 공급망 리포트
 
-> 기준일: `2026-12-23` · 운영 형태: 로컬 macOS 메뉴바 데몬(`LaunchAgent` · `LSUIElement`) 및 CLI · 클라우드 상시 과금: `$0.00/월`
+> 기준일: `2026-12-24` · 운영 형태: 로컬 macOS 메뉴바 데몬(`LaunchAgent` · `LSUIElement`) 및 CLI · 클라우드 상시 과금: `$0.00/월`
 
 ## 1. 운영 · 공급망 요약
 
 | 점검 축 | 현재 상태 | 근거 파일 |
 | :--- | :--- | :--- |
-| **패키지 버전 · 배포 채널** | `v0.5.2` (`Info.plist`) · GitHub Release + `coralstay/homebrew-tap` Cask | [`Makefile`](../../Makefile), [`.github/workflows/release.yml`](../../.github/workflows/release.yml) |
+| **패키지 버전 · 배포 채널** | `v0.6.0` (`Info.plist`) · GitHub Release + `coralstay/homebrew-tap` Cask | [`Makefile`](../../Makefile), [`.github/workflows/release.yml`](../../.github/workflows/release.yml) |
 | **제3자 Swift 패키지 의존성** | `0`개 (macOS 시스템 프레임워크 전용: `CryptoKit`, `Security`, `LocalAuthentication`, `SwiftUI`, `AppKit`, `Darwin`, `SQLite3`) | [`Package.swift`](../../Package.swift) |
 | **바이너리 서명 · 공급망 증명** | `Hardened Runtime` (`codesign --verify --deep --strict`), `SLSA v1.0` (`actions/attest-build-provenance`), `SPDX 2.3` SBOM, `SHA256SUMS.txt` | [`.github/workflows/release.yml`](../../.github/workflows/release.yml) |
 | **소켓 · 저장소 격리 권한** | `agent.sock`·`gate.sock`·`outbox.db` 권한 `0600`, `getpeereid` 동일 UID 검증, 동시 연결 상한 `64`, 대기 CPU `0%` | [`SSHAgentSocketServer.swift`](../../Sources/EnclaveSSHQueueCore/SSHAgentSocketServer.swift), [`OutboxStore.swift`](../../Sources/EnclaveSSHQueueCore/OutboxStore.swift) |
