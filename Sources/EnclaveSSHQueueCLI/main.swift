@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] GUI 메뉴바 데몬 실행(serve), Secure Enclave 키 정책별 생성(toggle-click/auto-sign), 영속 아웃박스 조회(outbox),
 //   상태 점검과 설정 출력을 표준 POSIX/GNU CLI 계약(--help, --version, --json)으로 단일 바이너리에서 제공해야 한다.
@@ -90,14 +90,100 @@ private func handleKeys(args: CLIArgs, dataDir: URL) throws -> Int32 {
     return 0
 }
 
+private struct OutboxPruneResultDTO: Encodable {
+    let mode: String
+    let older_than_days: Int?
+    let deleted_count: Int
+    let remaining_completed_count: Int
+}
+
+private func handleOutboxPrune(args: CLIArgs, outbox: OutboxStore) throws -> Int32 {
+    let isDeleteAll = args.flags.contains("--all-completed")
+    let olderThanDaysText = args.options["--older-than-days"]
+    if isDeleteAll && olderThanDaysText != nil {
+        fputs("오류: --all-completed와 --older-than-days는 함께 지정할 수 없습니다.\n", stderr)
+        return 2
+    }
+    guard isDeleteAll || olderThanDaysText != nil else {
+        fputs("오류: outbox prune에는 --older-than-days <일수> 또는 --all-completed 옵션이 필요합니다.\n", stderr)
+        return 2
+    }
+
+    let deletedCount: Int
+    let modeLabel: String
+    let resolvedDays: Int?
+
+    if isDeleteAll {
+        deletedCount = try outbox.deleteAllCompleted()
+        modeLabel = "all-completed"
+        resolvedDays = nil
+    } else {
+        guard let rawDays = olderThanDaysText, let days = Int(rawDays), days >= 1 else {
+            fputs("오류: --older-than-days는 1 이상의 정수 일수여야 합니다: \(olderThanDaysText ?? "")\n", stderr)
+            return 2
+        }
+        let cutoffDate = Date().addingTimeInterval(-TimeInterval(days) * 86_400)
+        deletedCount = try outbox.pruneCompleted(olderThan: cutoffDate)
+        modeLabel = "older-than-days"
+        resolvedDays = days
+    }
+
+    let remainingCount = try outbox.countCompleted()
+    if args.flags.contains("--json") {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let payload = OutboxPruneResultDTO(
+            mode: modeLabel,
+            older_than_days: resolvedDays,
+            deleted_count: deletedCount,
+            remaining_completed_count: remainingCount
+        )
+        let data = try encoder.encode(payload)
+        print(String(decoding: data, as: UTF8.self))
+        return 0
+    }
+
+    if let resolvedDays {
+        print("감사 기록 정리 완료: \(resolvedDays)일 이전 \(deletedCount)건 삭제 (남은 누적 기록 \(remainingCount)건)")
+    } else {
+        print("감사 기록 전체 삭제 완료: \(deletedCount)건 삭제 (남은 누적 기록 \(remainingCount)건)")
+    }
+    return 0
+}
+
 private func handleOutbox(args: CLIArgs, dataDir: URL) throws -> Int32 {
-    let limit = args.options["--limit"].flatMap(Int.init) ?? 20
-    let isPendingOnly = args.flags.contains("--pending")
     let dbURL = OutboxStore.defaultDatabaseURL(baseDirectory: dataDir)
     let outbox = try OutboxStore(databasePath: dbURL.path)
-    let records = isPendingOnly
-        ? try outbox.fetchPending(limit: limit)
-        : try outbox.fetchRecentAll(limit: limit)
+
+    if let subcommand = args.positional.first {
+        if subcommand == "prune" {
+            return try handleOutboxPrune(args: args, outbox: outbox)
+        }
+        fputs("오류: 알 수 없는 outbox 하위 명령입니다: \(subcommand) (prune 지원)\n", stderr)
+        return 2
+    }
+
+    let isPendingOnly = args.flags.contains("--pending")
+    let isAllCompleted = args.flags.contains("--all")
+    let dateOption = args.options["--date"]
+    let records: [OutboxRecord]
+
+    if isPendingOnly {
+        let limit = args.options["--limit"].flatMap(Int.init) ?? 20
+        records = try outbox.fetchPending(limit: limit)
+    } else if let dateOption {
+        guard let targetDay = AuditLogCalendarWindow.parseLocalDay(dateOption) else {
+            fputs("오류: --date 형식은 YYYY-MM-DD 여야 합니다: \(dateOption)\n", stderr)
+            return 2
+        }
+        let dayWindow = AuditLogCalendarWindow.dayBounds(containing: targetDay)
+        records = try outbox.fetchCompleted(from: dayWindow.startInclusive, to: dayWindow.endExclusive)
+    } else if isAllCompleted {
+        records = try outbox.fetchAllCompleted()
+    } else {
+        let limit = args.options["--limit"].flatMap(Int.init) ?? 20
+        records = try outbox.fetchRecentAll(limit: limit)
+    }
 
     if args.flags.contains("--json") {
         let encoder = JSONEncoder()
@@ -232,10 +318,23 @@ private func runCLI() -> Int32 {
     do {
         switch args.command {
         case "serve":
+            let retentionDays: Int
+            switch AuditLogCalendarWindow.resolveRetentionDays(cliOption: args.options["--audit-retention-days"]) {
+            case let .success(parsedDays):
+                retentionDays = parsedDays
+            case let .failure(parseError):
+                fputs("오류: \(parseError.localizedDescription)\n", stderr)
+                return 2
+            }
             let store = try SecureEnclaveKeyStore(baseDirectory: dataDir)
             let openWindow = args.flags.contains("--open-window")
             MainActor.assumeIsolated {
-                MenuBarAgentRunner.run(keyStore: store, socketURL: socketURL, openOnStart: openWindow)
+                MenuBarAgentRunner.run(
+                    keyStore: store,
+                    socketURL: socketURL,
+                    openOnStart: openWindow,
+                    auditRetentionDays: retentionDays
+                )
             }
             return 0
         case "autostart":
