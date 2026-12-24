@@ -22,7 +22,7 @@ updated_date: '2026-12-19'
 | **대상 저장소** | `coralstay/enclave-ssh-queue` |
 | **프로젝트 유형** | `system_tool` |
 | **종합 판정** | **`PASS`** (`3/3` 스냅샷 통과) |
-| **단일 사실 원장 (`facts.v1.json`)** | `docs/docsync/facts.v1.json` (`SHA-256` `65a0acf2cafbb9af...`) |
+| **단일 사실 원장 (`facts.v1.json`)** | `docs/docsync/facts.v1.json` (`SHA-256` `95b2a2ac288d6125...`) |
 | **증거 매니페스트 (`evidence.v1.json`)** | `docs/docsync/evidence.v1.json` |
 | **구 포맷 아카이브 (`.legacy`)** | `docs/.legacy` |
 
@@ -31,7 +31,7 @@ updated_date: '2026-12-19'
 | 검증 항목 | 판정 | 출처 | 기계 추출 수치 | 원시 경로 | `SHA-256` |
 | :--- | :---: | :---: | :--- | :--- | :--- |
 | **비밀 키 유출 감사 (gitleaks)** | `PASS` | `collected` | 발견 0건 | `docs/docsync/raw/gitleaks.json` | `37517e5f3dc66819...` |
-| **Swift 6 단위·정책·스트레스·OpenSSH 종단 테스트 (swift test)** | `PASS` | `collected` | 53/53 통과 (1 스위트) | `docs/docsync/raw/swift-test.junit.xml` | `bfe26f213f307cf2...` |
+| **Swift 6 단위·정책·스트레스·OpenSSH 종단 테스트 (swift test)** | `PASS` | `collected` | 55/55 통과 (1 스위트) | `docs/docsync/raw/swift-test.junit.xml` | `3ade4a172d7780cb...` |
 | **기술 스택 카탈로그 추적성 단위 테스트 (unittest)** | `PASS` | `collected` | 3/3 통과 (1 스위트) | `docs/docsync/raw/tech-stack-unittest.junit.xml` | `1e9a996c36efc099...` |
 
 ## 3. 재현 및 무결성 검증 명령
