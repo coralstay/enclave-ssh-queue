@@ -31,7 +31,7 @@ updated_date: '2026-12-19'
 | 검증 항목 | 판정 | 출처 | 기계 추출 수치 | 원시 경로 | `SHA-256` |
 | :--- | :---: | :---: | :--- | :--- | :--- |
 | **비밀 키 유출 감사 (gitleaks)** | `PASS` | `collected` | 발견 0건 | `docs/docsync/raw/gitleaks.json` | `37517e5f3dc66819...` |
-| **Swift 6 단위·정책·스트레스·OpenSSH 종단 테스트 (swift test)** | `PASS` | `collected` | 51/51 통과 (1 스위트) | `docs/docsync/raw/swift-test.junit.xml` | `e03335c543520649...` |
+| **Swift 6 단위·정책·스트레스·OpenSSH 종단 테스트 (swift test)** | `PASS` | `collected` | 51/51 통과 (1 스위트) | `docs/docsync/raw/swift-test.junit.xml` | `8bec955b3a849a3c...` |
 | **기술 스택 카탈로그 추적성 단위 테스트 (unittest)** | `PASS` | `collected` | 3/3 통과 (1 스위트) | `docs/docsync/raw/tech-stack-unittest.junit.xml` | `1e9a996c36efc099...` |
 
 ## 3. 재현 및 무결성 검증 명령
