@@ -47,6 +47,7 @@ GitHub Actions macos-15 워크플로, Apple codesign Hardened Runtime, SLSA v1.0
 | 항목 | 고정 참조 | 근거 |
 | :--- | :--- | :--- |
 | actions/checkout 고정 커밋 | [참조](https://github.com/actions/checkout/tree/3d3c42e5aac5ba805825da76410c181273ba90b1) | ci.yml · release.yml 체크아웃 고정 SHA |
+| actions/create-github-app-token 고정 커밋 | [참조](https://github.com/actions/create-github-app-token/tree/f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc) | release.yml homebrew-tap 단일 저장소 1시간 설치 토큰 발급 고정 SHA (v3.4.0) |
 
 ---
 
@@ -139,7 +140,8 @@ GitHub Actions macos-15 워크플로, Apple codesign Hardened Runtime, SLSA v1.0
 
 | 경로 | 적용 내용 |
 | :--- | :--- |
-| [`.github/workflows/release.yml`](../../.github/workflows/release.yml) | HOMEBREW_TAP_TOKEN 설정 시 Casks/enclave-ssh-queue.rb 버전·SHA-256 자동 갱신 |
+| [`.github/workflows/release.yml`](../../.github/workflows/release.yml) | PR_APP_CLIENT_ID·PR_APP_PRIVATE_KEY 설정 시 GitHub App 단기 토큰으로 서명 커밋 풀 리퀘스트 생성 및 자동 병합 |
+| [`scripts/sync_homebrew_tap_cask.py`](../../scripts/sync_homebrew_tap_cask.py) | GraphQL createCommitOnBranch 기반 Verified 커밋 브랜치 생성 및 스테이징 정리 |
 | [`docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md`](../../docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md) | brew tap / brew trust / brew install --cask 설치 가이드 |
 
 ### 2. 공식 문서 세부 절 · 동작 원리

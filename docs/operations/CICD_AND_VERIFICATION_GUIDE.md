@@ -5,7 +5,7 @@ authors: [coralstay, ai-antigravity]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-19'
-updated_date: '2026-12-23'
+updated_date: '2026-12-24'
 ---
 <!--
 [왜] 로컬 Mac 전용 하드웨어 보안 도구에서도 가상 러너 CI와 물리 호스트 스모크, 무인 릴리스·공급망 검증 경계를 명확히 분리해 회귀를 막아야 한다.
@@ -44,7 +44,7 @@ updated_date: '2026-12-23'
   1. 시맨틱 버전 태그 형식 검증 → `swift test` → `make app` (`Hardened Runtime`) → `codesign --verify --deep --strict` 및 바이너리 버전 1:1 대조
   2. `ditto` arm64 아카이브 생성 → `SPDX-2.3` SBOM 생성 → `SHA256SUMS.txt` 기록
   3. `actions/attest-build-provenance` (`SLSA v1.0`) 출처 증명서 부착
-  4. GitHub Release 업로드 및 `HOMEBREW_TAP_TOKEN` 설정 시 `coralstay/homebrew-tap` Cask 버전·`SHA-256` 자동 갱신
+  4. GitHub Release 업로드 및 `PR_APP_CLIENT_ID`·`PR_APP_PRIVATE_KEY` 설정 시 `coralstay/homebrew-tap` Cask 서명(`Verified`) 풀 리퀘스트 생성 및 `audit-casks` 통과 후 자동 스쿼시 병합
 
 ## 4. 로컬 사전 점검 명령
 

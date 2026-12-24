@@ -85,7 +85,7 @@ lint:
 
 tech-stack-check:
 	python3 scripts/generate_tech_stack_docs.py --check
-	python3 -m unittest scripts/test_tech_stack_docs.py -v
+	python3 -m unittest discover -s scripts -p "test_*.py" -v
 
 docsync-check:
 	~/githubs/bin/docsync check . --strict

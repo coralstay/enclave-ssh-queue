@@ -1,14 +1,14 @@
 # ---
 # title: release
 # description: macOS 태그 기반 2단계 자동 릴리스 워크플로 (테스트 · 강화 런타임 앱 패키징 · SHA-256 · SPDX SBOM · 빌드 출처 증명 · GitHub Release · Homebrew Tap 동기화)
-# authors: [coralstay]
+# authors: [coralstay, ai-antigravity]
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-17'
 # updated_date: '2026-12-24'
 # ---
-# [왜] v* 태그 푸시만으로 테스트·릴리스 빌드·강화 런타임 서명·무결성 해시·빌드 출처 증명·GitHub Release 발행과 Homebrew Tap 갱신을 무인화한다.
-# [동작] macos-15 러너에서 swift test·make app·ditto 압축·SPDX SBOM·SHA256SUMS·actions/attest-build-provenance@v2·gh release·선택적 homebrew-tap 갱신을 수행한다.
+# [왜] v* 태그 푸시만으로 테스트·릴리스 빌드·강화 런타임 서명·무결성 해시·빌드 출처 증명·GitHub Release 발행과 Homebrew Tap 서명 풀 리퀘스트 동기화를 무인화한다.
+# [동작] macos-15 러너에서 swift test·make app·ditto 압축·SPDX SBOM·SHA256SUMS·actions/attest-build-provenance@v4·gh release·GitHub App 단기 토큰 기반 coralstay/homebrew-tap 서명 커밋 풀 리퀘스트 및 자동 병합을 수행한다.
 # [확인] actionlint·source-header lint 정적 검사와 GitHub Actions workflow_dispatch(tag=v0.2.0) 실실행으로 검증한다.
 # [한계] Apple Developer ID 공증(notarytool)은 유료 인증서 연동 전까지 미적용이며, 물리 Secure Enclave 칩 검증은 로컬 Mac에서 별도 수행한다.
 
@@ -203,42 +203,105 @@ jobs:
               --generate-notes
           fi
 
-      - name: Sync Homebrew Tap Cask (when HOMEBREW_TAP_TOKEN secret is set)
+      - name: Check GitHub App Homebrew Tap sync credentials
+        id: tap-app-check
         env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HAS_CLIENT_ID: ${{ vars.PR_APP_CLIENT_ID != '' }}
+          HAS_PRIVATE_KEY: ${{ secrets.PR_APP_PRIVATE_KEY != '' }}
           VERSION: ${{ steps.meta.outputs.version }}
           SHA256: ${{ steps.pkg.outputs.sha256 }}
         run: |
-          if [ -z "$TAP_TOKEN" ]; then
+          if [ "$HAS_CLIENT_ID" = "true" ] && [ "$HAS_PRIVATE_KEY" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
             {
               echo "### Homebrew Tap 동기화 안내"
-              echo "- \`HOMEBREW_TAP_TOKEN\` 비밀 변수가 설정되지 않아 \`coralstay/homebrew-tap\` 자동 푸시를 건너뛰었습니다."
+              echo "- \`PR_APP_CLIENT_ID\` 변수 또는 \`PR_APP_PRIVATE_KEY\` 비밀이 설정되지 않아 \`coralstay/homebrew-tap\` 자동 풀 리퀘스트 생성을 건너뛰었습니다."
               echo "- 대상 버전: \`${VERSION}\`"
               echo "- 대상 SHA-256: \`${SHA256}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Mint ephemeral GitHub App installation token for homebrew-tap
+        id: tap-app-token
+        if: steps.tap-app-check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.PR_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PR_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: homebrew-tap
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Sync Homebrew Tap Cask via verified Pull Request and auto-merge
+        if: steps.tap-app-check.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ steps.tap-app-token.outputs.token }}
+          TAP_REPO: ${{ github.repository_owner }}/homebrew-tap
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_REPO: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          SYNC_OUTPUT_FILE="$(mktemp)"
+          trap 'rm -f "$SYNC_OUTPUT_FILE"' EXIT
+
+          python3 scripts/sync_homebrew_tap_cask.py \
+            --repository "$TAP_REPO" \
+            --version "$VERSION" \
+            --sha256 "$SHA256" \
+            --staging-suffix "$GITHUB_RUN_ID" \
+            --github-output "$SYNC_OUTPUT_FILE"
+
+          COMMIT_CREATED="$(grep '^commit_created=' "$SYNC_OUTPUT_FILE" | cut -d= -f2-)"
+          TARGET_BRANCH="$(grep '^target_branch=' "$SYNC_OUTPUT_FILE" | cut -d= -f2-)"
+          COMMIT_SHA="$(grep '^commit_sha=' "$SYNC_OUTPUT_FILE" | cut -d= -f2-)"
+
+          if [ "$COMMIT_CREATED" != "true" ]; then
+            {
+              echo "### Homebrew Tap 동기화 결과"
+              echo "- \`${TAP_REPO}\` Cask가 이미 \`v${VERSION}\`(\`${SHA256}\`) 상태입니다."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/coralstay/homebrew-tap.git" /tmp/homebrew-tap
-          python3 - <<'PY'
-          import os
-          import re
-          from pathlib import Path
+          PR_TITLE="chore(cask): bump enclave-ssh-queue to v${VERSION}"
+          PR_BODY="$(printf '%s\n' \
+            "자동 릴리스 워크플로(\`${SOURCE_REPO}@${TAG}\`)에서 생성된 GitHub 서버 서명(Verified) Cask 갱신 풀 리퀘스트입니다." \
+            "" \
+            "- 대상 버전: \`${VERSION}\`" \
+            "- 아카이브 SHA-256: \`${SHA256}\`" \
+            "- 서명 커밋 SHA: \`${COMMIT_SHA}\`" \
+            "- 규칙셋(\`coralstay-main-standard\`) 우회 없이 \`audit-casks\` 통과 후 자동 스쿼시 병합되도록 설정되었습니다.")"
 
-          version = os.environ["VERSION"]
-          sha256 = os.environ["SHA256"]
-          cask = Path("/tmp/homebrew-tap/Casks/enclave-ssh-queue.rb")
-          text = cask.read_text(encoding="utf-8")
-          text = re.sub(r'^(\s*version\s+)"[^"]+"', rf'\1"{version}"', text, count=1, flags=re.M)
-          text = re.sub(r'^(\s*sha256\s+)"[^"]+"', rf'\1"{sha256}"', text, count=1, flags=re.M)
-          cask.write_text(text, encoding="utf-8")
-          PY
-
-          git -C /tmp/homebrew-tap config user.name "github-actions[bot]"
-          git -C /tmp/homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git -C /tmp/homebrew-tap diff --quiet; then
-            echo "Homebrew Tap Cask is already up to date."
+          EXISTING_PR="$(gh pr list --repo "$TAP_REPO" --head "$TARGET_BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -z "$EXISTING_PR" ]; then
+            PR_URL="$(gh pr create \
+              --repo "$TAP_REPO" \
+              --base main \
+              --head "$TARGET_BRANCH" \
+              --title "$PR_TITLE" \
+              --body "$PR_BODY")"
           else
-            git -C /tmp/homebrew-tap commit -am "chore(cask): bump enclave-ssh-queue to ${VERSION}"
-            git -C /tmp/homebrew-tap push origin main
+            gh pr edit "$EXISTING_PR" \
+              --repo "$TAP_REPO" \
+              --title "$PR_TITLE" \
+              --body "$PR_BODY"
+            PR_URL="https://github.com/${TAP_REPO}/pull/${EXISTING_PR}"
           fi
+
+          PR_NUMBER="$(gh pr list --repo "$TAP_REPO" --head "$TARGET_BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$PR_NUMBER" ]; then
+            gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --auto --squash --delete-branch \
+              || echo "::notice::auto-merge 활성화 생략(이미 활성화되었거나 저장소 설정 확인 필요)."
+          fi
+
+          {
+            echo "### Homebrew Tap 동기화 결과"
+            echo "- 서명 커밋 풀 리퀘스트: ${PR_URL}"
+            echo "- 브랜치: \`${TARGET_BRANCH}\` (\`${COMMIT_SHA}\`)"
+            echo "- \`audit-casks\` 통과 후 자동 스쿼시 병합 예정"
+          } >> "$GITHUB_STEP_SUMMARY"
