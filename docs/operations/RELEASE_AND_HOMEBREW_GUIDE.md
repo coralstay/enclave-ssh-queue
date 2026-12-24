@@ -1,11 +1,11 @@
 ---
 title: RELEASE_AND_HOMEBREW_GUIDE
 description: enclave-ssh-queue 2단계 무인 릴리스(SLSA 출처 증명·SPDX SBOM) 및 coralstay/homebrew-tap 배포·검증 운영 가이드
-authors: [coralstay]
+authors: [coralstay, ai-antigravity]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-17'
-updated_date: '2026-12-17'
+updated_date: '2026-12-24'
 ---
 <!--
 [왜] 로컬 macOS 네이티브 앱의 빌드·테스트·강화 런타임 서명·출처 증명·Homebrew Tap 배포를 재현 가능한 자동화 파이프라인으로 고정한다.
@@ -21,8 +21,8 @@ updated_date: '2026-12-17'
 | 단계 | 워크플로 | 트리거 | 자동 실행 항목 |
 | :--- | :--- | :--- | :--- |
 | **1단계 · 지속적 통합** | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | `main` 푸시 · 풀 리퀘스트 | `macos-15` 러너에서 `swift test`(12종 단위·실제 OpenSSH 종단간), `swift build -c release`, `--version`/`--help` 계약 검증 |
-| **2단계 · 무인 릴리스** | [`.github/workflows/release.yml`](../../.github/workflows/release.yml) | `v*` 태그 푸시 · `workflow_dispatch` | ① 태그와 바이너리 버전 일치 검증(Fail-Closed) ② `swift test` ③ `make app`(강화 런타임 `codesign --options runtime`) ④ `ditto` `.zip` 패키징 ⑤ `SPDX 2.3` 자재 명세서 ⑥ `SHA256SUMS.txt` ⑦ `actions/attest-build-provenance@v2`(`SLSA v1` 출처 증명) ⑧ GitHub Release 발행 ⑨ `HOMEBREW_TAP_TOKEN` 설정 시 `coralstay/homebrew-tap` Cask 자동 갱신 |
-| **탭 품질 감사** | [`coralstay/homebrew-tap/.github/workflows/ci.yml`](https://github.com/coralstay/homebrew-tap/blob/main/.github/workflows/ci.yml) | 탭 저장소 푸시 · 풀 리퀘스트 | `ruby -c`, `brew style coralstay/tap`, `brew audit --cask coralstay/tap/enclave-ssh-queue` |
+| **2단계 · 무인 릴리스** | [`.github/workflows/release.yml`](../../.github/workflows/release.yml) | `v*` 태그 푸시 · `workflow_dispatch` | ① 태그와 바이너리 버전 일치 검증(Fail-Closed) ② `swift test` ③ `make app`(강화 런타임 `codesign --options runtime`) ④ `ditto` `.zip` 패키징 ⑤ `SPDX 2.3` 자재 명세서 ⑥ `SHA256SUMS.txt` ⑦ `actions/attest-build-provenance@v4`(`SLSA v1` 출처 증명) ⑧ GitHub Release 발행 ⑨ `PR_APP_CLIENT_ID`·`PR_APP_PRIVATE_KEY` 설정 시 `coralstay/homebrew-tap` 서명(`Verified`) 풀 리퀘스트 생성 및 `audit-casks` 통과 후 자동 스쿼시 병합 |
+| **탭 품질 감사** | [`coralstay/homebrew-tap/.github/workflows/ci.yml`](https://github.com/coralstay/homebrew-tap/blob/main/.github/workflows/ci.yml) | 탭 저장소 푸시 · 풀 리퀘스트 | `ubuntu-latest` 러너에서 `ruby -c`, `brew style coralstay/tap`, `brew audit --cask --os=sonoma --arch=arm coralstay/tap/enclave-ssh-queue` 실행 (`coralstay-main-standard` 규칙셋 필수 게이트) |
 
 ---
 
@@ -45,7 +45,7 @@ updated_date: '2026-12-17'
    git push origin main vX.Y.Z
    ```
 4. `release.yml` 실행 완료 후 GitHub Release 자산(`EnclaveSSHQueue-X.Y.Z-macos-arm64.zip`, `enclave-ssh-queue-X.Y.Z.spdx.json`, `SHA256SUMS.txt`)과 빌드 출처 증명을 확인합니다.
-5. `HOMEBREW_TAP_TOKEN` 비밀 변수가 미설정 상태라면 출력된 `SHA-256`으로 `coralstay/homebrew-tap/Casks/enclave-ssh-queue.rb`의 `version`과 `sha256`을 갱신합니다.
+5. `PR_APP_CLIENT_ID` 변수와 `PR_APP_PRIVATE_KEY` 비밀이 설정되어 있고 GitHub App(`coralstay-weekly-pr-bot`)에 `coralstay/homebrew-tap` 권한(`Contents: Read & write`, `Pull requests: Read & write`)이 부여되어 있으면, `scripts/sync_homebrew_tap_cask.py`가 GraphQL `createCommitOnBranch`로 서명(`Verified`) 커밋 풀 리퀘스트를 열고 `audit-casks` 통과 즉시 자동 스쿼시 병합합니다. 미설정 상태라면 출력된 `SHA-256`으로 수동 풀 리퀘스트를 열어 갱신합니다.
 
 ---
 
