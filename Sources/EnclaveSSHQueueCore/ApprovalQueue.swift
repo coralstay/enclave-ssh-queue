@@ -5,20 +5,23 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] 다중 SSH 서명 요청이 몰릴 때 Touch ID 자동 팝업 교착을 원천 차단하고, 사람 키는 아웃박스 적재 후
 //   토글 ON + 마우스 클릭으로 정확히 1회만 서명하며, AI 키는 대기열 블로킹 없이 즉시 서명하되 감사 원장을 남겨야 한다.
-// [동작] OutboxStore(SQLite WAL)와 연동해 사전 연결 게이트·PID 바인딩 단일 사용 티켓·자동/수동 서명 적재 경로를 조정한다.
-// [확인] Tests/EnclaveSSHQueueCoreTests에서 동시 다중 요청, 중복 클릭 단일 서명, AI 자동 서명, 이탈 멱등성, 재시작 복구를 검증한다.
-// [한계] 동시 수동 대기 요청 상한 64건, UI 표시 최근 감사 이력 100건으로 메모리를 고정한다.
+// [동작] OutboxStore(SQLite WAL)와 연동해 사전 연결 게이트·PID 바인딩 단일 사용 티켓·자동/수동 서명 적재·
+//   일별/전체 감사 이력 조회 및 주기·수동 만료 정리를 조정한다.
+// [확인] Tests/EnclaveSSHQueueCoreTests에서 동시 다중 요청, 중복 클릭 단일 서명, AI 자동 서명, 일별/전체 감사 로그 및 만료 정리를 검증한다.
+// [한계] 동시 수동 대기 요청 상한 64건으로 메모리를 고정하며, 감사 이력은 outbox.db에 누적하고 보존 기간 초과분을 주기 정리한다.
 
 import Foundation
 
 public actor ApprovalQueueCoordinator {
     public static let defaultMaxPendingRequests = 64
-    public static let defaultMaxHistoryEntries = 100
+    public static let defaultMaxHistoryEntries = 0
+    public static let defaultAuditRetentionDays = OutboxStore.defaultAuditRetentionDays
     public static let defaultGateGrantTTLSeconds: TimeInterval = 30.0
+    internal static let maxTrackedResolvedIDs = 1_024
 
     internal enum EntryDelivery {
         case sshSign(payload: Data, continuation: CheckedContinuation<SSHAgentResponse, Never>)
@@ -59,7 +62,9 @@ public actor ApprovalQueueCoordinator {
     internal let outboxStore: OutboxStore?
     internal let maxPendingRequests: Int
     internal let maxHistoryEntries: Int
+    internal let auditRetentionDays: Int
     internal let gateGrantTTLSeconds: TimeInterval
+    internal let calendar: Calendar
     internal let clock: @Sendable () -> Date
     internal let resolveITermTitles: Bool
     /// Dedicated serial queue so blocking Secure Enclave IPC never stalls Swift's cooperative pool.
@@ -77,6 +82,8 @@ public actor ApprovalQueueCoordinator {
     internal var resolvedIDsOrder: [UUID] = []
     internal var resolvedIDsSet: Set<UUID> = []
     internal var history: [AuditLogEntry] = []
+    internal var totalHistoryCount: Int = 0
+    internal var loadedHistoryDayStart: Date
     internal var observers: [UUID: @Sendable (QueueSnapshot) -> Void] = [:]
 
     public init(
@@ -85,8 +92,10 @@ public actor ApprovalQueueCoordinator {
         outboxStore: OutboxStore? = nil,
         maxPendingRequests: Int = ApprovalQueueCoordinator.defaultMaxPendingRequests,
         maxHistoryEntries: Int = ApprovalQueueCoordinator.defaultMaxHistoryEntries,
+        auditRetentionDays: Int = ApprovalQueueCoordinator.defaultAuditRetentionDays,
         gateGrantTTLSeconds: TimeInterval = ApprovalQueueCoordinator.defaultGateGrantTTLSeconds,
         resolveITermTitles: Bool = true,
+        calendar: Calendar = .current,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.signer = signer
@@ -94,15 +103,30 @@ public actor ApprovalQueueCoordinator {
         self.outboxStore = outboxStore
         self.maxPendingRequests = maxPendingRequests
         self.maxHistoryEntries = maxHistoryEntries
+        self.auditRetentionDays = max(0, auditRetentionDays)
         self.gateGrantTTLSeconds = max(1.0, gateGrantTTLSeconds)
-        self.resolveITermTitles = resolveITermTitles
+        self.calendar = calendar
         self.clock = clock
+        self.resolveITermTitles = resolveITermTitles
+
+        let initialNow = clock()
+        let todayWindow = AuditLogCalendarWindow.dayBounds(containing: initialNow, calendar: calendar)
+        self.loadedHistoryDayStart = todayWindow.startInclusive
 
         if let outboxStore {
-            _ = try? outboxStore.recoverOrphansOnStartup(now: clock())
-            if let persisted = try? outboxStore.fetchRecentCompleted(limit: maxHistoryEntries) {
-                self.history = persisted.map { AuditLogEntry.from(record: $0) }
+            _ = try? outboxStore.recoverOrphansOnStartup(now: initialNow)
+            if self.auditRetentionDays > 0 {
+                let cutoffDate = initialNow.addingTimeInterval(-TimeInterval(self.auditRetentionDays) * 86_400)
+                _ = try? outboxStore.pruneCompleted(olderThan: cutoffDate)
             }
+            if let todayRecords = try? outboxStore.fetchCompleted(
+                from: todayWindow.startInclusive,
+                to: todayWindow.endExclusive
+            ) {
+                self.history = todayRecords.map { AuditLogEntry.from(record: $0) }
+            }
+            let fallbackHistoryCount = self.history.count
+            self.totalHistoryCount = (try? outboxStore.countCompleted()) ?? fallbackHistoryCount
         }
     }
 
@@ -127,13 +151,134 @@ public actor ApprovalQueueCoordinator {
     }
 
     public func snapshot() async -> QueueSnapshot {
-        sweepExpiredGateGrants(at: clock())
+        let now = clock()
+        sweepExpiredGateGrants(at: now)
+        refreshTodayHistoryIfDayChanged(at: now)
         let unlockState = await unlockSession.state()
         return QueueSnapshot(
             pending: queue.map(\.request),
             recentHistory: history,
+            totalHistoryCount: totalHistoryCount,
             unlockState: unlockState
         )
+    }
+
+    public func historyEntries(forDay dayDate: Date) -> [AuditLogEntry] {
+        let dayWindow = AuditLogCalendarWindow.dayBounds(containing: dayDate, calendar: calendar)
+        if let outboxStore {
+            let records = (try? outboxStore.fetchCompleted(
+                from: dayWindow.startInclusive,
+                to: dayWindow.endExclusive
+            )) ?? []
+            return records.map { AuditLogEntry.from(record: $0) }
+        }
+        return history.filter {
+            $0.timestamp >= dayWindow.startInclusive && $0.timestamp < dayWindow.endExclusive
+        }
+    }
+
+    public func allHistoryEntries() -> [AuditLogEntry] {
+        if let outboxStore {
+            let records = (try? outboxStore.fetchAllCompleted()) ?? []
+            return records.map { AuditLogEntry.from(record: $0) }
+        }
+        return history
+    }
+
+    public func pruneCompletedHistory(olderThanDays retentionDays: Int) async -> Result<Int, ApprovalError> {
+        let unlockState = await unlockSession.state()
+        guard QueueActionPolicy.evaluate(action: .pruneHistory, unlockState: unlockState).isAllowed else {
+            return .failure(.sessionLocked)
+        }
+        let effectiveDays = max(1, retentionDays)
+        let now = clock()
+        let cutoffDate = now.addingTimeInterval(-TimeInterval(effectiveDays) * 86_400)
+        let deletedCount: Int
+        if let outboxStore {
+            do {
+                deletedCount = try outboxStore.pruneCompleted(olderThan: cutoffDate)
+            } catch {
+                return .failure(.signingFailed(error.localizedDescription))
+            }
+            reloadTodayHistoryAndCount(at: now)
+        } else {
+            let previousCount = history.count
+            history.removeAll { $0.timestamp < cutoffDate }
+            deletedCount = previousCount - history.count
+            totalHistoryCount = history.count
+        }
+        await notifyObservers()
+        return .success(deletedCount)
+    }
+
+    public func deleteAllCompletedHistory() async -> Result<Int, ApprovalError> {
+        let unlockState = await unlockSession.state()
+        guard QueueActionPolicy.evaluate(action: .deleteAllHistory, unlockState: unlockState).isAllowed else {
+            return .failure(.sessionLocked)
+        }
+        let now = clock()
+        let deletedCount: Int
+        if let outboxStore {
+            do {
+                deletedCount = try outboxStore.deleteAllCompleted()
+            } catch {
+                return .failure(.signingFailed(error.localizedDescription))
+            }
+            reloadTodayHistoryAndCount(at: now)
+        } else {
+            deletedCount = history.count
+            history.removeAll()
+            totalHistoryCount = 0
+        }
+        await notifyObservers()
+        return .success(deletedCount)
+    }
+
+    @discardableResult
+    public func runPeriodicAuditRetentionSweep(retentionDays: Int? = nil) async -> Int {
+        let effectiveDays = retentionDays ?? auditRetentionDays
+        guard effectiveDays > 0 else { return 0 }
+        let now = clock()
+        let cutoffDate = now.addingTimeInterval(-TimeInterval(effectiveDays) * 86_400)
+        let deletedCount: Int
+        if let outboxStore {
+            deletedCount = (try? outboxStore.pruneCompleted(olderThan: cutoffDate)) ?? 0
+            reloadTodayHistoryAndCount(at: now)
+        } else {
+            let previousCount = history.count
+            history.removeAll { $0.timestamp < cutoffDate }
+            deletedCount = previousCount - history.count
+            totalHistoryCount = history.count
+        }
+        if deletedCount > 0 {
+            await notifyObservers()
+        }
+        return deletedCount
+    }
+
+    internal func refreshTodayHistoryIfDayChanged(at now: Date) {
+        guard outboxStore != nil else { return }
+        let todayWindow = AuditLogCalendarWindow.dayBounds(containing: now, calendar: calendar)
+        if todayWindow.startInclusive != loadedHistoryDayStart {
+            reloadTodayHistoryAndCount(at: now)
+        }
+    }
+
+    internal func reloadTodayHistoryAndCount(at now: Date) {
+        let todayWindow = AuditLogCalendarWindow.dayBounds(containing: now, calendar: calendar)
+        loadedHistoryDayStart = todayWindow.startInclusive
+        guard let outboxStore else {
+            totalHistoryCount = history.count
+            return
+        }
+        if let todayRecords = try? outboxStore.fetchCompleted(
+            from: todayWindow.startInclusive,
+            to: todayWindow.endExclusive
+        ) {
+            history = todayRecords.map { AuditLogEntry.from(record: $0) }
+        }
+        let fallbackHistoryCount = history.count
+        totalHistoryCount = (try? outboxStore.countCompleted()) ?? fallbackHistoryCount
     }
 
     /// Enables indefinite manual-toggle approval mode (1x Touch ID).

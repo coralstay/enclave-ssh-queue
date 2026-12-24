@@ -5,12 +5,13 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
-// [왜] OutboxStore의 읽기 쿼리, 메타데이터 갱신, pending-summary.md/json 스냅샷 기록을
+// [왜] OutboxStore의 읽기 쿼리, 일별/전체 감사 이력 조회, 주기·수동 만료 정리, pending-summary.md/json 스냅샷 기록을
 //   스키마 초기화 및 트랜잭션 상태 머신과 분리해 쿼리 중복을 없애고 가독성을 높인다.
-// [동작] 공통 SELECT 열 목록으로 단건·대기·완료·전체 레코드를 조회하고 0600 원자 교체로 요약 파일을 쓴다.
-// [확인] Tests/EnclaveSSHQueueCoreTests의 아웃박스 조회·스냅샷 무평문 저장 테스트로 검증한다.
+// [동작] 공통 SELECT 열 목록으로 단건·대기·일별·전체 완료 레코드를 조회하고, 진행 중(ENQUEUED/SIGNING) 행을 보호하며
+//   만료/완료 이력 삭제와 0600 원자 스냅샷 출력을 수행한다.
+// [확인] Tests/EnclaveSSHQueueCoreTests의 아웃박스 조회·일별 범위·주기/수동 정리·무평문 저장 테스트로 검증한다.
 // [한계] 인메모리 DB(:memory:)에서는 디스크 스냅샷 파일(pending-summary.*)을 기록하지 않는다.
 
 import Darwin
@@ -18,6 +19,9 @@ import Foundation
 import SQLite3
 
 extension OutboxStore {
+    public static let defaultAuditRetentionDays = 90
+    public static let manualPrunePresetDays = 30
+
     private static let selectColumnsSQL = """
         id, status, key_id, key_name, key_fingerprint, key_policy,
         summary_title, summary_detail, command_summary, working_directory,
@@ -164,6 +168,131 @@ extension OutboxStore {
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int(statement, 1, Int32(max(1, limit)))
         return collectRows(from: statement)
+    }
+
+    /// Counts all completed audit records (excludes active ENQUEUED/SIGNING rows).
+    public func countCompleted() throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let sql = """
+        SELECT COUNT(*)
+        FROM outbox_requests
+        WHERE status NOT IN (?, ?);
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw lastErrorLocked("countCompleted prepare")
+        }
+        defer { sqlite3_finalize(statement) }
+        bindText(statement, 1, OutboxStatus.enqueued.rawValue)
+        bindText(statement, 2, OutboxStatus.signing.rawValue)
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            throw lastErrorLocked("countCompleted step")
+        }
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
+    /// Fetches all completed audit records within `[startInclusive, endExclusive)` without a hard row ceiling.
+    public func fetchCompleted(from startInclusive: Date, to endExclusive: Date) throws -> [OutboxRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        let sql = """
+        SELECT \(Self.selectColumnsSQL)
+        FROM outbox_requests
+        WHERE status NOT IN (?, ?)
+          AND updated_at >= ?
+          AND updated_at < ?
+        ORDER BY updated_at DESC, id DESC;
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw lastErrorLocked("fetchCompleted(range) prepare")
+        }
+        defer { sqlite3_finalize(statement) }
+        bindText(statement, 1, OutboxStatus.enqueued.rawValue)
+        bindText(statement, 2, OutboxStatus.signing.rawValue)
+        sqlite3_bind_double(statement, 3, startInclusive.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 4, endExclusive.timeIntervalSince1970)
+        return collectRows(from: statement)
+    }
+
+    /// Fetches all accumulated completed audit records ordered newest-first without a hard row ceiling.
+    public func fetchAllCompleted() throws -> [OutboxRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        let sql = """
+        SELECT \(Self.selectColumnsSQL)
+        FROM outbox_requests
+        WHERE status NOT IN (?, ?)
+        ORDER BY updated_at DESC, id DESC;
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw lastErrorLocked("fetchAllCompleted prepare")
+        }
+        defer { sqlite3_finalize(statement) }
+        bindText(statement, 1, OutboxStatus.enqueued.rawValue)
+        bindText(statement, 2, OutboxStatus.signing.rawValue)
+        return collectRows(from: statement)
+    }
+
+    /// Deletes completed audit rows strictly older than `cutoffDate`. Never deletes active ENQUEUED/SIGNING rows.
+    @discardableResult
+    public func pruneCompleted(olderThan cutoffDate: Date) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let deletedCount = try withImmediateTransactionLocked {
+            let sql = """
+            DELETE FROM outbox_requests
+            WHERE status NOT IN (?, ?)
+              AND updated_at < ?;
+            """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+                throw lastErrorLocked("pruneCompleted prepare")
+            }
+            defer { sqlite3_finalize(statement) }
+            bindText(statement, 1, OutboxStatus.enqueued.rawValue)
+            bindText(statement, 2, OutboxStatus.signing.rawValue)
+            sqlite3_bind_double(statement, 3, cutoffDate.timeIntervalSince1970)
+            guard sqlite3_step(statement) == SQLITE_DONE else {
+                throw lastErrorLocked("pruneCompleted step")
+            }
+            return Int(sqlite3_changes(db))
+        }
+        if deletedCount > 0 && databasePath != ":memory:" {
+            _ = try? execSQLLocked("PRAGMA wal_checkpoint(TRUNCATE);")
+        }
+        return deletedCount
+    }
+
+    /// Deletes all completed audit rows while strictly preserving active ENQUEUED/SIGNING rows.
+    @discardableResult
+    public func deleteAllCompleted() throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let deletedCount = try withImmediateTransactionLocked {
+            let sql = """
+            DELETE FROM outbox_requests
+            WHERE status NOT IN (?, ?);
+            """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+                throw lastErrorLocked("deleteAllCompleted prepare")
+            }
+            defer { sqlite3_finalize(statement) }
+            bindText(statement, 1, OutboxStatus.enqueued.rawValue)
+            bindText(statement, 2, OutboxStatus.signing.rawValue)
+            guard sqlite3_step(statement) == SQLITE_DONE else {
+                throw lastErrorLocked("deleteAllCompleted step")
+            }
+            return Int(sqlite3_changes(db))
+        }
+        if deletedCount > 0 && databasePath != ":memory:" {
+            _ = try? execSQLLocked("PRAGMA wal_checkpoint(TRUNCATE);")
+            _ = try? execSQLLocked("VACUUM;")
+        }
+        return deletedCount
     }
 
     /// Writes atomic 0600 `pending-summary.md` and `pending-summary.json` alongside `outbox.db`
