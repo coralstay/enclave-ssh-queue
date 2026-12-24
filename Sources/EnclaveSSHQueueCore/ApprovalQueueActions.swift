@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] 승인·거절·일괄 처리·클라이언트 이탈 취소·하드웨어 서명 및 감사 원장 기록 로직을
 //   ApprovalQueueCoordinator의 적재 코어와 메타데이터 보강 로직에서 분리해 유지보수성을 높인다.
@@ -184,7 +184,7 @@ extension ApprovalQueueCoordinator {
         preCancelledIDs.remove(id)
         if resolvedIDsSet.insert(id).inserted {
             resolvedIDsOrder.append(id)
-            if resolvedIDsOrder.count > maxHistoryEntries * 4 {
+            if resolvedIDsOrder.count > Self.maxTrackedResolvedIDs {
                 let evictedID = resolvedIDsOrder.removeFirst()
                 resolvedIDsSet.remove(evictedID)
             }
@@ -241,9 +241,20 @@ extension ApprovalQueueCoordinator {
             sessionLinkURL: request.sessionLinkURL,
             blastRadiusSummary: request.blastRadius.summaryLine
         )
-        history.insert(item, at: 0)
-        if history.count > maxHistoryEntries {
-            history.removeLast(history.count - maxHistoryEntries)
+        refreshTodayHistoryIfDayChanged(at: now)
+        if outboxStore != nil {
+            let todayWindow = AuditLogCalendarWindow.dayBounds(containing: now, calendar: calendar)
+            if item.timestamp >= todayWindow.startInclusive && item.timestamp < todayWindow.endExclusive {
+                history.insert(item, at: 0)
+            }
+            let incrementedTotalCount = totalHistoryCount + 1
+            totalHistoryCount = (try? outboxStore?.countCompleted()) ?? incrementedTotalCount
+        } else {
+            history.insert(item, at: 0)
+            if maxHistoryEntries > 0 && history.count > maxHistoryEntries {
+                history.removeLast(history.count - maxHistoryEntries)
+            }
+            totalHistoryCount = history.count
         }
     }
 

@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] main.swift에 섞여 있던 CLI 도움말, 옵션 파싱, 경로 해석, ANSI 이스케이프 제거 유틸리티를
 //   서브커맨드 실행 로직과 분리해 진입점 가독성을 높인다.
@@ -61,7 +61,8 @@ internal func printHelp() {
       -V, --version        버전 출력
 
     serve 옵션:
-      --open-window        시작 직후 메뉴바 아웃박스 팝오버를 자동으로 엽니다.
+      --open-window                  시작 직후 메뉴바 아웃박스 팝오버를 자동으로 엽니다.
+      --audit-retention-days <일수>  만료 완료 감사 로그 주기 자동 정리 보존 일수 (기본: 90, 0 = 자동 삭제 비활성화)
 
     autostart 사용법:
       enclave-ssh-queue autostart install    로그인 시 자동 실행(KeepAlive) 등록 및 즉시 기동
@@ -97,9 +98,15 @@ internal func printHelp() {
       --from <기존이름>    이름을 바꿀 기존 키 이름 또는 UUID
       --to <새이름>        새 키 이름 (예: human-auth-github, human-sign-git, ai-sign-antigravity)
 
-    outbox 옵션:
-      --limit <개수>       조회할 최근 레코드 개수 (기본: 20)
-      --pending            현재 승인 대기(ENQUEUED/SIGNING) 중인 요청만 한줄 사유·링크와 함께 출력
+    outbox 사용법 및 옵션:
+      enclave-ssh-queue outbox [--limit <개수> | --all | --date <YYYY-MM-DD>] [--pending] [--json]
+      enclave-ssh-queue outbox prune (--older-than-days <일수> | --all-completed) [--json]
+      --limit <개수>            조회할 최근 레코드 개수 (기본: 20)
+      --all                     누적된 완료 감사 기록 전체 조회 (100건 상한 없음)
+      --date <YYYY-MM-DD>       지정한 날짜(로컬 기준 하루 단위)의 완료 감사 기록 전체 조회
+      --pending                 현재 승인 대기(ENQUEUED/SIGNING) 중인 요청만 한줄 사유·링크와 함께 출력
+      --older-than-days <일수>  지정 일수보다 오래된 완료 감사 기록 삭제 (진행 중인 대기 요청 보호)
+      --all-completed           누적된 완료 감사 기록 전체 삭제 (진행 중인 대기 요청 보호)
     """
     print(text)
 }
@@ -131,13 +138,13 @@ private func parseSubcommandOptions(command: String, tokens: [String]) -> Result
         "--data-dir", "--socket", "--name", "--policy", "--limit",
         "--config", "--agents", "--human-signing-policy", "--human-signers-file",
         "--repo", "--max-files", "--max-refs", "--depth", "--work", "--viewer",
-        "--from", "--to",
+        "--from", "--to", "--audit-retention-days", "--date", "--older-than-days",
     ]
     let boolFlags: Set<String> = [
         "--json", "--no-biometry", "--open-window", "--pending",
         "--dry-run", "--force", "--register-github", "-h", "--help",
         "--staged", "--unpushed", "--head", "--fail-on-large",
-        "--plan-split", "--ref", "--stdout",
+        "--plan-split", "--ref", "--stdout", "--all", "--all-completed",
     ]
 
     var positional: [String] = []

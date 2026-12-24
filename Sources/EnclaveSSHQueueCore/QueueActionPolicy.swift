@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] Touch ID 승인 토글이 OFF일 때 승인·거절을 모두 차단하고 읽기 전용 리프레시만 허용하며,
 //   Touch ID 인증 시트 도중 창이 닫혀도 토글이 잠기지 않고 화면 잠금 시 즉시 잠기는 불변식을 AppKit 없이 단위 테스트해야 한다.
@@ -21,8 +21,11 @@ public enum OutboxUserAction: Equatable, Sendable, CaseIterable {
     case requestSplit
     case approveAll
     case rejectAll
+    case pruneHistory
+    case deleteAllHistory
     case refresh
     case inspectDiff
+    case viewAllHistory
 }
 
 public enum ActionGateVerdict: Equatable, Sendable {
@@ -59,14 +62,14 @@ public enum QueueActionPolicy {
         isRefreshing: Bool = false
     ) -> ActionGateVerdict {
         switch action {
-        case .inspectDiff:
-            // Read-only immutable Diff/file inspection is ALWAYS allowed even while Touch ID toggle is OFF or refreshing.
+        case .inspectDiff, .viewAllHistory:
+            // Read-only immutable Diff/file and full audit log inspection are ALWAYS allowed even while Touch ID toggle is OFF or refreshing.
             return .allowed
 
         case .refresh:
             return isRefreshing ? .blocked(reason: refreshingGuidance) : .allowed
 
-        case .approve, .reject, .requestSplit, .approveAll, .rejectAll:
+        case .approve, .reject, .requestSplit, .approveAll, .rejectAll, .pruneHistory, .deleteAllHistory:
             if unlockState.isAuthenticating {
                 return .blocked(reason: authenticatingGuidance)
             }
@@ -79,13 +82,17 @@ public enum QueueActionPolicy {
 
     /// Determines whether closing the menu bar popover should lock the Touch ID toggle.
     /// Never locks while the macOS Touch ID sheet is actively stealing focus (`isAuthenticating == true`)
-    /// or while focus moves to the app's own Diff Inspector panel (`isInspectingInternalDiffWindow == true`).
+    /// or while focus moves to the app's own Diff/History inspector window.
     public static func shouldAutoLockOnPopoverClose(
         unlockState: UnlockSessionState,
         lockOnClose: Bool,
-        isInspectingInternalDiffWindow: Bool = false
+        isInspectingInternalDiffWindow: Bool = false,
+        isInspectingInternalHistoryWindow: Bool = false
     ) -> Bool {
-        guard !unlockState.isAuthenticating, !isInspectingInternalDiffWindow else { return false }
+        guard !unlockState.isAuthenticating,
+              !isInspectingInternalDiffWindow,
+              !isInspectingInternalHistoryWindow
+        else { return false }
         return lockOnClose && unlockState.isUnlocked
     }
 

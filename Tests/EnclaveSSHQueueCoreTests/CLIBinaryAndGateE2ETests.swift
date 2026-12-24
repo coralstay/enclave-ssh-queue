@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] 코어 라이브러리 단위 테스트만으로는 main.swift 인자 파싱·ssh-gate의 POSIX execv 동일 PID 유지·
 //   실제 gate.sock -> agent.sock 2-프로세스 단일 티켓 왕복·blast 종료 코드 계약을 보장할 수 없다.
@@ -68,7 +68,7 @@ struct CLIBinaryAndGateE2ETests {
         if let cwd { proc.currentDirectoryURL = cwd }
         var env = ProcessInfo.processInfo.environment
         env["NO_COLOR"] = "1"
-        for (k, v) in envOverrides { env[k] = v }
+        for (key, value) in envOverrides { env[key] = value }
         proc.environment = env
 
         let outPipe = Pipe()
@@ -76,11 +76,62 @@ struct CLIBinaryAndGateE2ETests {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
         try proc.run()
-        proc.waitUntilExit()
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
 
-        let stdout = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let stderr = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        return (proc.terminationStatus, stdout, stderr)
+        let outFD = outPipe.fileHandleForReading.fileDescriptor
+        let errFD = errPipe.fileHandleForReading.fileDescriptor
+        _ = fcntl(outFD, F_SETFL, fcntl(outFD, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(errFD, F_SETFL, fcntl(errFD, F_GETFL) | O_NONBLOCK)
+
+        var stdoutData = Data()
+        var stderrData = Data()
+        var isOutOpen = true
+        var isErrOpen = true
+        var readBuffer = [UInt8](repeating: 0, count: 65_536)
+
+        while isOutOpen || isErrOpen {
+            var pollFDs: [pollfd] = []
+            if isOutOpen { pollFDs.append(pollfd(fd: outFD, events: Int16(POLLIN | POLLHUP), revents: 0)) }
+            if isErrOpen { pollFDs.append(pollfd(fd: errFD, events: Int16(POLLIN | POLLHUP), revents: 0)) }
+            let readyCount = pollFDs.withUnsafeMutableBufferPointer { bufferPointer in
+                poll(bufferPointer.baseAddress, nfds_t(bufferPointer.count), 500)
+            }
+            if readyCount < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if readyCount == 0 { continue }
+            for entry in pollFDs where entry.revents != 0 {
+                while true {
+                    let bytesRead = read(entry.fd, &readBuffer, readBuffer.count)
+                    if bytesRead > 0 {
+                        if entry.fd == outFD {
+                            stdoutData.append(contentsOf: readBuffer[0 ..< bytesRead])
+                        } else {
+                            stderrData.append(contentsOf: readBuffer[0 ..< bytesRead])
+                        }
+                    } else if bytesRead == 0 {
+                        if entry.fd == outFD { isOutOpen = false } else { isErrOpen = false }
+                        break
+                    } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        if entry.fd == outFD { isOutOpen = false } else { isErrOpen = false }
+                        break
+                    }
+                }
+            }
+        }
+
+        proc.waitUntilExit()
+        return (
+            proc.terminationStatus,
+            String(decoding: stdoutData, as: UTF8.self),
+            String(decoding: stderrData, as: UTF8.self)
+        )
     }
 
     @Test("Real compiled `enclave-ssh-queue ssh-gate` waits on gate.sock, execv preserves exact PID, and completes agent.sock signing in 1 approval")
@@ -693,5 +744,118 @@ struct CLIBinaryAndGateE2ETests {
         #expect((try Self.runBinary(binaryURL, args: ["diff", "ledger.py", "--repo", repo.path, "--viewer", "builtin"])).exitCode == 2)
         #expect((try Self.runBinary(binaryURL, args: ["diff", "ledger.py", "--repo", repo.path, "--viewer", "invalid"])).exitCode == 2)
         #expect((try Self.runBinary(binaryURL, args: ["diff"])).exitCode == 2)
+    }
+
+    @Test("Compiled CLI binary supports daily/all outbox history past 100 and outbox prune preserving active pending rows")
+    func compiledCLIOutboxDailyAllAndPruneEndToEnd() throws {
+        let binaryURL = try Self.locateBinary()
+        let tempDataDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-cli-outbox-prune-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDataDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDataDir) }
+
+        let databaseURL = OutboxStore.defaultDatabaseURL(baseDirectory: tempDataDir)
+        let outboxStore = try OutboxStore(databasePath: databaseURL.path)
+        let nowDate = Date()
+        let todayStart = Calendar.current.startOfDay(for: nowDate)
+        let todayDayString = AuditLogCalendarWindow.formatLocalDay(todayStart)
+        let yesterdayNoon = todayStart.addingTimeInterval(-12 * 3_600)
+        let fortyFiveDaysAgo = nowDate.addingTimeInterval(-45 * 86_400)
+        let dummyKeyID = UUID()
+
+        func makeRecord(status: OutboxStatus, timestamp: Date, summary: String) -> OutboxRecord {
+            OutboxRecord(
+                id: UUID(),
+                status: status,
+                keyId: dummyKeyID,
+                keyName: "human-auth-github",
+                keyFingerprint: "SHA256:testfingerprint",
+                keyPolicy: .toggleClick,
+                summaryTitle: "SSH 인증",
+                summaryDetail: summary,
+                commandSummary: "git push",
+                workingDirectory: "/tmp/repo",
+                sessionID: "cli-session",
+                terminalWindow: "iTerm2",
+                callerKind: "antigravity",
+                peerPID: 1001,
+                peerLabel: "ssh(1001)",
+                reasonSummary: summary,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            )
+        }
+
+        for itemIndex in 0 ..< 115 {
+            let entryDate = todayStart.addingTimeInterval(Double(itemIndex * 10 + 10))
+            try outboxStore.insert(makeRecord(status: .approved, timestamp: entryDate, summary: "today-\(itemIndex)"))
+        }
+        for itemIndex in 0 ..< 3 {
+            let entryDate = yesterdayNoon.addingTimeInterval(Double(itemIndex * 60))
+            try outboxStore.insert(makeRecord(status: .autoApproved, timestamp: entryDate, summary: "yesterday-\(itemIndex)"))
+        }
+        for itemIndex in 0 ..< 2 {
+            let entryDate = fortyFiveDaysAgo.addingTimeInterval(Double(itemIndex * 60))
+            try outboxStore.insert(makeRecord(status: .rejected, timestamp: entryDate, summary: "old-\(itemIndex)"))
+        }
+        try outboxStore.insert(makeRecord(status: .enqueued, timestamp: fortyFiveDaysAgo, summary: "active-pending"))
+
+        // 1) --date returns all 115 entries for today (no 100 cap)
+        let dailyResult = try Self.runBinary(
+            binaryURL,
+            args: ["outbox", "--data-dir", tempDataDir.path, "--date", todayDayString, "--json"]
+        )
+        #expect(dailyResult.exitCode == 0)
+        let dailyRaw = try JSONSerialization.jsonObject(with: Data(dailyResult.stdout.utf8))
+        let dailyRows = try #require(dailyRaw as? [[String: Any]])
+        #expect(dailyRows.count == 115)
+
+        // 2) --all returns all 120 completed entries (115 + 3 + 2), excluding active ENQUEUED
+        let allResult = try Self.runBinary(
+            binaryURL,
+            args: ["outbox", "--data-dir", tempDataDir.path, "--all", "--json"]
+        )
+        #expect(allResult.exitCode == 0)
+        let allRaw = try JSONSerialization.jsonObject(with: Data(allResult.stdout.utf8))
+        let allRows = try #require(allRaw as? [[String: Any]])
+        #expect(allRows.count == 120)
+
+        // 3) outbox prune --older-than-days 30 deletes only the 2 old completed rows
+        let prune30Result = try Self.runBinary(
+            binaryURL,
+            args: ["outbox", "prune", "--data-dir", tempDataDir.path, "--older-than-days", "30", "--json"]
+        )
+        #expect(prune30Result.exitCode == 0)
+        let prune30Raw = try JSONSerialization.jsonObject(with: Data(prune30Result.stdout.utf8))
+        let prune30JSON = try #require(prune30Raw as? [String: Any])
+        #expect((prune30JSON["deleted_count"] as? Int) == 2)
+        #expect((prune30JSON["remaining_completed_count"] as? Int) == 118)
+
+        // 4) outbox prune --all-completed deletes all remaining 118 completed rows while keeping active pending row
+        let pruneAllResult = try Self.runBinary(
+            binaryURL,
+            args: ["outbox", "prune", "--data-dir", tempDataDir.path, "--all-completed", "--json"]
+        )
+        #expect(pruneAllResult.exitCode == 0)
+        let pruneAllRaw = try JSONSerialization.jsonObject(with: Data(pruneAllResult.stdout.utf8))
+        let pruneAllJSON = try #require(pruneAllRaw as? [String: Any])
+        #expect((pruneAllJSON["deleted_count"] as? Int) == 118)
+        #expect((pruneAllJSON["remaining_completed_count"] as? Int) == 0)
+
+        let pendingResult = try Self.runBinary(
+            binaryURL,
+            args: ["outbox", "--data-dir", tempDataDir.path, "--pending", "--json"]
+        )
+        #expect(pendingResult.exitCode == 0)
+        let pendingRaw = try JSONSerialization.jsonObject(with: Data(pendingResult.stdout.utf8))
+        let pendingRows = try #require(pendingRaw as? [[String: Any]])
+        #expect(pendingRows.count == 1)
+
+        // 5) Argument validation errors exit 2
+        #expect((try Self.runBinary(binaryURL, args: ["outbox", "prune", "--data-dir", tempDataDir.path])).exitCode == 2)
+        #expect((try Self.runBinary(binaryURL, args: ["outbox", "prune", "--data-dir", tempDataDir.path, "--older-than-days", "0"])).exitCode == 2)
+        #expect((try Self.runBinary(binaryURL, args: ["outbox", "prune", "--data-dir", tempDataDir.path, "--older-than-days", "30", "--all-completed"])).exitCode == 2)
+        #expect((try Self.runBinary(binaryURL, args: ["outbox", "--data-dir", tempDataDir.path, "--date", "not-a-date"])).exitCode == 2)
+        #expect((try Self.runBinary(binaryURL, args: ["serve", "--audit-retention-days", "-1"])).exitCode == 2)
     }
 }

@@ -371,16 +371,92 @@ public struct AuditLogEntry: Identifiable, Equatable, Sendable {
 public struct QueueSnapshot: Equatable, Sendable {
     public let pending: [PendingSignRequest]
     public let recentHistory: [AuditLogEntry]
+    public let totalHistoryCount: Int
     public let unlockState: UnlockSessionState
 
     public init(
         pending: [PendingSignRequest],
         recentHistory: [AuditLogEntry],
+        totalHistoryCount: Int? = nil,
         unlockState: UnlockSessionState
     ) {
         self.pending = pending
         self.recentHistory = recentHistory
+        self.totalHistoryCount = totalHistoryCount ?? recentHistory.count
         self.unlockState = unlockState
+    }
+}
+
+public enum AuditRetentionParseError: Error, Equatable, LocalizedError, Sendable {
+    case invalidRetentionDays(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .invalidRetentionDays(rawValue):
+            return "감사 로그 보존 기간은 0 이상의 정수 일수여야 합니다 (0 = 자동 삭제 비활성화): \(rawValue)"
+        }
+    }
+}
+
+public enum AuditLogCalendarWindow {
+    public static let retentionDaysEnvironmentKey = "ENCLAVE_SSH_QUEUE_AUDIT_RETENTION_DAYS"
+
+    public static func dayBounds(
+        containing referenceDate: Date,
+        calendar: Calendar = .current
+    ) -> (startInclusive: Date, endExclusive: Date) {
+        let startOfDay = calendar.startOfDay(for: referenceDate)
+        let nextDayStart = calendar.date(byAdding: .day, value: 1, to: startOfDay)
+            ?? startOfDay.addingTimeInterval(86_400)
+        return (startOfDay, nextDayStart)
+    }
+
+    public static func formatLocalDay(_ date: Date, calendar: Calendar = .current) -> String {
+        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        let year = components.year ?? 1970
+        let month = components.month ?? 1
+        let day = components.day ?? 1
+        return String(format: "%04d-%02d-%02d", year, month, day)
+    }
+
+    public static func parseLocalDay(_ isoDayString: String, calendar: Calendar = .current) -> Date? {
+        let trimmed = isoDayString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "-")
+        guard parts.count == 3,
+              parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2]),
+              (1 ... 12).contains(month),
+              (1 ... 31).contains(day)
+        else { return nil }
+        var components = DateComponents()
+        components.calendar = calendar
+        components.timeZone = calendar.timeZone
+        components.year = year
+        components.month = month
+        components.day = day
+        components.hour = 0
+        components.minute = 0
+        components.second = 0
+        guard let candidate = calendar.date(from: components) else { return nil }
+        return formatLocalDay(candidate, calendar: calendar) == trimmed ? candidate : nil
+    }
+
+    public static func resolveRetentionDays(
+        cliOption: String?,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Result<Int, AuditRetentionParseError> {
+        let rawCandidate = cliOption ?? environment[retentionDaysEnvironmentKey]
+        guard let rawValue = rawCandidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawValue.isEmpty
+        else {
+            return .success(OutboxStore.defaultAuditRetentionDays)
+        }
+        guard let parsedDays = Int(rawValue), parsedDays >= 0 else {
+            return .failure(.invalidRetentionDays(rawValue))
+        }
+        return .success(parsedDays)
     }
 }
 

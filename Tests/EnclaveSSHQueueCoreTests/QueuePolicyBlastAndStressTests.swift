@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-17'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] 토글 OFF 시 승인·거절 전면 차단 정책, 다국어 함수 선언 및 64KiB 초과 대용량 diff 파이프 비교착,
 //   다중 요청 동시 승인 경합(중복 서명 0건), 게이트 티켓 30초 만료 회수, 소켓 연결 상한을 자동 회귀 테스트로 고정한다.
@@ -32,32 +32,43 @@ struct QueuePolicyBlastAndStressTests {
             unlockedAt: Date(timeIntervalSince1970: 1_700_000_000)
         )
 
-        // 1) Toggle OFF -> ALL approve/reject/split actions blocked with exact guidance; refresh allowed!
-        for action in [OutboxUserAction.approve, .reject, .requestSplit, .approveAll, .rejectAll] {
+        // 1) Toggle OFF -> ALL approve/reject/split/delete actions blocked with exact guidance; read-only refresh/diff/viewAllHistory allowed
+        let guardedActions: [OutboxUserAction] = [
+            .approve, .reject, .requestSplit, .approveAll, .rejectAll, .pruneHistory, .deleteAllHistory,
+        ]
+        for action in guardedActions {
             let verdict = QueueActionPolicy.evaluate(action: action, unlockState: lockedState)
             #expect(!verdict.isAllowed)
             #expect(verdict.blockedReason == QueueActionPolicy.toggleOffGuidance)
         }
         #expect(QueueActionPolicy.evaluate(action: .refresh, unlockState: lockedState, isRefreshing: false).isAllowed)
         #expect(!QueueActionPolicy.evaluate(action: .refresh, unlockState: lockedState, isRefreshing: true).isAllowed)
+        #expect(QueueActionPolicy.evaluate(action: .inspectDiff, unlockState: lockedState, isRefreshing: true).isAllowed)
+        #expect(QueueActionPolicy.evaluate(action: .viewAllHistory, unlockState: lockedState, isRefreshing: true).isAllowed)
 
-        // 2) Touch ID authenticating -> ALL approve/reject/split blocked with authenticatingGuidance
-        for action in [OutboxUserAction.approve, .reject, .requestSplit, .approveAll, .rejectAll] {
+        // 2) Touch ID authenticating -> ALL guarded actions blocked with authenticatingGuidance; read-only viewAllHistory still allowed
+        for action in guardedActions {
             let verdict = QueueActionPolicy.evaluate(action: action, unlockState: authInFlightState)
             #expect(!verdict.isAllowed)
             #expect(verdict.blockedReason == QueueActionPolicy.authenticatingGuidance)
         }
+        #expect(QueueActionPolicy.evaluate(action: .viewAllHistory, unlockState: authInFlightState).isAllowed)
 
-        // 3) Toggle ON -> ALL 5 actions allowed (refresh still blocked while in-progress)
+        // 3) Toggle ON -> ALL actions allowed (refresh still blocked while in-progress)
         for action in OutboxUserAction.allCases {
             #expect(QueueActionPolicy.evaluate(action: action, unlockState: unlockedState, isRefreshing: false).isAllowed)
         }
         #expect(!QueueActionPolicy.evaluate(action: .refresh, unlockState: unlockedState, isRefreshing: true).isAllowed)
 
-        // 4) Popover close must NEVER lock while Touch ID sheet is authenticating (focus steal protection)
+        // 4) Popover close must NEVER lock while Touch ID sheet is authenticating or internal Diff/History window is open
         #expect(!QueueActionPolicy.shouldAutoLockOnPopoverClose(unlockState: authInFlightState, lockOnClose: true))
         #expect(!QueueActionPolicy.shouldAutoLockOnPopoverClose(unlockState: lockedState, lockOnClose: true))
         #expect(!QueueActionPolicy.shouldAutoLockOnPopoverClose(unlockState: unlockedState, lockOnClose: false))
+        #expect(!QueueActionPolicy.shouldAutoLockOnPopoverClose(
+            unlockState: unlockedState,
+            lockOnClose: true,
+            isInspectingInternalHistoryWindow: true
+        ))
         #expect(QueueActionPolicy.shouldAutoLockOnPopoverClose(unlockState: unlockedState, lockOnClose: true))
 
         // 5) Screen lock / sleep locks BOTH unlocked and in-flight authenticating sessions (Fail-Closed)
@@ -383,5 +394,141 @@ struct QueuePolicyBlastAndStressTests {
             let n = read(fd3, &buf, buf.count)
             #expect(n <= 0)
         }
+    }
+
+    @Test("Audit logs accumulate past 100 per day, support day rollover + full history, enforce Touch ID on manual delete, and preserve active ENQUEUED/SIGNING rows")
+    func auditLogDailyWindowFullHistoryAndPeriodicRetention() async throws {
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+
+        let todayDate = try #require(AuditLogCalendarWindow.parseLocalDay("2026-12-24", calendar: utcCalendar))
+        let todayNoon = todayDate.addingTimeInterval(12 * 3_600)
+        let yesterdayNoon = todayNoon.addingTimeInterval(-86_400)
+        let olderThan30DaysDate = todayNoon.addingTimeInterval(-44 * 86_400)
+        let olderThan90DaysDate = todayNoon.addingTimeInterval(-120 * 86_400)
+
+        #expect(AuditLogCalendarWindow.formatLocalDay(todayNoon, calendar: utcCalendar) == "2026-12-24")
+        #expect(AuditLogCalendarWindow.parseLocalDay("2026-02-30", calendar: utcCalendar) == nil)
+        #expect(AuditLogCalendarWindow.parseLocalDay("invalid", calendar: utcCalendar) == nil)
+        #expect((try? AuditLogCalendarWindow.resolveRetentionDays(cliOption: nil, environment: [:]).get()) == 90)
+        #expect((try? AuditLogCalendarWindow.resolveRetentionDays(cliOption: "0", environment: [:]).get()) == 0)
+        #expect((try? AuditLogCalendarWindow.resolveRetentionDays(
+            cliOption: nil,
+            environment: [AuditLogCalendarWindow.retentionDaysEnvironmentKey: "45"]
+        ).get()) == 45)
+        if case .success = AuditLogCalendarWindow.resolveRetentionDays(cliOption: "-5", environment: [:]) {
+            Issue.record("Negative retention days must fail")
+        }
+
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("enclave-audit-retention-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+        let databasePath = tempDirectory.appendingPathComponent("outbox.db").path
+        let outboxStore = try OutboxStore(databasePath: databasePath)
+        let signer = try InMemoryP256Signer(name: "human-auth-github", approvalPolicy: .toggleClick)
+        let keyMetadata = signer.metadata
+
+        func makeAuditRecord(status: OutboxStatus, timestamp: Date, label: String) -> OutboxRecord {
+            OutboxRecord(
+                id: UUID(),
+                status: status,
+                keyId: keyMetadata.id,
+                keyName: keyMetadata.name,
+                keyFingerprint: keyMetadata.fingerprint,
+                keyPolicy: keyMetadata.approvalPolicy,
+                summaryTitle: "SSH 인증",
+                summaryDetail: label,
+                commandSummary: "git push origin main",
+                workingDirectory: "/tmp/repo",
+                sessionID: "session-\(label)",
+                terminalWindow: "iTerm2",
+                callerKind: "antigravity",
+                peerPID: 4242,
+                peerLabel: "ssh(4242)",
+                reasonSummary: label,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            )
+        }
+
+        // Seed 125 records today (well past old 100 ceiling), 5 yesterday, 4 older than 30d, 3 older than 90d
+        for recordIndex in 0 ..< 125 {
+            let entryTime = todayDate.addingTimeInterval(Double(recordIndex * 60 + 60))
+            try outboxStore.insert(makeAuditRecord(status: .approved, timestamp: entryTime, label: "today-\(recordIndex)"))
+        }
+        for recordIndex in 0 ..< 5 {
+            let entryTime = yesterdayNoon.addingTimeInterval(Double(recordIndex * 60))
+            try outboxStore.insert(makeAuditRecord(status: .autoApproved, timestamp: entryTime, label: "yesterday-\(recordIndex)"))
+        }
+        for recordIndex in 0 ..< 4 {
+            let entryTime = olderThan30DaysDate.addingTimeInterval(Double(recordIndex * 60))
+            try outboxStore.insert(makeAuditRecord(status: .rejected, timestamp: entryTime, label: "day44-\(recordIndex)"))
+        }
+        for recordIndex in 0 ..< 3 {
+            let entryTime = olderThan90DaysDate.addingTimeInterval(Double(recordIndex * 60))
+            try outboxStore.insert(makeAuditRecord(status: .splitRequested, timestamp: entryTime, label: "day120-\(recordIndex)"))
+        }
+
+        let testClock = TestClock(todayNoon)
+        let unlockSession = UnlockSessionManager(unlocker: FakeBiometricUnlocker(), clock: { testClock.now() })
+        let coordinator = ApprovalQueueCoordinator(
+            signer: signer,
+            unlockSession: unlockSession,
+            outboxStore: outboxStore,
+            auditRetentionDays: 90,
+            resolveITermTitles: false,
+            calendar: utcCalendar,
+            clock: { testClock.now() }
+        )
+
+        // Insert active ENQUEUED & SIGNING rows after startup orphan recovery to prove cleanup NEVER deletes active rows
+        try outboxStore.insert(makeAuditRecord(status: .enqueued, timestamp: olderThan90DaysDate, label: "active-enqueued"))
+        try outboxStore.insert(makeAuditRecord(status: .signing, timestamp: olderThan90DaysDate, label: "active-signing"))
+
+        // Startup 90-day auto-prune removed 3 rows from 120d ago; all 125 rows from today remain visible (>100!)
+        let initialSnapshot = await coordinator.snapshot()
+        #expect(initialSnapshot.recentHistory.count == 125)
+        #expect(initialSnapshot.totalHistoryCount == 134)
+        #expect(await coordinator.historyEntries(forDay: yesterdayNoon).count == 5)
+        #expect(await coordinator.allHistoryEntries().count == 134)
+
+        // Day rollover: advancing to next day empties today's daily list while keeping total and previous day intact
+        testClock.advance(by: 13 * 3_600)
+        let nextDaySnapshot = await coordinator.snapshot()
+        #expect(nextDaySnapshot.recentHistory.isEmpty)
+        #expect(nextDaySnapshot.totalHistoryCount == 134)
+        #expect(await coordinator.historyEntries(forDay: todayNoon).count == 125)
+
+        // Fail-Closed: manual deletion blocked while Touch ID toggle is OFF
+        let lockedPruneResult = await coordinator.pruneCompletedHistory(olderThanDays: 30)
+        #expect(lockedPruneResult == .failure(.sessionLocked))
+        let lockedDeleteAllResult = await coordinator.deleteAllCompletedHistory()
+        #expect(lockedDeleteAllResult == .failure(.sessionLocked))
+
+        // Unlock Touch ID -> manual 30-day prune deletes the 4 records from 44 days ago, preserving 130 recent + 2 active
+        _ = try await coordinator.unlockToggle()
+        let prune30Result = await coordinator.pruneCompletedHistory(olderThanDays: 30)
+        #expect(prune30Result == .success(4))
+        #expect(await coordinator.snapshot().totalHistoryCount == 130)
+        #expect(try outboxStore.fetchPending(limit: 10).count == 2)
+
+        // Periodic sweep after 95 days deletes the remaining 130 expired rows while keeping 2 active rows intact
+        testClock.advance(by: 95 * 86_400)
+        let periodicDeletedCount = await coordinator.runPeriodicAuditRetentionSweep()
+        #expect(periodicDeletedCount == 130)
+        #expect(await coordinator.snapshot().totalHistoryCount == 0)
+        #expect(try outboxStore.fetchPending(limit: 10).count == 2)
+
+        // Insert 2 new completed rows and verify manual delete-all wipes only completed rows
+        let currentNow = testClock.now()
+        try outboxStore.insert(makeAuditRecord(status: .approved, timestamp: currentNow, label: "fresh-1"))
+        try outboxStore.insert(makeAuditRecord(status: .approved, timestamp: currentNow, label: "fresh-2"))
+        let deleteAllResult = await coordinator.deleteAllCompletedHistory()
+        #expect(deleteAllResult == .success(2))
+        #expect(await coordinator.snapshot().totalHistoryCount == 0)
+        #expect(await coordinator.allHistoryEntries().isEmpty)
+        #expect(try outboxStore.fetchPending(limit: 10).count == 2)
     }
 }
