@@ -18,7 +18,7 @@ updated_date: '2026-12-23'
 
 이 디렉터리는 `enclave-ssh-queue` 저장소에 적용된 전체 기술 스택을 **우리 코드 → 공식 문서 루트 → 공식 문서 세부 절 → 표준·오픈소스 고정 참조** 4단계로 추적하는 단일 정본 허브입니다.
 
-- **단일 정본 데이터**: [`catalog.json`](catalog.json) (총 **20종 기술** · 공식 문서 세부 절 **24건** · 표준/오픈소스 고정 참조 **14건**)
+- **단일 정본 데이터**: [`catalog.json`](catalog.json) (총 **20종 기술** · 공식 문서 세부 절 **24건** · 표준/오픈소스 고정 참조 **15건**)
 - **자동 무결성 검증**: `python3 scripts/generate_tech_stack_docs.py --check` (로컬 코드 경로 실존 · 움직이는 브랜치 금지 · 워크플로 액션 커버리지 · 마크다운 1:1 일치)
 - **연계 문서**: [시스템 아키텍처 (ARCHITECTURE.md)](../architecture/ARCHITECTURE.md)
 - **연계 문서**: [아웃박스 · 동시성 설계 (OUTBOX_AND_CONCURRENCY_DESIGN.md)](../architecture/OUTBOX_AND_CONCURRENCY_DESIGN.md)

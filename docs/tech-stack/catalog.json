@@ -552,7 +552,8 @@
       "oss_repo": "https://github.com/actions/checkout",
       "oss_ref": "3d3c42e5aac5ba805825da76410c181273ba90b1",
       "workflow_actions": [
-        "actions/checkout"
+        "actions/checkout",
+        "actions/create-github-app-token"
       ],
       "used_in": [
         {
@@ -576,6 +577,11 @@
           "label": "actions/checkout 고정 커밋",
           "url": "https://github.com/actions/checkout/tree/3d3c42e5aac5ba805825da76410c181273ba90b1",
           "note": "ci.yml · release.yml 체크아웃 고정 SHA"
+        },
+        {
+          "label": "actions/create-github-app-token 고정 커밋",
+          "url": "https://github.com/actions/create-github-app-token/tree/f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc",
+          "note": "release.yml homebrew-tap 단일 저장소 1시간 설치 토큰 발급 고정 SHA (v3.4.0)"
         }
       ]
     },
@@ -695,7 +701,11 @@
       "used_in": [
         {
           "path": ".github/workflows/release.yml",
-          "note": "HOMEBREW_TAP_TOKEN 설정 시 Casks/enclave-ssh-queue.rb 버전·SHA-256 자동 갱신"
+          "note": "PR_APP_CLIENT_ID·PR_APP_PRIVATE_KEY 설정 시 GitHub App 단기 토큰으로 서명 커밋 풀 리퀘스트 생성 및 자동 병합"
+        },
+        {
+          "path": "scripts/sync_homebrew_tap_cask.py",
+          "note": "GraphQL createCommitOnBranch 기반 Verified 커밋 브랜치 생성 및 스테이징 정리"
         },
         {
           "path": "docs/operations/RELEASE_AND_HOMEBREW_GUIDE.md",
