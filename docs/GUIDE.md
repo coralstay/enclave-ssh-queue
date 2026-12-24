@@ -63,7 +63,7 @@ xattr -dr com.apple.quarantine /Applications/EnclaveSSHQueue.app
 배포 아카이브의 GitHub Actions 빌드 출처 증명(`SLSA v1`)은 아래 명령으로 검증합니다.
 
 ```bash
-gh attestation verify EnclaveSSHQueue-0.5.2-macos-arm64.zip --repo coralstay/enclave-ssh-queue
+gh attestation verify EnclaveSSHQueue-0.6.0-macos-arm64.zip --repo coralstay/enclave-ssh-queue
 ```
 
 ### 3.2 소스 빌드 및 검증 (macOS 14+, Apple Silicon / T2, Xcode Command Line Tools)

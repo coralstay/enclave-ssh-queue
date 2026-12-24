@@ -88,4 +88,4 @@ updated_date: '2026-12-23'
 | `enclave-ssh-queue delete-key <이름\|UUID>` | — | 로컬 키 저장소에서 키 삭제 |
 | `enclave-ssh-queue status` | `[--json]` `[--socket <경로>]` | 소켓 실행 여부 및 노출 공개키 개수 출력(미실행 시 종료 코드 `1`) |
 | `enclave-ssh-queue ssh-config` | `[--name <이름>]` `[--socket <경로>]` | `~/.ssh/config` `Host github.com` 설정 조각 출력 |
-| `enclave-ssh-queue --version` / `--help` | — | 버전(`enclave-ssh-queue 0.5.2`) / 도움말 출력(종료 코드 `0`) |
+| `enclave-ssh-queue --version` / `--help` | — | 버전(`enclave-ssh-queue 0.6.0`) / 도움말 출력(종료 코드 `0`) |

@@ -5,7 +5,7 @@ authors: [coralstay]
 license: AGPL-3.0-only
 status: draft
 created_date: '2026-12-17'
-updated_date: '2026-12-17'
+updated_date: '2026-12-24'
 ---
 <!--
 [왜] enclave-ssh-queue 주요 릴리스별 기능 추가·동시성 수정·보안 경계 변경 이력을 일관된 단일 문서로 기록한다.
@@ -15,6 +15,33 @@ updated_date: '2026-12-17'
 -->
 
 # Changelog
+
+## v0.6.0 (2026-12-24)
+
+### 주요 추가 기능
+- **3계층 하이브리드 호출 그래프 영향 범위 및 P4Merge 불변 Diff 뷰어 (`#1`, `#4`, `#6`, `#7`, `#8`)**:
+  - Swift `IndexStore` · Java `javap` 바이트코드(Tier 2) → Python `ast` · TypeScript Compiler API · 중괄호 구문(Tier 1) → 어휘 스캔(Tier 3) 3계층 하이브리드 호출 그래프 엔진을 도입했습니다.
+  - 3~5파일 `[업무이름] (i/N)` 승인 슬라이스 예산 정책과 `0400` 불변 스냅샷 기반 `P4Merge` 1클릭 `상세보기 (P4Merge)` 버튼을 추가했습니다.
+- **무평문 아웃박스 및 결정론적 Git 사유 요약 (`#3`)**:
+  - `outbox.db`와 `pending-summary.json`에서 평문 LLM 대화 원문 및 전체 Diff JSON 저장을 제거하고, 결정론적 Git 사유 요약과 민감 경로 태그만 기록합니다.
+- **사람/AI 키 이름 통일 및 제자리 이름 변경 (`#9`)**:
+  - `<주체>-<용도>-<대상>` 키 명명 체계(`human-auth-github`, `human-sign-git`, `ai-sign-antigravity`, `ai-sign-claude-code`)와 하드웨어 키·지문을 유지한 제자리 이름 변경(`rename-key` CLI 및 팝오버 인라인 편집), 사람/AI 2섹션 키 관리 탭을 추가했습니다.
+- **구조화 분할 요청 게이트 피드백 (`#10`)**:
+  - 대규모 `ssh-gate` 카드에 `[분할 요청]` 버튼(`SPLIT_REQUESTED`, 종료 코드 `3`)을 추가해 `ENCLAVE_ACTION=SPLIT_AND_REPUSH` 3~5파일 분할 계획을 호출 세션 표준 오류로 반환합니다.
+- **하루 단위 감사 로그 · 전체 보기 창 · 주기/수동 보존 정리 (`#11`)**:
+  - 100건 표시 상한을 제거하고 `감사 기록` 탭을 하루 단위(`◀` · `yyyy-MM-dd (오늘)` · `▶` · `오늘`)로 전환했습니다.
+  - 독립 `모든 기록 보기` 창(검색·상태 필터·`yyyy-MM-dd HH:mm:ss`), `30일 이전 삭제`·`모든 기록 삭제` 버튼(Touch ID 토글 ON + 2단계 확인, 진행 중 행 보호), 24시간 주기 자동 정리(`--audit-retention-days`, 기본 `90`일), `outbox --date/--all/prune` 명령을 추가했습니다.
+- **도착 macOS 알림 배너 및 원격 Git 읽기/쓰기/고위험 푸시 배지 (`#12`)**:
+  - 팝오버가 닫혀 있을 때 새 승인 요청 도착 시 `UserNotifications` 배너 알림(클릭 시 팝오버 열기, 중복·연속 요청 스로틀링, 고위험 푸시 우선 알림)을 발송합니다.
+  - `읽기 · 동기화`(`git-upload-pack`), `쓰기 · 푸시`(`git-receive-pack`), `고위험 푸시`(`--force`, `--tags`, 보호 브랜치, 원격 삭제) 배지와 경고 배너를 추가했습니다.
+
+### 안정성 · 리팩토링 · 검증
+- **기계적 분해 및 단일 스레드 `poll(2)` 프로세스 러너 (`#5`, `#10`)**:
+  - 대형 파일을 역할 단위로 분해하고, `HardenedProcessRunner`의 다중 `DispatchQueue.global()` 파이프 리더를 단일 스레드 비차단 `poll(2)` 루프로 교체해 `libdispatch` 스레드 풀 고갈 교착을 제거했습니다.
+- **20종 기술 추적 카탈로그 및 `docsync v2.1` 검증 (`#2`)**:
+  - 8개 스위트 `55/55` Swift 테스트, `gitleaks` 비밀 키 감사, `tech-stack` 단위 테스트를 오프라인 `docsync v2.1` 스냅샷으로 고정했습니다.
+
+---
 
 ## v0.5.2 (2026-12-18)
 
