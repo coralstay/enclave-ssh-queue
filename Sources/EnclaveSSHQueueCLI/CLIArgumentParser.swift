@@ -16,7 +16,7 @@
 import EnclaveSSHQueueCore
 import Foundation
 
-internal let appVersion = "0.5.2"
+internal let appVersion = "0.6.0"
 
 internal struct CLIParseError: Error {
     let message: String

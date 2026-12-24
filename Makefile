@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-14'
-# updated_date: '2026-12-17'
+# updated_date: '2026-12-24'
 # ---
 # [왜] SwiftPM 빌드·테스트·모듈 캐시 설정·macOS 메뉴바 .app 번들 생성과 헤더/CLI 감사 명령을 단일 진입점으로 고정한다.
 # [동작] build, release, test, app, install, lint 타깃을 제공한다.
@@ -52,8 +52,8 @@ app: release
 		'  <key>CFBundleName</key><string>EnclaveSSHQueue</string>' \
 		'  <key>CFBundleDisplayName</key><string>Enclave SSH Queue</string>' \
 		'  <key>CFBundleIdentifier</key><string>com.coralstay.enclave-ssh-queue</string>' \
-		'  <key>CFBundleVersion</key><string>0.5.2</string>' \
-		'  <key>CFBundleShortVersionString</key><string>0.5.2</string>' \
+		'  <key>CFBundleVersion</key><string>0.6.0</string>' \
+		'  <key>CFBundleShortVersionString</key><string>0.6.0</string>' \
 		'  <key>CFBundleExecutable</key><string>enclave-ssh-queue</string>' \
 		'  <key>CFBundlePackageType</key><string>APPL</string>' \
 		'  <key>LSUIElement</key><true/>' \

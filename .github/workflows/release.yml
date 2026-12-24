@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-17'
-# updated_date: '2026-12-17'
+# updated_date: '2026-12-24'
 # ---
 # [왜] v* 태그 푸시만으로 테스트·릴리스 빌드·강화 런타임 서명·무결성 해시·빌드 출처 증명·GitHub Release 발행과 Homebrew Tap 갱신을 무인화한다.
 # [동작] macos-15 러너에서 swift test·make app·ditto 압축·SPDX SBOM·SHA256SUMS·actions/attest-build-provenance@v2·gh release·선택적 homebrew-tap 갱신을 수행한다.
@@ -33,7 +33,7 @@ permissions:
 jobs:
   release:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Resolve release tag and version
         id: meta
