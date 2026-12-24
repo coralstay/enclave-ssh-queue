@@ -531,4 +531,224 @@ struct QueuePolicyBlastAndStressTests {
         #expect(await coordinator.allHistoryEntries().isEmpty)
         #expect(try outboxStore.fetchPending(limit: 10).count == 2)
     }
+
+    @Test("RemoteGitOperationClassifier separates read-only sync, normal write push, and high-risk push flags while excluding SSHSIG")
+    func remoteGitOperationClassifierSeparatesReadWriteAndHighRiskPushes() {
+        let uploadGate = SSHSignPayloadSummary.preConnectGate(
+            host: "github.com",
+            remoteCommand: "git-upload-pack 'coralstay/enclave-ssh-queue.git'"
+        )
+        let receiveGate = SSHSignPayloadSummary.preConnectGate(
+            host: "github.com",
+            remoteCommand: "git-receive-pack 'coralstay/enclave-ssh-queue.git'"
+        )
+        let commitSign = SSHSignPayloadSummary.gitOrSSHSig(namespace: "git", hashAlgorithm: "sha512")
+
+        // 1) Local SSHSIG commit signing is never misclassified as remote sync/push
+        let commitAssessment = RemoteGitOperationClassifier.classify(
+            payloadSummary: commitSign,
+            commandSummary: "git commit -S -m 'feat: test'",
+            gitBranch: "main"
+        )
+        #expect(commitAssessment.kind == .other)
+        #expect(commitAssessment.directionBadgeTitle == nil)
+
+        // 2) Read-only fetch/pull -> readOnlySync
+        let fetchAssessment = RemoteGitOperationClassifier.classify(
+            payloadSummary: uploadGate,
+            commandSummary: "git pull --ff-only origin main",
+            gitBranch: "main"
+        )
+        #expect(fetchAssessment.isReadOnly)
+        #expect(!fetchAssessment.isHighRisk)
+        #expect(fetchAssessment.directionBadgeTitle == "읽기 · 동기화")
+
+        // 3) Normal feature branch push -> writePush
+        let featurePushAssessment = RemoteGitOperationClassifier.classify(
+            payloadSummary: receiveGate,
+            commandSummary: "git push -u origin feat/audit-log",
+            gitBranch: "feat/audit-log"
+        )
+        #expect(featurePushAssessment.isWritePush)
+        #expect(!featurePushAssessment.isHighRisk)
+        #expect(featurePushAssessment.directionBadgeTitle == "쓰기 · 푸시")
+        #expect(featurePushAssessment.warningSummary == nil)
+
+        // 4) Force push to main -> highRiskPush with both reasons
+        let forceMainAssessment = RemoteGitOperationClassifier.classify(
+            payloadSummary: receiveGate,
+            commandSummary: "git push --force origin main",
+            gitBranch: "main"
+        )
+        #expect(forceMainAssessment.isHighRisk)
+        #expect(forceMainAssessment.directionBadgeTitle == "고위험 푸시")
+        #expect(forceMainAssessment.riskReasons.contains("강제 푸시(--force)"))
+        #expect(forceMainAssessment.riskReasons.contains("보호 브랜치(main)"))
+
+        // 5) Tag push, remote deletion, plus-refspec force push, and bare push on main
+        let tagPushAssessment = RemoteGitOperationClassifier.classify(
+            payloadSummary: receiveGate,
+            commandSummary: "git push origin v0.6.0",
+            gitBranch: "main"
+        )
+        #expect(tagPushAssessment.isHighRisk)
+        #expect(tagPushAssessment.riskReasons.contains("태그 푸시(--tags)"))
+
+        let deleteRefAssessment = RemoteGitOperationClassifier.classify(
+            payloadSummary: receiveGate,
+            commandSummary: "git push origin :old-branch",
+            gitBranch: "feat/cleanup"
+        )
+        #expect(deleteRefAssessment.isHighRisk)
+        #expect(deleteRefAssessment.riskReasons.contains("원격 삭제(--delete)"))
+
+        let plusForceAssessment = RemoteGitOperationClassifier.classify(
+            payloadSummary: receiveGate,
+            commandSummary: "git push origin +HEAD:refs/heads/master",
+            gitBranch: "feat/topic"
+        )
+        #expect(plusForceAssessment.isHighRisk)
+        #expect(plusForceAssessment.riskReasons.contains("강제 푸시(--force)"))
+        #expect(plusForceAssessment.riskReasons.contains("보호 브랜치(master)"))
+
+        let bareMainPushAssessment = RemoteGitOperationClassifier.classify(
+            payloadSummary: receiveGate,
+            commandSummary: "git push",
+            gitBranch: "main"
+        )
+        #expect(bareMainPushAssessment.isHighRisk)
+        #expect(bareMainPushAssessment.riskReasons.contains("보호 브랜치(main)"))
+    }
+
+    @Test("ArrivalNotificationPolicy notifies on 0->1 arrival when popover is closed, suppresses while open, throttles bursts, and prioritizes high-risk pushes")
+    func arrivalNotificationPolicySuppressesOpenPopoverThrottlesAndPrioritizesHighRisk() {
+        let baseDate = Date(timeIntervalSince1970: 1_766_534_400)
+        var notificationState = ArrivalNotificationState(minimumIntervalSeconds: 5.0)
+
+        func makePending(
+            remoteCommand: String,
+            commandSummary: String,
+            branch: String,
+            reason: String,
+            offsetSeconds: TimeInterval
+        ) -> PendingSignRequest {
+            let context = PeerSessionContext(
+                callerKind: "Antigravity",
+                sessionID: "agy:12345678",
+                terminalWindow: "iTerm2",
+                workingDirectory: "/tmp/repo",
+                gitBranch: branch,
+                commandSummary: commandSummary,
+                reasonSummary: reason
+            )
+            let peer = PeerProcessInfo(
+                pid: 4242,
+                executableName: "ssh",
+                executablePath: "/usr/bin/ssh",
+                parentSummary: "git(4200)",
+                sessionContext: context
+            )
+            return PendingSignRequest(
+                id: UUID(),
+                requestKind: .preConnectGate,
+                keyId: UUID(),
+                keyName: "human-auth-github",
+                keyFingerprint: "SHA256:test",
+                approvalPolicy: .toggleClick,
+                payloadSummary: .preConnectGate(host: "github.com", remoteCommand: remoteCommand),
+                peer: peer,
+                createdAt: baseDate.addingTimeInterval(offsetSeconds)
+            )
+        }
+
+        let featurePush = makePending(
+            remoteCommand: "git-receive-pack 'coralstay/enclave-ssh-queue.git'",
+            commandSummary: "git push origin feat/topic",
+            branch: "feat/topic",
+            reason: "enclave-ssh-queue (feat/topic) · feat: add alerts",
+            offsetSeconds: 0
+        )
+
+        // 1) Popover open -> zero alert, request marked notified
+        let suppressedAlert = ArrivalNotificationPolicy.evaluate(
+            previousPendingIDs: [],
+            currentPending: [featurePush],
+            isPopoverVisible: true,
+            state: &notificationState,
+            now: baseDate
+        )
+        #expect(suppressedAlert == nil)
+
+        // 2) Same request again when popover closes -> still zero duplicate alert
+        let duplicateAlert = ArrivalNotificationPolicy.evaluate(
+            previousPendingIDs: [featurePush.id],
+            currentPending: [featurePush],
+            isPopoverVisible: false,
+            state: &notificationState,
+            now: baseDate.addingTimeInterval(1)
+        )
+        #expect(duplicateAlert == nil)
+
+        // 3) Queue drains to 0, then new normal push arrives with popover closed -> alert fires
+        _ = ArrivalNotificationPolicy.evaluate(
+            previousPendingIDs: [featurePush.id],
+            currentPending: [],
+            isPopoverVisible: false,
+            state: &notificationState,
+            now: baseDate.addingTimeInterval(2)
+        )
+        let secondPush = makePending(
+            remoteCommand: "git-receive-pack 'coralstay/enclave-ssh-queue.git'",
+            commandSummary: "git push origin feat/second",
+            branch: "feat/second",
+            reason: "line1\nline2\tclean",
+            offsetSeconds: 3
+        )
+        let firedAlert = ArrivalNotificationPolicy.evaluate(
+            previousPendingIDs: [],
+            currentPending: [secondPush],
+            isPopoverVisible: false,
+            state: &notificationState,
+            now: baseDate.addingTimeInterval(3)
+        )
+        #expect(firedAlert?.title == "Git 푸시 승인 대기 (1건)")
+        #expect(firedAlert?.isHighRisk == false)
+        #expect(firedAlert?.body == "line1 line2 clean")
+
+        // 4) Another normal push arrives 1 second later while queue non-empty -> throttled
+        let burstPush = makePending(
+            remoteCommand: "git-receive-pack 'coralstay/enclave-ssh-queue.git'",
+            commandSummary: "git push origin feat/burst",
+            branch: "feat/burst",
+            reason: "burst",
+            offsetSeconds: 4
+        )
+        let throttledAlert = ArrivalNotificationPolicy.evaluate(
+            previousPendingIDs: [secondPush.id],
+            currentPending: [secondPush, burstPush],
+            isPopoverVisible: false,
+            state: &notificationState,
+            now: baseDate.addingTimeInterval(4)
+        )
+        #expect(throttledAlert == nil)
+
+        // 5) High-risk force push arrives 1 second later -> bypasses throttle immediately
+        let highRiskPush = makePending(
+            remoteCommand: "git-receive-pack 'coralstay/enclave-ssh-queue.git'",
+            commandSummary: "git push --force origin main",
+            branch: "main",
+            reason: "hotfix",
+            offsetSeconds: 5
+        )
+        let highRiskAlert = ArrivalNotificationPolicy.evaluate(
+            previousPendingIDs: [secondPush.id, burstPush.id],
+            currentPending: [secondPush, burstPush, highRiskPush],
+            isPopoverVisible: false,
+            state: &notificationState,
+            now: baseDate.addingTimeInterval(5)
+        )
+        #expect(highRiskAlert?.isHighRisk == true)
+        #expect(highRiskAlert?.title == "고위험 푸시 승인 대기 (3건)")
+        #expect(highRiskAlert?.body.contains("강제 푸시(--force)") == true)
+    }
 }

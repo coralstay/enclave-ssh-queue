@@ -89,11 +89,14 @@ final class QueueViewModel: ObservableObject {
     private var toastDismissTask: Task<Void, Never>?
     private var externalLaunchGeneration: UInt64 = 0
     private var isExternalLaunchInFlight = false
+    private var arrivalNotificationState = ArrivalNotificationState()
 
     private var onMenuBarStateChange: ((Int, UnlockSessionState) -> Void)?
     private var onUnlockCompleted: (() -> Void)?
     private var onSurfaceError: (() -> Void)?
     private var onOpenAllHistoryWindow: (() -> Void)?
+    private var isPopoverVisibleProvider: (() -> Bool)?
+    private var onArrivalAlert: ((PendingArrivalAlert) -> Void)?
 
     init(
         coordinator: ApprovalQueueCoordinator,
@@ -104,7 +107,9 @@ final class QueueViewModel: ObservableObject {
         onMenuBarStateChange: ((Int, UnlockSessionState) -> Void)? = nil,
         onUnlockCompleted: (() -> Void)? = nil,
         onSurfaceError: (() -> Void)? = nil,
-        onOpenAllHistoryWindow: (() -> Void)? = nil
+        onOpenAllHistoryWindow: (() -> Void)? = nil,
+        isPopoverVisibleProvider: (() -> Bool)? = nil,
+        onArrivalAlert: ((PendingArrivalAlert) -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.keyStore = keyStore
@@ -115,6 +120,8 @@ final class QueueViewModel: ObservableObject {
         self.onUnlockCompleted = onUnlockCompleted
         self.onSurfaceError = onSurfaceError
         self.onOpenAllHistoryWindow = onOpenAllHistoryWindow
+        self.isPopoverVisibleProvider = isPopoverVisibleProvider
+        self.onArrivalAlert = onArrivalAlert
         self.keys = keyStore.listKeys()
 
         Task { [weak self] in
@@ -571,11 +578,21 @@ final class QueueViewModel: ObservableObject {
     }
 
     private func apply(snapshot: QueueSnapshot) {
+        let previousPendingIDs = Set(self.pending.map(\.id))
         let changedMenuBar = (self.pending.count != snapshot.pending.count) || (self.unlockState != snapshot.unlockState)
         if self.pending != snapshot.pending {
             self.pending = snapshot.pending
             let activeIDs = Set(snapshot.pending.map(\.id))
             self.expandedImpactRequestIDs.formIntersection(activeIDs)
+        }
+        if let arrivalAlert = ArrivalNotificationPolicy.evaluate(
+            previousPendingIDs: previousPendingIDs,
+            currentPending: snapshot.pending,
+            isPopoverVisible: isPopoverVisibleProvider?() ?? false,
+            state: &arrivalNotificationState,
+            now: Date()
+        ) {
+            onArrivalAlert?(arrivalAlert)
         }
         let historyChanged = self.recentHistory != snapshot.recentHistory
             || self.totalHistoryCount != snapshot.totalHistoryCount
