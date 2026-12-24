@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] 백그라운드 아웃박스·소켓 스냅샷을 1초 재렌더링 폭풍 없이 MainActor로 전달하고,
 //   빠른 파일 클릭 시 P4Merge 실행 경쟁 조건과 Swift Concurrency 협력 풀 고갈을 막아야 한다.
@@ -19,10 +19,41 @@ import Combine
 import EnclaveSSHQueueCore
 import Foundation
 
+enum HistoryDeleteConfirmation: Equatable {
+    case pruneOlderThan30Days
+    case deleteAllCompleted
+
+    var promptText: String {
+        switch self {
+        case .pruneOlderThan30Days:
+            return "30일 이전 완료 기록을 영구 삭제합니다. 진행 중인 대기 요청은 유지됩니다."
+        case .deleteAllCompleted:
+            return "누적된 모든 완료 감사 기록을 영구 삭제합니다. 진행 중인 대기 요청은 유지됩니다."
+        }
+    }
+
+    var confirmButtonTitle: String {
+        switch self {
+        case .pruneOlderThan30Days:
+            return "30일 이전 삭제 실행"
+        case .deleteAllCompleted:
+            return "모든 기록 삭제 실행"
+        }
+    }
+}
+
 @MainActor
 final class QueueViewModel: ObservableObject {
     @Published var pending: [PendingSignRequest] = []
     @Published var recentHistory: [AuditLogEntry] = []
+    @Published var displayedDayHistory: [AuditLogEntry] = []
+    @Published var allHistoryEntries: [AuditLogEntry] = []
+    @Published var totalHistoryCount: Int = 0
+    @Published var selectedHistoryDate: Date = Calendar.current.startOfDay(for: Date())
+    @Published var pendingHistoryDeleteAction: HistoryDeleteConfirmation?
+    @Published var isAllHistoryWindowOpen: Bool = false
+    @Published var allHistorySearchQuery: String = ""
+    @Published var allHistoryOutcomeFilter: AllHistoryOutcomeFilter = .all
     @Published var keys: [ManagedKeyMetadata] = []
     @Published var unlockState = UnlockSessionState(
         isUnlocked: false,
@@ -44,6 +75,7 @@ final class QueueViewModel: ObservableObject {
 
     let socketPath: String
     let outboxPath: String
+    let auditRetentionDays: Int
 
     private let coordinator: ApprovalQueueCoordinator
     private let keyStore: SecureEnclaveKeyStore
@@ -61,23 +93,28 @@ final class QueueViewModel: ObservableObject {
     private var onMenuBarStateChange: ((Int, UnlockSessionState) -> Void)?
     private var onUnlockCompleted: (() -> Void)?
     private var onSurfaceError: (() -> Void)?
+    private var onOpenAllHistoryWindow: (() -> Void)?
 
     init(
         coordinator: ApprovalQueueCoordinator,
         keyStore: SecureEnclaveKeyStore,
         socketPath: String,
         outboxPath: String,
+        auditRetentionDays: Int = OutboxStore.defaultAuditRetentionDays,
         onMenuBarStateChange: ((Int, UnlockSessionState) -> Void)? = nil,
         onUnlockCompleted: (() -> Void)? = nil,
-        onSurfaceError: (() -> Void)? = nil
+        onSurfaceError: (() -> Void)? = nil,
+        onOpenAllHistoryWindow: (() -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.keyStore = keyStore
         self.socketPath = socketPath
         self.outboxPath = outboxPath
+        self.auditRetentionDays = max(0, auditRetentionDays)
         self.onMenuBarStateChange = onMenuBarStateChange
         self.onUnlockCompleted = onUnlockCompleted
         self.onSurfaceError = onSurfaceError
+        self.onOpenAllHistoryWindow = onOpenAllHistoryWindow
         self.keys = keyStore.listKeys()
 
         Task { [weak self] in
@@ -113,10 +150,12 @@ final class QueueViewModel: ObservableObject {
     }
 
     func handlePopoverClosed() {
+        pendingHistoryDeleteAction = nil
         if QueueActionPolicy.shouldAutoLockOnPopoverClose(
             unlockState: unlockState,
             lockOnClose: lockOnClose,
-            isInspectingInternalDiffWindow: false
+            isInspectingInternalDiffWindow: false,
+            isInspectingInternalHistoryWindow: isAllHistoryWindowOpen
         ) {
             disableToggle(reasonToast: "창이 닫혀 승인 토글을 OFF로 전환했습니다.")
         }
@@ -315,6 +354,137 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
+    var isSelectedHistoryDateToday: Bool {
+        Calendar.current.isDateInToday(selectedHistoryDate)
+    }
+
+    var selectedHistoryDayLabel: String {
+        let formattedDate = AuditLogCalendarWindow.formatLocalDay(selectedHistoryDate)
+        return isSelectedHistoryDateToday ? "\(formattedDate) (오늘)" : formattedDate
+    }
+
+    var isHistoryDeleteEnabled: Bool {
+        QueueActionPolicy.evaluate(action: .pruneHistory, unlockState: unlockState).isAllowed
+    }
+
+    func stepHistoryDay(by dayDelta: Int) {
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        guard let candidateDay = calendar.date(byAdding: .day, value: dayDelta, to: selectedHistoryDate) else {
+            return
+        }
+        let candidateStart = calendar.startOfDay(for: candidateDay)
+        selectedHistoryDate = candidateStart > todayStart ? todayStart : candidateStart
+        reloadSelectedHistoryDay()
+    }
+
+    func jumpHistoryToToday() {
+        selectedHistoryDate = Calendar.current.startOfDay(for: Date())
+        reloadSelectedHistoryDay()
+    }
+
+    func reloadSelectedHistoryDay() {
+        let targetDate = selectedHistoryDate
+        let coord = coordinator
+        Task { [weak self] in
+            let entries = await coord.historyEntries(forDay: targetDate)
+            let snap = await coord.snapshot()
+            await MainActor.run {
+                guard let self else { return }
+                self.totalHistoryCount = snap.totalHistoryCount
+                if Calendar.current.isDate(self.selectedHistoryDate, inSameDayAs: targetDate) {
+                    self.displayedDayHistory = entries
+                }
+            }
+        }
+    }
+
+    func reloadAllHistoryEntries() {
+        let coord = coordinator
+        Task { [weak self] in
+            let entries = await coord.allHistoryEntries()
+            let snap = await coord.snapshot()
+            await MainActor.run {
+                guard let self else { return }
+                self.allHistoryEntries = entries
+                self.totalHistoryCount = snap.totalHistoryCount
+            }
+        }
+    }
+
+    func setOpenAllHistoryWindowHandler(_ handler: @escaping () -> Void) {
+        self.onOpenAllHistoryWindow = handler
+    }
+
+    func openAllHistoryWindow() {
+        guard QueueActionPolicy.evaluate(action: .viewAllHistory, unlockState: unlockState).isAllowed else {
+            return
+        }
+        errorBanner = nil
+        isAllHistoryWindowOpen = true
+        reloadAllHistoryEntries()
+        onOpenAllHistoryWindow?()
+    }
+
+    func handleAllHistoryWindowClosed() {
+        isAllHistoryWindowOpen = false
+        allHistoryEntries = []
+        allHistorySearchQuery = ""
+        allHistoryOutcomeFilter = .all
+        pendingHistoryDeleteAction = nil
+    }
+
+    func requestHistoryDeleteConfirmation(_ action: HistoryDeleteConfirmation) {
+        errorBanner = nil
+        let policyAction: OutboxUserAction = action == .pruneOlderThan30Days ? .pruneHistory : .deleteAllHistory
+        if let blocked = QueueActionPolicy.evaluate(action: policyAction, unlockState: unlockState).blockedReason {
+            errorBanner = blocked
+            return
+        }
+        pendingHistoryDeleteAction = action
+    }
+
+    func cancelHistoryDeleteConfirmation() {
+        pendingHistoryDeleteAction = nil
+    }
+
+    func confirmPendingHistoryDelete() {
+        guard let action = pendingHistoryDeleteAction else { return }
+        pendingHistoryDeleteAction = nil
+        errorBanner = nil
+        let coord = coordinator
+        Task { [weak self] in
+            let result: Result<Int, ApprovalError>
+            switch action {
+            case .pruneOlderThan30Days:
+                result = await coord.pruneCompletedHistory(olderThanDays: OutboxStore.manualPrunePresetDays)
+            case .deleteAllCompleted:
+                result = await coord.deleteAllCompletedHistory()
+            }
+            await MainActor.run {
+                guard let self else { return }
+                switch result {
+                case let .success(deletedCount):
+                    self.reloadSelectedHistoryDay()
+                    if self.isAllHistoryWindowOpen {
+                        self.reloadAllHistoryEntries()
+                    }
+                    if action == .pruneOlderThan30Days {
+                        self.showToast("30일 이전 감사 기록 \(deletedCount)건을 삭제했습니다.")
+                    } else {
+                        self.showToast("완료된 감사 기록 \(deletedCount)건을 모두 삭제했습니다.")
+                    }
+                case .failure(.sessionLocked):
+                    self.errorBanner = QueueActionPolicy.toggleOffGuidance
+                case let .failure(.signingFailed(detail)):
+                    self.errorBanner = "감사 기록 삭제 실패: \(detail)"
+                case .failure(.requestNotFound):
+                    self.errorBanner = "감사 기록 삭제 중 오류가 발생했습니다."
+                }
+            }
+        }
+    }
+
     func reloadKeys() {
         do {
             try keyStore.reload()
@@ -407,11 +577,29 @@ final class QueueViewModel: ObservableObject {
             let activeIDs = Set(snapshot.pending.map(\.id))
             self.expandedImpactRequestIDs.formIntersection(activeIDs)
         }
+        let historyChanged = self.recentHistory != snapshot.recentHistory
+            || self.totalHistoryCount != snapshot.totalHistoryCount
         if self.recentHistory != snapshot.recentHistory {
             self.recentHistory = snapshot.recentHistory
         }
+        if self.totalHistoryCount != snapshot.totalHistoryCount {
+            self.totalHistoryCount = snapshot.totalHistoryCount
+        }
+        if isSelectedHistoryDateToday {
+            if self.displayedDayHistory != snapshot.recentHistory {
+                self.displayedDayHistory = snapshot.recentHistory
+            }
+        } else if historyChanged {
+            reloadSelectedHistoryDay()
+        }
+        if isAllHistoryWindowOpen && historyChanged {
+            reloadAllHistoryEntries()
+        }
         if self.unlockState != snapshot.unlockState {
             self.unlockState = snapshot.unlockState
+            if !snapshot.unlockState.isUnlocked {
+                self.pendingHistoryDeleteAction = nil
+            }
         }
         if changedMenuBar {
             self.onMenuBarStateChange?(snapshot.pending.count, snapshot.unlockState)

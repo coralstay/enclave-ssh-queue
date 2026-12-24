@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-23'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] 키 생성/목록 UI, 영속 감사 이력 탭, 1Hz 경과 시간 리프 뷰를 QueuePopoverView에서 분리해
 //   파일 크기와 중첩 깊이를 줄이고 불필요한 상위 뷰 재그리기를 차단한다.
@@ -263,9 +263,20 @@ struct QueueHistoryTabView: View {
     @ObservedObject var viewModel: QueueViewModel
 
     var body: some View {
-        Group {
-            if viewModel.recentHistory.isEmpty {
-                EmptyHistoryListView()
+        VStack(spacing: 0) {
+            HistoryDayNavigationBar(viewModel: viewModel)
+            Divider()
+            HistoryActionButtonBar(viewModel: viewModel)
+            if viewModel.pendingHistoryDeleteAction != nil {
+                Divider()
+                HistoryDeleteConfirmationBar(viewModel: viewModel)
+            }
+            Divider()
+            if viewModel.displayedDayHistory.isEmpty {
+                EmptyHistoryListView(
+                    selectedDayLabel: viewModel.selectedHistoryDayLabel,
+                    totalHistoryCount: viewModel.totalHistoryCount
+                )
             } else {
                 historyScrollList
             }
@@ -275,8 +286,8 @@ struct QueueHistoryTabView: View {
     private var historyScrollList: some View {
         ScrollView {
             LazyVStack(spacing: 6) {
-                ForEach(viewModel.recentHistory) { entry in
-                    HistoryEntryCardView(entry: entry)
+                ForEach(viewModel.displayedDayHistory) { entry in
+                    HistoryEntryCardView(entry: entry, showDateInTimestamp: false)
                 }
             }
             .padding(12)
@@ -284,21 +295,169 @@ struct QueueHistoryTabView: View {
     }
 }
 
-private struct EmptyHistoryListView: View {
+private struct HistoryDayNavigationBar: View {
+    @ObservedObject var viewModel: QueueViewModel
+
     var body: some View {
-        VStack {
+        HStack(spacing: 6) {
+            Button {
+                viewModel.stepHistoryDay(by: -1)
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("이전 날짜 감사 기록 보기")
+
+            Text("\(viewModel.selectedHistoryDayLabel) · \(viewModel.displayedDayHistory.count)건")
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+
+            Button {
+                viewModel.stepHistoryDay(by: 1)
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(viewModel.isSelectedHistoryDateToday)
+            .help("다음 날짜 감사 기록 보기")
+
+            if !viewModel.isSelectedHistoryDateToday {
+                Button("오늘") {
+                    viewModel.jumpHistoryToToday()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
             Spacer()
-            Text("영속 아웃박스 처리 기록이 없습니다.")
+
+            Text("누적 \(viewModel.totalHistoryCount)건")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+}
+
+private struct HistoryActionButtonBar: View {
+    @ObservedObject var viewModel: QueueViewModel
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button {
+                viewModel.openAllHistoryWindow()
+            } label: {
+                Label("모든 기록 보기", systemImage: "list.bullet.rectangle")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("누적된 전체 감사 기록을 검색·필터 가능한 창에서 확인합니다.")
+
+            Spacer()
+
+            HistoryCleanupButtonStrip(viewModel: viewModel)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+}
+
+struct HistoryCleanupButtonStrip: View {
+    @ObservedObject var viewModel: QueueViewModel
+
+    var body: some View {
+        let isEnabled = viewModel.isHistoryDeleteEnabled && viewModel.totalHistoryCount > 0
+        HStack(spacing: 6) {
+            Button("30일 이전 삭제") {
+                viewModel.requestHistoryDeleteConfirmation(.pruneOlderThan30Days)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!isEnabled)
+            .help(
+                viewModel.isHistoryDeleteEnabled
+                    ? "30일보다 오래된 완료 감사 기록을 삭제합니다."
+                    : "Touch ID 승인 토글이 OFF 상태입니다. 삭제하려면 먼저 토글을 켜 주세요."
+            )
+
+            Button("모든 기록 삭제") {
+                viewModel.requestHistoryDeleteConfirmation(.deleteAllCompleted)
+            }
+            .buttonStyle(.bordered)
+            .tint(.red)
+            .controlSize(.small)
+            .disabled(!isEnabled)
+            .help(
+                viewModel.isHistoryDeleteEnabled
+                    ? "누적된 모든 완료 감사 기록을 삭제합니다 (진행 중인 대기 요청은 보호됨)."
+                    : "Touch ID 승인 토글이 OFF 상태입니다. 삭제하려면 먼저 토글을 켜 주세요."
+            )
+        }
+    }
+}
+
+struct HistoryDeleteConfirmationBar: View {
+    @ObservedObject var viewModel: QueueViewModel
+
+    var body: some View {
+        if let action = viewModel.pendingHistoryDeleteAction {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(action.promptText)
+                    .font(.caption2)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("취소") {
+                    viewModel.cancelHistoryDeleteConfirmation()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button(action.confirmButtonTitle) {
+                    viewModel.confirmPendingHistoryDelete()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.orange.opacity(0.14))
+        }
+    }
+}
+
+private struct EmptyHistoryListView: View {
+    let selectedDayLabel: String
+    let totalHistoryCount: Int
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Spacer()
+            Text("\(selectedDayLabel) 감사 기록이 없습니다.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+            if totalHistoryCount > 0 {
+                Text("누적 기록 \(totalHistoryCount)건이 있습니다. '모든 기록 보기' 또는 ◀ 버튼으로 이전 날짜를 확인하세요.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-private struct HistoryEntryCardView: View {
+struct HistoryEntryCardView: View {
     let entry: AuditLogEntry
+    var showDateInTimestamp: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -331,10 +490,17 @@ private struct HistoryEntryCardView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             Spacer()
-            Text(Self.timeFormatter.string(from: entry.timestamp))
+            Text(formattedTimestamp)
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.tertiary)
         }
+    }
+
+    private var formattedTimestamp: String {
+        if showDateInTimestamp {
+            return Self.dateTimeFormatter.string(from: entry.timestamp)
+        }
+        return Self.timeFormatter.string(from: entry.timestamp)
     }
 
     @ViewBuilder
@@ -394,6 +560,12 @@ private struct HistoryEntryCardView: View {
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    private static let dateTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return formatter
     }()
 }

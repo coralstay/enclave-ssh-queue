@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] Dock 아이콘 없이 상주하면서 대기열 요청 수와 Touch ID 토글 ON/OFF 상태를 메뉴바에 표시하고,
 //   Touch ID 창 종료 직후 팝오버 자동 복원과 macOS 화면 잠금·잠자기 시 토글 자동 OFF를 보장해야 한다.
@@ -21,25 +21,36 @@ import SwiftUI
 
 @MainActor
 final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private static let auditRetentionSweepIntervalSeconds: Int = 86_400
+
     private let keyStore: SecureEnclaveKeyStore
     private let socketURL: URL
     private let openOnStart: Bool
+    private let auditRetentionDays: Int
 
     private var outboxStore: OutboxStore?
     private var coordinator: ApprovalQueueCoordinator?
     private var server: SSHAgentSocketServer?
     private var gateServer: PreConnectGateServer?
     private var viewModel: QueueViewModel?
+    private var allHistoryWindowController: AllHistoryWindowController?
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private var retentionSweepTimer: DispatchSourceTimer?
     private var signalSources: [DispatchSourceSignal] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
 
-    init(keyStore: SecureEnclaveKeyStore, socketURL: URL, openOnStart: Bool) {
+    init(
+        keyStore: SecureEnclaveKeyStore,
+        socketURL: URL,
+        openOnStart: Bool,
+        auditRetentionDays: Int = OutboxStore.defaultAuditRetentionDays
+    ) {
         self.keyStore = keyStore
         self.socketURL = socketURL
         self.openOnStart = openOnStart
+        self.auditRetentionDays = max(0, auditRetentionDays)
         super.init()
     }
 
@@ -58,7 +69,8 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         let coordinator = ApprovalQueueCoordinator(
             signer: keyStore,
             unlockSession: unlockSession,
-            outboxStore: store
+            outboxStore: store,
+            auditRetentionDays: auditRetentionDays
         )
         let keyStoreRef = keyStore
         let server = SSHAgentSocketServer(
@@ -100,11 +112,15 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         installMainMenu()
         DiffViewerLauncher.cleanupStaleSnapshots()
 
+        let historyWindowController = AllHistoryWindowController()
+        self.allHistoryWindowController = historyWindowController
+
         let vm = QueueViewModel(
             coordinator: coordinator,
             keyStore: keyStore,
             socketPath: socketURL.path,
             outboxPath: dbURL.path,
+            auditRetentionDays: auditRetentionDays,
             onMenuBarStateChange: { [weak self] pendingCount, unlockState in
                 self?.updateStatusItem(pendingCount: pendingCount, unlockState: unlockState)
             },
@@ -118,6 +134,11 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
                 self?.ensurePopoverShown()
             }
         )
+        let openAllHistoryHandler: () -> Void = { [weak self, weak vm] in
+            guard let self, let vm else { return }
+            self.allHistoryWindowController?.show(viewModel: vm)
+        }
+        vm.setOpenAllHistoryWindowHandler(openAllHistoryHandler)
         self.viewModel = vm
 
         let pop = NSPopover()
@@ -137,6 +158,7 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         )
         installSignalHandlers()
         installScreenLockObservers()
+        installPeriodicAuditRetentionTimer(coordinator: coordinator)
 
         fputs("enclave-ssh-queue 실행 중 — SSH_AUTH_SOCK=\(socketURL.path)\n", stderr)
 
@@ -156,6 +178,11 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         workspaceObservers.removeAll()
+
+        retentionSweepTimer?.cancel()
+        retentionSweepTimer = nil
+        allHistoryWindowController?.close()
+        allHistoryWindowController = nil
 
         viewModel?.shutdown()
         if let coordinator {
@@ -202,6 +229,7 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
             popover.performClose(sender)
         } else {
             viewModel?.reloadKeys()
+            viewModel?.reloadSelectedHistoryDay()
             viewModel?.refreshAll(silent: true)
             showPopover()
         }
@@ -269,6 +297,23 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         }
     }
 
+    private func installPeriodicAuditRetentionTimer(coordinator: ApprovalQueueCoordinator) {
+        guard auditRetentionDays > 0 else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(
+            deadline: .now() + .seconds(Self.auditRetentionSweepIntervalSeconds),
+            repeating: .seconds(Self.auditRetentionSweepIntervalSeconds),
+            leeway: .seconds(300)
+        )
+        timer.setEventHandler {
+            Task {
+                _ = await coordinator.runPeriodicAuditRetentionSweep()
+            }
+        }
+        timer.resume()
+        retentionSweepTimer = timer
+    }
+
     private func installSignalHandlers() {
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
@@ -288,13 +333,19 @@ final class MenuBarAgentAppDelegate: NSObject, NSApplicationDelegate, NSPopoverD
 
 @MainActor
 enum MenuBarAgentRunner {
-    static func run(keyStore: SecureEnclaveKeyStore, socketURL: URL, openOnStart: Bool) {
+    static func run(
+        keyStore: SecureEnclaveKeyStore,
+        socketURL: URL,
+        openOnStart: Bool,
+        auditRetentionDays: Int = OutboxStore.defaultAuditRetentionDays
+    ) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = MenuBarAgentAppDelegate(
             keyStore: keyStore,
             socketURL: socketURL,
-            openOnStart: openOnStart
+            openOnStart: openOnStart,
+            auditRetentionDays: auditRetentionDays
         )
         app.delegate = delegate
         withExtendedLifetime(delegate) {

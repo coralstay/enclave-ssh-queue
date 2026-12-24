@@ -5,7 +5,7 @@
 // license: AGPL-3.0-only
 // status: draft
 // created_date: '2026-12-14'
-// updated_date: '2026-12-23'
+// updated_date: '2026-12-24'
 // ---
 // [왜] 964줄·중첩 깊이 11의 단일 팝오버 뷰를 최상위 셸, 대기열 탭, 폭발 반경 섹션, 키·기록 탭으로
 //   분해해 SwiftUI 중첩 깊이와 화면 수정 범위를 낮춘다.
@@ -67,13 +67,15 @@ struct QueuePopoverView: View {
         Picker("탭", selection: $viewModel.selectedTab) {
             Text("아웃박스 (\(viewModel.pending.count))").tag(PopoverTab.queue)
             Text("키 관리 (\(viewModel.keys.count))").tag(PopoverTab.keys)
-            Text("감사 기록 (\(viewModel.recentHistory.count))").tag(PopoverTab.history)
+            Text("감사 기록 (\(viewModel.totalHistoryCount))").tag(PopoverTab.history)
         }
         .pickerStyle(.segmented)
         .labelsHidden()
         .onChange(of: viewModel.selectedTab) { _, nextTab in
             if nextTab == .keys {
                 viewModel.reloadKeys()
+            } else if nextTab == .history {
+                viewModel.reloadSelectedHistoryDay()
             }
         }
     }
